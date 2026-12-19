@@ -82,7 +82,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 - M2：生成 C 后端 + 运行时，示例程序真跑通（抓价写文件）
 - M3：预算强制 + 契约运行时检查（已完成 2026-12-20，见文末 M3 决议）
 - M4：x86-64 汇编后端，摆脱 cc 依赖（已完成 2026-12-20，见文末 M4 决议）
-- M5：用它重写一个真实日常任务（如 SSD 行情抓取），验收可用性
+- M5：模块系统 + io 目录作用域 + 标准库补齐 + 真实任务验收（已完成 2026-12-20，见文末 M5 决议）
 
 ## 待定
 
@@ -147,8 +147,11 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
   生成 C 后端保留为对照。验收：同一批示例两后端行为一致，汇编版不依赖 cc 构建。
   实测 `make test` 136/136，含双后端 parity（hello/price_watch_local/coverage/
   m3 全套：args/proc/契约违约/预算超限/递归）、确定性断言与无 cc 构建断言。
-- **M5 真实任务验收**：用 Moulang 重写 SSD 行情抓取（现 cron 任务的抓取部分）并实际跑一周；
-  模块系统设计定稿。验收：真实产出与现流程一致，摩擦点回流语言设计。
+- **M5 模块 + 标准库 + 真实任务验收**（已完成 2026-12-20）：模块系统落地（不只是设计）、
+  io 目录作用域、标准库补齐自举必需项；SSD 行情抓取用 Moulang 重写并双后端实跑。
+  验收见文末 M5 决议。原「实际跑一周」未做：基线日志
+  ~/workspace/goals/ssd/hidden_files/market-log.md 不存在（目录为空），无现流程产出可比对，
+  以真实数据源 live 抓取 + 快照离线验收代替，周报 cron 切换与否待 NineStars 定。
 - **M6 自举**：用 Moulang 重写编译器（lexer/parser/sema/codegen 按模块拆分），
   按上文 A/B 标准验收；C 版退役为 bootstrap 存档。
 
@@ -230,3 +233,111 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
    扩到目录作用域或多文件清单（编译器要读多文件源码、写生成代码）；
    然后用 Moulang 重写编译器本体。已就绪的自举前置：args/proc 能力
    （调 as/ld）、确定性汇编输出、asm 后端全语言覆盖、递归深度保护。
+
+## M5 决议（2026-12-20）
+
+### 模块系统：平铺合并，不做命名空间
+
+`import "lexer.mou"` 写在文件顶部（其它声明之前，一种写法）。所有文件的
+fn/struct 合并进一个平铺命名空间，调用不带限定名。取舍：命名空间
+（`lib.point_sum`）要给每个名字加模块身份，符号表、候选名、诊断、代码生成
+全要跟着改，而自举编译器恰恰想要一张平铺符号表；平铺的代价是全程序
+名字唯一，靠重名诊断兜底（E_SEMA_008，`file` 字段指第二处定义，
+message 带第一处 `file:line`）。program/budget/caps 只在主文件
+（导入文件里出现 E_IMPORT_004）——能力授权面只在一个文件里审计，
+这正是能力模型要的。加载为深度优先前序（自身声明在前、import 按
+书写序在后）、按 realpath 去重（菱形只合并一次）、循环 E_IMPORT_002
+带完整链、缺失 E_IMPORT_001。路径相对导入文件解析，必须留在主文件
+目录树内：词法 `../` 逃逸与符号链接逃逸（realpath 复查）都报
+E_IMPORT_003；树内 `../` 合法。诊断 JSON 统一加 `file` 字段
+（编译器/语义/契约 panic 都有；无源位置的运行时诊断为 `""`），
+单文件程序的 file 就是规范化后的主文件路径——路径拼写规范化
+（去 `./`）保证 asm 生成确定性不被调用拼写污染。
+
+### io 目录作用域
+
+`io.read_dir("src")` / `io.write_dir("build")` 新能力构造器（类型
+IoReadDir/IoWriteDir，效应仍是 io.read/io.write），方法
+`read(rel)` / `write(rel, text)`。一种入口，不做清单式多路径：
+目录就是作用域声明，审计面仍是一行。运行时逐次复查相对路径
+（绝对/空/NUL/`..` 逃逸 → E_CAP_001 不开文件），目标或父目录存在时
+再做 realpath 包含检查堵符号链接。旧单文件 io.read/io.write 不变。
+没有列目录能力：编译器要读哪些文件由 import 图决定，不需要枚举；
+真需要时再按「证明必要」加。
+
+### 标准库补齐（每项一种入口，模块形式）
+
+与 json/map 同形：`str.find(hay, needle, start)`（start 参数让重复扫描
+不必切片再找）、`str.slice`（clamp、永不 panic）、`str.byte_at`
+（lexer 按字节遍历；不做 chars 迭代器）、`str.intern`（驻留，
+值语义不变）、`str.to_int`（严格解析，Err E_STR_001 不回绕）、
+`list.push` / `map.put`（返回新表头、必须赋值回去；底层容量复用
+摊销 O(1)，旧表头看不到追加/更新——编译器建 token/AST 表的性能
+前提，纯拷贝版是 O(n²)）、`list.sort`（仅 Int/Str，稳定，新表）、
+`map.keys`（升序，唯一确定性迭代序）。
+写 SSD 程序与对照自举需求时另发现三个洞，一并补：
+`err.make(code, message)` + `Err.code/.message`（此前用户根本造不出
+Err 值，编译器报诊断无路）、`option.or(opt, fallback)`（此前
+map.get/list.get 的值取不出来，Option 只能比相等）、
+容器深相等（此前 `[1,2]==[1,2]` 两后端都为 false——表头指针字节
+比较；现 MouVal 给 List/Map/Option/Result/Struct/Caps/ProcResult
+分标签递归深比，Map 与插入序无关；C 后端结构体装箱改 MouVal
+字段槽数组与 asm 同形，否则结构体进容器后两后端相等语义分叉）。
+没加的：str.split/trim/contains（find+slice 循环够用）、
+str.to_float（价格用整数分，Float %g 格式化会漂移）、
+list 排序比较器（抽键排序）、列目录。摩擦记录见下。
+
+### SSD 真实任务验收
+
+基线日志 `~/workspace/goals/ssd/hidden_files/market-log.md` 不存在
+（目录为空，只读确认未改动），无现流程产出可比对。数据源实测：
+京东搜索 302 无结构化数据、Amazon 503 反爬、TrendForce NAND 页
+`https://www.trendforce.com/price/flash/flash_spot` curl 直达 200
+（180,124 字节，含 PC-Client OEM SSD 合约价表与 NAND wafer 现货表）。
+`apps/ssd_watch.mou`（import `apps/ssd_parse.mou`，多文件实演）：
+net 能力只许 www.trendforce.com，解析 1TB/512GB/256GB 的
+High/Low/Average 与 512/256/128Gb TLC wafer session average，
+价格全程整数分，报告写 `build/ssd_report.md`（io.write_dir）并打印；
+`offline` 参数改读 `apps/ssd_snapshot.html`（2026-12-20 抓取的真实
+页面两张表节选，5,088 字节）供离线验收进 make test。
+证据：live 双后端各跑一次 stdout 与报告文件逐字节一致
+（1TB 385.00/270.00/335.13，512GB 225.00/170.00/206.88，
+256GB 185.00/130.00/156.50，wafer 512Gb TLC 10.07 等；
+页面标注 NAND 现货 Last Update 2026-12-07、SSD 合约表 4Q26
+2026-10-29 更新——数据新鲜度是源的问题，程序如实转述）。
+
+### 摩擦点（写 SSD 程序 + 对照自举时记录）
+
+1. 无 split/trim：解析 HTML 单元格靠 find 标记 + slice，够用但啰嗦；
+   标记字符串在每行重复。编译器 lexer 同理靠 byte_at 循环。
+2. 无 match/if-let：Option/Result 分支靠 option.or / `?` / 相等比较；
+   想「看一眼 Err 再决定」只能比相等或传播，收集多条语义错误时
+   编译器得自己写 JSON 再 err.make 收尾（可行，已有路）。
+3. 字段不可赋值 + 容器更新靠表头线程化：AST 节点若是
+   `struct Node { kids: List<Node> }`，kids 不能原地追加；
+   M6 编译器应采用下标式 AST（节点表 + Int 下标/区间），
+   或每次重建节点。这一条是 M6 设计约束，不是临时别扭。
+4. Float 格式化只有 %g：价格/金额必须整数分（已照做）；
+   生成代码里写浮点字面量同理要小心。
+5. `str.find` 三参数每次都要写 start：啰嗦但一种写法，
+   换来重复扫描不拷贝大串。保留。
+6. 顺手修的存量 bug：asm 浮点常量只 align 8，`xorpd`（浮点取负）
+   要求 16 字节对齐，rodata 布局奇偶变化时段错误——M5 新增
+   契约 file 字符串改变布局后 coverage 当场崩，改 align 16。
+   教训：对齐类 bug 靠 parity 全量跑才暴露，单测小程序测不出。
+
+### 遗留与 M6 准备度
+
+已就绪：多文件模块（编译器可拆 lexer/parser/sema/codegen）、
+io 目录作用域（读多源码/写生成代码）、args/proc（调 as/ld）、
+字符串/容器标准库（find/slice/byte_at/intern/to_int/push/put/
+sort/keys）、err.make + 诊断 file 字段、确定性生成（多文件 asm
+两次逐字节一致已测）、深相等（A/B 比对 AST/诊断可用）。
+M6 开工前要定的设计（不阻塞开工）：下标式 AST 表示（摩擦 3）、
+符号表用 Map<Str, Int> 下标还是 List 线性查（intern 后可比指针
+语义未暴露，仍按内容比，Map 够用）、诊断收集的写法（摩擦 2）。
+明确不做（等证明必要）：命名空间模块、列目录、split/trim、
+to_float、match。C 版编译器退役标准不变（DESIGN 自举路线节）。
+验收：`make test` 169/169（M4 基线 136 + M5 新增 33），含模块五类
+诊断、io 目录越界拦截（词法 + 符号链接）、标准库每项、SSD 离线
+双后端一致、多文件 asm 确定性、ASan/UBSan 与 -Wall -Wextra 无警告。

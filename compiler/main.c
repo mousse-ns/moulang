@@ -1,4 +1,6 @@
-/* Moulang compiler: lexer + parser + sema + C/asm codegen (M4).
+/* Moulang compiler: lexer + parser + sema + C/asm codegen (M5).
+   M5 adds modules (import "x.mou", flat merge), directory-scoped io
+   capabilities and the str/list/map/err/option stdlib modules.
    Modes: mouc file.mou (AST dump) |
           mouc build [--backend=c|asm] file.mou [-o prog].
    Diagnostics are single-line JSON on stderr with stable codes. */
@@ -26,6 +28,7 @@ static void json_escape(const char *s) {
     else fputc(c, stderr);
   }
 }
+static const char *cur_file = ""; /* file being lexed/parsed (M5) */
 static _Noreturn void diag(const char *code, int line, int col,
                            const char *expected, const char *fix,
                            const char *fmt, ...) {
@@ -34,7 +37,9 @@ static _Noreturn void diag(const char *code, int line, int col,
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
-  fprintf(stderr, "\",\"level\":\"error\",\"line\":%d,\"col\":%d,\"message\":\"", line, col);
+  fputs("\",\"level\":\"error\",\"file\":\"", stderr);
+  json_escape(cur_file ? cur_file : "");
+  fprintf(stderr, "\",\"line\":%d,\"col\":%d,\"message\":\"", line, col);
   json_escape(msg);
   fputs("\",\"expected\":\"", stderr); json_escape(expected ? expected : "");
   fputs("\",\"fix_hint\":\"", stderr); json_escape(fix ? fix : "");
@@ -57,7 +62,7 @@ typedef enum {
   T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR,
   T_PROGRAM, T_BUDGET, T_CAPS, T_FN, T_LET, T_MUT, T_RETURN,
   T_REQUIRE, T_ENSURE, T_REQUIRES, T_ENSURES, T_EFFECTS, T_IF, T_ELSE, T_WHILE,
-  T_TRUE, T_FALSE, T_STRUCT,
+  T_TRUE, T_FALSE, T_STRUCT, T_IMPORT,
   T_LBRACE, T_RBRACE, T_LPAREN, T_RPAREN, T_LBRACKET, T_RBRACKET,
   T_COMMA, T_COLON, T_SEMI, T_DOT, T_QUESTION, T_ARROW, T_AT,
   T_ASSIGN, T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
@@ -69,6 +74,7 @@ typedef struct {
   TokKind kind;
   char *text;      /* ident / string literal (decoded) / number text */
   int line, col;
+  const char *file; /* M5: source file (normalized display path) */
 } Token;
 
 static const struct { const char *word; TokKind kind; } KEYWORDS[] = {
@@ -78,6 +84,7 @@ static const struct { const char *word; TokKind kind; } KEYWORDS[] = {
   {"requires", T_REQUIRES}, {"ensures", T_ENSURES}, {"effects", T_EFFECTS},
   {"if", T_IF}, {"else", T_ELSE}, {"while", T_WHILE},
   {"true", T_TRUE}, {"false", T_FALSE}, {"struct", T_STRUCT},
+  {"import", T_IMPORT},
   {NULL, T_EOF}
 };
 
@@ -88,7 +95,7 @@ static void push_token(TokKind k, char *text, int line, int col) {
     tokens = realloc(tokens, captokens * sizeof(Token));
     if (!tokens) exit(2);
   }
-  tokens[ntokens++] = (Token){k, text, line, col};
+  tokens[ntokens++] = (Token){k, text, line, col, cur_file};
 }
 
 static void lex(const char *src) {
@@ -196,7 +203,7 @@ typedef enum {
   N_FIELD, N_TYPE,
   N_LET, N_RETURN, N_REQUIRE, N_ENSURE, N_IF, N_WHILE, N_ASSIGN, N_EXPR_STMT,
   N_INT, N_FLOAT, N_STR, N_BOOL, N_IDENT, N_BINARY, N_UNARY,
-  N_CALL, N_MEMBER, N_INDEX, N_TRY, N_LIST, N_STRUCT_LIT
+  N_CALL, N_MEMBER, N_INDEX, N_TRY, N_LIST, N_STRUCT_LIT, N_IMPORT
 } NodeKind;
 
 typedef struct Node Node;
@@ -206,6 +213,7 @@ struct Node {
   char *text;          /* name / literal / operator */
   int line, col;
   Node **kids; int nkids, capkids;
+  const char *file;    /* M5: source file this node came from */
   Type *ty;            /* sema backfill: expression type (M2 codegen) */
   int uid;             /* sema backfill: unique variable id for codegen */
   int aux;             /* sema backfill: `result` uid on ensure nodes */
@@ -213,7 +221,8 @@ struct Node {
 static Node *node(NodeKind k, const char *text, Token *tok) {
   Node *n = arena_alloc(sizeof(Node));
   n->kind = k; n->text = text ? arena_strndup(text, strlen(text)) : NULL;
-  if (tok) { n->line = tok->line; n->col = tok->col; }
+  if (tok) { n->line = tok->line; n->col = tok->col; n->file = tok->file; }
+  else n->file = cur_file;
   return n;
 }
 static void add(Node *parent, Node *kid) {
@@ -592,13 +601,25 @@ static Node *parse_expr(void) {
 static Node *parse_file(void) {
   Node *root = node(N_PROGRAM_DECL, "<file>", cur());
   root->text = arena_strndup("<file>", 6);
+  int seen_decl = 0;
   while (!check(T_EOF)) {
-    if (check(T_PROGRAM)) add(root, parse_program_decl());
-    else if (check(T_FN)) add(root, parse_fn());
-    else if (check(T_STRUCT)) add(root, parse_struct_decl());
+    if (check(T_IMPORT)) {
+      Token *kw = advance();
+      if (seen_decl)
+        diag("E_PARSE_006", kw->line, kw->col, "import before other declarations",
+             "move all import declarations to the top of the file",
+             "import must come before program/fn/struct declarations");
+      Token *path = expect(T_STR, "write the module path as a string: import \"lexer.mou\"");
+      Node *n = node(N_IMPORT, path->text, kw);
+      match(T_SEMI);
+      add(root, n);
+    }
+    else if (check(T_PROGRAM)) { seen_decl = 1; add(root, parse_program_decl()); }
+    else if (check(T_FN)) { seen_decl = 1; add(root, parse_fn()); }
+    else if (check(T_STRUCT)) { seen_decl = 1; add(root, parse_struct_decl()); }
     else
-      diag("E_PARSE_006", cur()->line, cur()->col, "program, fn, or struct",
-           "top level contains only program/fn/struct declarations",
+      diag("E_PARSE_006", cur()->line, cur()->col, "import, program, fn, or struct",
+           "top level contains only import/program/fn/struct declarations",
            "unexpected '%s' at top level", cur()->text);
   }
   return root;
@@ -610,7 +631,7 @@ static const char *kind_name(NodeKind k) {
     "program_decl","budget","caps","fn","struct","param","effect",
     "field","type","let","return","require","ensure","if","while",
     "assign","expr_stmt","int","float","str","bool","ident","binary",
-    "unary","call","member","index","try","list","struct_lit"
+    "unary","call","member","index","try","list","struct_lit","import"
   };
   return names[k];
 }
@@ -643,6 +664,8 @@ static void sema_diag(const char *level, const char *code, Node *n,
   va_end(ap);
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
   fputs("\",\"level\":\"", stderr); fputs(level, stderr);
+  fputs("\",\"file\":\"", stderr);
+  json_escape(n && n->file ? n->file : "");
   fprintf(stderr, "\",\"line\":%d,\"col\":%d,\"message\":\"",
           n ? n->line : 0, n ? n->col : 0);
   json_escape(msg);
@@ -722,7 +745,8 @@ typedef struct {
   const char *name; Node *node;
   const char **fnames; Type **ftypes; int nfields;
 } StructInfo;
-typedef struct { const char *name; Type *type; const char *effect; const char *scope; } CapInfo;
+typedef struct { const char *name; Type *type; const char *effect;
+                 const char *kind; const char *scope; } CapInfo;
 static long long budget_cpu_ms, budget_mem_mb, budget_net_bytes;
 static int budget_cpu_set, budget_mem_set, budget_net_set; /* unset = unlimited */
 
@@ -890,7 +914,8 @@ static Type *resolve_type(Node *n) {
     return ty_make(!strcmp(name, "Map") ? TY_MAP : TY_RESULT, name, a, b);
   }
   /* capability / builtin named types */
-  static const char *named[] = {"Err", "Net", "IoRead", "IoWrite", "Clock",
+  static const char *named[] = {"Err", "Net", "IoRead", "IoWrite",
+                                "IoReadDir", "IoWriteDir", "Clock",
                                 "Rand", "Proc", "Args", "Caps", "Response",
                                 "ProcResult", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
@@ -903,7 +928,8 @@ static Type *resolve_type(Node *n) {
   if (find_struct(name)) return ty_make(TY_NAMED, name, NULL, NULL);
   const char *pool[128]; int np = 0;
   static const char *all[] = {"Int","Float","Bool","Str","Bytes","Unit","List",
-    "Map","Option","Result","Err","Net","IoRead","IoWrite","Clock","Rand",
+    "Map","Option","Result","Err","Net","IoRead","IoWrite","IoReadDir",
+    "IoWriteDir","Clock","Rand",
     "Proc","Args","Caps","Response","ProcResult", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
@@ -918,7 +944,8 @@ static void undefined_name(Node *n, const char *name) {
   const char *pool[256]; int np = 0;
   for (int i = 0; i < nvars && np < 200; i++) pool[np++] = vars[i].name;
   for (int i = 0; i < nfns && np < 240; i++) pool[np++] = fns[i].name;
-  static const char *bi[] = {"ok","err","some","none","unit","json","map",NULL};
+  static const char *bi[] = {"ok","err","some","none","unit","json","map",
+                             "str","list","err","option",NULL};
   for (int i = 0; bi[i] && np < 256; i++) pool[np++] = bi[i];
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", n, "defined name",
@@ -926,14 +953,22 @@ static void undefined_name(Node *n, const char *name) {
     cand, NULL, "undefined name '%s'", name);
 }
 
+/* builtin stdlib modules (M5): one entry per operation, module form
+   like json.int; a local variable with the same name shadows it */
+static int is_module_name(const char *name) {
+  static const char *mods[] = {"json","map","str","list","err","option",NULL};
+  for (int i = 0; mods[i]; i++) if (!strcmp(name, mods[i])) return 1;
+  return 0;
+}
+
 /* member access (non-call); returns type */
 static Type *check_member(Node *n) {
   Node *base = n->kids[0];
   const char *field = intern(n->text);
   if (base->kind == N_IDENT && !var_lookup(intern(base->text)) &&
-      (!strcmp(base->text, "json") || !strcmp(base->text, "map"))) {
+      is_module_name(base->text)) {
     sema_diag("error", "E_SEMA_010", n, "call",
-      "json/map members are functions; call them", NULL, NULL,
+      "stdlib module members are functions; call them", NULL, NULL,
       "'%s.%s' is a function, not a value", base->text, field);
     return &ty_unknown;
   }
@@ -962,6 +997,8 @@ static Type *check_member(Node *n) {
         "struct %s has no field '%s'", bt->name, field);
       return &ty_unknown;
     }
+    if (!strcmp(bt->name, "Err") && !strcmp(field, "code")) return &ty_str;
+    if (!strcmp(bt->name, "Err") && !strcmp(field, "message")) return &ty_str;
     if (!strcmp(bt->name, "Response") && !strcmp(field, "body")) return &ty_str;
     if (!strcmp(bt->name, "Response") && !strcmp(field, "status")) return &ty_int;
     if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "exit_code")) return &ty_int;
@@ -1002,34 +1039,174 @@ static Type *check_call(Node *n) {
   if (callee->kind == N_MEMBER) {
     Node *base = callee->kids[0];
     const char *m = intern(callee->text);
-    /* module calls: json.int(...), map.empty() */
+    /* module calls: json.int(...), str.find(...), list.push(...) */
     if (base->kind == N_IDENT && !var_lookup(intern(base->text)) &&
-        (!strcmp(base->text, "json") || !strcmp(base->text, "map"))) {
-      if (!strcmp(base->text, "map") && !strcmp(m, "empty")) {
-        check_args(n, 1, NULL, 0, "map.empty");
+        is_module_name(base->text)) {
+      const char *mod = base->text;
+      char what[64]; snprintf(what, sizeof what, "%s.%s", mod, m);
+      Type *err_ty = ty_make(TY_NAMED, intern("Err"), NULL, NULL);
+      if (!strcmp(mod, "map") && !strcmp(m, "empty")) {
+        check_args(n, 1, NULL, 0, what);
         return ty_make(TY_MAP, "Map", &ty_unknown, &ty_unknown);
       }
-      if (!strcmp(base->text, "json")) {
+      if (!strcmp(mod, "json")) {
         Type *want[2] = {&ty_str, &ty_str};
-        char what[64]; snprintf(what, sizeof what, "json.%s", m);
         if (!strcmp(m, "int")) { check_args(n, 1, want, 2, what);
-          return ty_make(TY_RESULT, "Result", &ty_int,
-                         ty_make(TY_NAMED, intern("Err"), NULL, NULL)); }
+          return ty_make(TY_RESULT, "Result", &ty_int, err_ty); }
         if (!strcmp(m, "str")) { check_args(n, 1, want, 2, what);
-          return ty_make(TY_RESULT, "Result", &ty_str,
-                         ty_make(TY_NAMED, intern("Err"), NULL, NULL)); }
+          return ty_make(TY_RESULT, "Result", &ty_str, err_ty); }
         if (!strcmp(m, "float")) { check_args(n, 1, want, 2, what);
-          return ty_make(TY_RESULT, "Result", &ty_float,
-                         ty_make(TY_NAMED, intern("Err"), NULL, NULL)); }
+          return ty_make(TY_RESULT, "Result", &ty_float, err_ty); }
         if (!strcmp(m, "bool")) { check_args(n, 1, want, 2, what);
-          return ty_make(TY_RESULT, "Result", &ty_bool,
-                         ty_make(TY_NAMED, intern("Err"), NULL, NULL)); }
+          return ty_make(TY_RESULT, "Result", &ty_bool, err_ty); }
       }
-      const char *pool[] = {"int","str","float","bool","empty"};
-      char cand[512]; candidates_json(m, pool, 5, cand, sizeof cand);
+      if (!strcmp(mod, "str")) {
+        if (!strcmp(m, "find")) {
+          Type *want[3] = {&ty_str, &ty_str, &ty_int};
+          check_args(n, 1, want, 3, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "slice")) {
+          Type *want[3] = {&ty_str, &ty_int, &ty_int};
+          check_args(n, 1, want, 3, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "byte_at")) {
+          Type *want[2] = {&ty_str, &ty_int};
+          check_args(n, 1, want, 2, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "intern")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "to_int")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return ty_make(TY_RESULT, "Result", &ty_int, err_ty);
+        }
+      }
+      if (!strcmp(mod, "list") &&
+          (!strcmp(m, "push") || !strcmp(m, "sort"))) {
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, !strcmp(m, "push") ? 2 : 1, what);
+          return &ty_unknown;
+        }
+        Type *lt = check_expr(n->kids[1]);
+        if (lt->kind != TY_LIST && lt->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "List",
+            "list.push/list.sort take a List as first argument",
+            NULL, NULL, "%s: expected List, found non-List", what);
+        if (!strcmp(m, "push")) {
+          if (n->nkids != 3)
+            sema_diag("error", "E_SEMA_003", n, "two arguments",
+              "list.push(xs, value) returns the updated list; assign it back",
+              NULL, NULL, "list.push takes 2 argument(s), found %d",
+              n->nkids - 1);
+          if (n->nkids > 2) {
+            Type *vt = check_expr(n->kids[2]);
+            if (lt->kind == TY_LIST)
+              expect_type(n->kids[2], lt->a, vt, "list.push value");
+          }
+          for (int i = 3; i < n->nkids; i++) check_expr(n->kids[i]);
+          return lt->kind == TY_LIST ? lt
+            : ty_make(TY_LIST, "List", &ty_unknown, NULL);
+        }
+        if (n->nkids != 2)
+          sema_diag("error", "E_SEMA_003", n, "one argument",
+            "list.sort(xs) returns a new sorted list", NULL, NULL,
+            "list.sort takes 1 argument, found %d", n->nkids - 1);
+        for (int i = 2; i < n->nkids; i++) check_expr(n->kids[i]);
+        if (lt->kind == TY_LIST && lt->a->kind != TY_INT &&
+            lt->a->kind != TY_STR && lt->a->kind != TY_UNKNOWN) {
+          char es[160]; type_str(lt->a, es, sizeof es);
+          sema_diag("error", "E_SEMA_002", n->kids[1], "List<Int> or List<Str>",
+            "only Int and Str lists sort; sort keys and look values up",
+            NULL, NULL, "list.sort does not sort List<%s>", es);
+        }
+        return lt->kind == TY_LIST ? lt
+          : ty_make(TY_LIST, "List", &ty_unknown, NULL);
+      }
+      if (!strcmp(mod, "map") && !strcmp(m, "put")) {
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, 3, what);
+          return &ty_unknown;
+        }
+        Type *mt = check_expr(n->kids[1]);
+        if (mt->kind != TY_MAP && mt->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Map",
+            "map.put takes a Map as first argument", NULL, NULL,
+            "map.put: expected Map, found non-Map");
+        if (n->nkids != 4)
+          sema_diag("error", "E_SEMA_003", n, "three arguments",
+            "map.put(m, key, value) returns the updated map; assign it back",
+            NULL, NULL, "map.put takes 3 argument(s), found %d", n->nkids - 1);
+        if (n->nkids > 2)
+          expect_type(n->kids[2], &ty_str, check_expr(n->kids[2]),
+                      "map.put key");
+        if (n->nkids > 3) {
+          Type *vt = check_expr(n->kids[3]);
+          if (mt->kind == TY_MAP)
+            expect_type(n->kids[3], mt->b, vt, "map.put value");
+        }
+        for (int i = 4; i < n->nkids; i++) check_expr(n->kids[i]);
+        return mt->kind == TY_MAP ? mt
+          : ty_make(TY_MAP, "Map", &ty_str, &ty_unknown);
+      }
+      if (!strcmp(mod, "map") && !strcmp(m, "keys")) {
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, 1, what);
+          return ty_make(TY_LIST, "List", &ty_str, NULL);
+        }
+        Type *mt = check_expr(n->kids[1]);
+        if (mt->kind != TY_MAP && mt->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Map",
+            "map.keys takes a Map", NULL, NULL,
+            "map.keys: expected Map, found non-Map");
+        if (n->nkids != 2)
+          sema_diag("error", "E_SEMA_003", n, "one argument",
+            "map.keys(m) returns the keys sorted ascending", NULL, NULL,
+            "map.keys takes 1 argument, found %d", n->nkids - 1);
+        for (int i = 2; i < n->nkids; i++) check_expr(n->kids[i]);
+        return ty_make(TY_LIST, "List", &ty_str, NULL);
+      }
+      if (!strcmp(mod, "err") && !strcmp(m, "make")) {
+        Type *want[2] = {&ty_str, &ty_str};
+        check_args(n, 1, want, 2, what);
+        return err_ty;
+      }
+      if (!strcmp(mod, "option") && !strcmp(m, "or")) {
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, 2, what);
+          return &ty_unknown;
+        }
+        Type *ot = check_expr(n->kids[1]);
+        if (ot->kind != TY_OPTION && ot->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Option",
+            "option.or takes an Option as first argument", NULL, NULL,
+            "option.or: expected Option, found non-Option");
+        if (n->nkids != 3)
+          sema_diag("error", "E_SEMA_003", n, "two arguments",
+            "option.or(opt, fallback) yields the value or the fallback",
+            NULL, NULL, "option.or takes 2 argument(s), found %d",
+            n->nkids - 1);
+        if (n->nkids > 2) {
+          Type *vt = check_expr(n->kids[2]);
+          if (ot->kind == TY_OPTION)
+            expect_type(n->kids[2], ot->a, vt, "option.or fallback");
+        }
+        for (int i = 3; i < n->nkids; i++) check_expr(n->kids[i]);
+        return ot->kind == TY_OPTION ? ot->a : &ty_unknown;
+      }
+      static const char *pool[] = {"int","str","float","bool","empty","put",
+        "keys","find","slice","byte_at","intern","to_int","push","sort",
+        "make","or"};
+      char cand[512]; candidates_json(m, pool, 16, cand, sizeof cand);
       sema_diag("error", "E_SEMA_006", callee, "known module function",
-        "json has int/str/float/bool; map has empty", cand, NULL,
-        "unknown function '%s.%s'", base->text, m);
+        "json: int/str/float/bool; str: find/slice/byte_at/intern/to_int; "
+        "list: push/sort; map: empty/put/keys; err: make; option: or",
+        cand, NULL, "unknown function '%s.%s'", mod, m);
       for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
       return &ty_unknown;
     }
@@ -1053,6 +1230,20 @@ static Type *check_call(Node *n) {
       check_args(n, 1, NULL, 0, "IoRead.read");
       require_effect("io.read", n, "IoRead.read");
       return ty_make(TY_RESULT, "Result", &ty_str,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir") && !strcmp(m, "read")) {
+      Type *want[1] = {&ty_str};
+      check_args(n, 1, want, 1, "IoReadDir.read");
+      require_effect("io.read", n, "IoReadDir.read");
+      return ty_make(TY_RESULT, "Result", &ty_str,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") && !strcmp(m, "write")) {
+      Type *want[2] = {&ty_str, &ty_str};
+      check_args(n, 1, want, 2, "IoWriteDir.write");
+      require_effect("io.write", n, "IoWriteDir.write");
+      return ty_make(TY_RESULT, "Result", &ty_unit,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") && !strcmp(m, "now")) {
@@ -1509,24 +1700,30 @@ static void register_program(Node *n) {
         }
         /* value must be a capability constructor: net.allow("..") etc. */
         Node *v = f->kids[0];
-        Type *t = &ty_unknown; const char *eff = NULL;
+        Type *t = &ty_unknown; const char *eff = NULL; const char *kind = NULL;
         int ok = 0;
         if (v->kind == N_CALL && v->kids[0]->kind == N_MEMBER &&
             v->kids[0]->kids[0]->kind == N_IDENT) {
           const char *mod = v->kids[0]->kids[0]->text;
           const char *meth = v->kids[0]->text;
-          struct { const char *mod, *meth, *type, *eff; int nargs; } ctors[] = {
-            {"net","allow","Net","net",1}, {"io","write","IoWrite","io.write",1},
-            {"io","read","IoRead","io.read",1}, {"clock","system","Clock","clock",0},
-            {"rand","system","Rand","rand",0}, {"proc","allow","Proc","proc",1},
-            {"args","system","Args","args",0},
-            {NULL,NULL,NULL,NULL,0}
+          struct { const char *mod, *meth, *type, *eff, *kind; int nargs; } ctors[] = {
+            {"net","allow","Net","net","net",1},
+            {"io","write","IoWrite","io.write","io.write",1},
+            {"io","read","IoRead","io.read","io.read",1},
+            {"io","write_dir","IoWriteDir","io.write","io.write_dir",1},
+            {"io","read_dir","IoReadDir","io.read","io.read_dir",1},
+            {"clock","system","Clock","clock","clock",0},
+            {"rand","system","Rand","rand","rand",0},
+            {"proc","allow","Proc","proc","proc",1},
+            {"args","system","Args","args","args",0},
+            {NULL,NULL,NULL,NULL,NULL,0}
           };
           for (int k = 0; ctors[k].mod; k++)
             if (!strcmp(mod, ctors[k].mod) && !strcmp(meth, ctors[k].meth)) {
               ok = 1;
               t = ty_make(TY_NAMED, intern(ctors[k].type), NULL, NULL);
               eff = ctors[k].eff;
+              kind = ctors[k].kind;
               if (v->nkids - 1 != ctors[k].nargs)
                 sema_diag("error", "E_SEMA_003", v, "matching argument count",
                   "capability constructors take a scope string (or none for clock/rand/args)",
@@ -1539,7 +1736,7 @@ static void register_program(Node *n) {
         }
         if (!ok)
           sema_diag("error", "E_SEMA_013", f,
-            "net.allow / io.write / io.read / clock.system / rand.system / proc.allow / args.system",
+            "net.allow / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system",
             "capabilities are created only by these constructors with a literal scope",
             NULL, NULL, "invalid capability constructor for '%s'", name);
         if (ncaps == capcaps) {
@@ -1549,7 +1746,7 @@ static void register_program(Node *n) {
         }
         const char *scope = (ok && v->nkids > 1 && v->kids[1]->kind == N_STR)
           ? intern(v->kids[1]->text) : "";
-        caps_tab[ncaps++] = (CapInfo){name, t, eff, scope};
+        caps_tab[ncaps++] = (CapInfo){name, t, eff, kind, scope};
       }
     }
   }
@@ -1577,9 +1774,13 @@ static void sema_check(Node *root) {
     if (n->kind == N_PROGRAM_DECL) register_program(n);
     else if (n->kind == N_STRUCT) {
       const char *name = intern(n->text);
-      if (find_struct(name)) {
+      StructInfo *prev_s = find_struct(name);
+      if (prev_s) {
         sema_diag("error", "E_SEMA_008", n, "unique struct name",
-          "rename one of them", NULL, NULL, "duplicate struct '%s'", name);
+          "rename one of them; module names are flat across files",
+          NULL, NULL, "duplicate struct '%s' (first defined at %s:%d)",
+          name, prev_s->node->file ? prev_s->node->file : "",
+          prev_s->node->line);
         continue;
       }
       if (nstructs == capstructs) {
@@ -1611,10 +1812,13 @@ static void sema_check(Node *root) {
     Node *n = root->kids[i];
     if (n->kind != N_FN) continue;
     const char *name = intern(n->text);
-    if (find_fn(name)) {
+    FnInfo *prev_f = find_fn(name);
+    if (prev_f) {
       sema_diag("error", "E_SEMA_008", n, "unique function name",
-        "rename one of them; there is no overloading", NULL, NULL,
-        "duplicate function '%s'", name);
+        "rename one of them; there is no overloading and module names "
+        "are flat across files", NULL, NULL,
+        "duplicate function '%s' (first defined at %s:%d)", name,
+        prev_f->node->file ? prev_f->node->file : "", prev_f->node->line);
       continue;
     }
     if (nfns == capfns) {
@@ -1774,6 +1978,174 @@ static char *read_file(const char *path) {
 }
 
 
+/* ---------- modules (M5) ----------
+   import "lexer.mou" at the top of a file pulls another file's
+   top-level fn/struct declarations into one flat namespace (no
+   module qualifier: one operation, one spelling, and the M6 compiler
+   can keep a single symbol table). Trade-off: names must be unique
+   across the whole program; duplicates are diagnosed with both file
+   locations. program/budget/caps live only in the main file.
+   Load order is deterministic depth-first pre-order: a file's own
+   declarations come before its imports', imports in written order,
+   each file included once (diamond imports deduplicate by canonical
+   path). Import paths are relative to the importing file and must
+   stay inside the main file's directory tree, lexically and after
+   realpath resolution (symlinks cannot escape either). */
+static char *normalize_path(const char *path) {
+  int absolute = path[0] == '/';
+  char *copy = arena_strndup(path, strlen(path));
+  const char *comps[512];
+  int ncomp = 0;
+  char *save = NULL;
+  for (char *tok = strtok_r(copy, "/", &save); tok;
+       tok = strtok_r(NULL, "/", &save)) {
+    if (!strcmp(tok, ".")) continue;
+    if (!strcmp(tok, "..")) {
+      if (ncomp > 0 && strcmp(comps[ncomp - 1], "..")) { ncomp--; continue; }
+      if (absolute) continue;
+      if (ncomp < 512) comps[ncomp++] = "..";
+      continue;
+    }
+    if (ncomp < 512) comps[ncomp++] = tok;
+  }
+  size_t need = 2;
+  for (int i = 0; i < ncomp; i++) need += strlen(comps[i]) + 1;
+  char *out = arena_alloc(need);
+  out[0] = 0;
+  if (absolute) strcat(out, "/");
+  for (int i = 0; i < ncomp; i++) {
+    if (i) strcat(out, "/");
+    strcat(out, comps[i]);
+  }
+  if (!out[0]) strcpy(out, ".");
+  return out;
+}
+static char *dir_of(const char *path) {
+  const char *slash = strrchr(path, '/');
+  if (!slash) return arena_strndup(".", 1);
+  if (slash == path) return arena_strndup("/", 1);
+  return arena_strndup(path, (size_t)(slash - path));
+}
+static int path_within(const char *root, const char *path) {
+  if (!strcmp(root, ".")) return path[0] != '/' &&
+    strcmp(path, "..") != 0 && strncmp(path, "../", 3) != 0;
+  if (!strcmp(root, "/")) return path[0] == '/';
+  size_t rl = strlen(root);
+  return !strcmp(path, root) ||
+         (strncmp(path, root, rl) == 0 && path[rl] == '/');
+}
+
+typedef struct { char *canon; char *display; int state; } ModuleFile;
+static ModuleFile *module_files;
+static int nmodule_files, capmodule_files;
+static Node *merged_root;
+static char *main_dir_norm, *main_dir_canon, *main_display;
+static const char *module_stack[128];
+static int module_depth;
+
+static void load_module(char *display, char *canon, int is_main,
+                        Node *import_node) {
+  for (int i = 0; i < nmodule_files; i++) {
+    if (strcmp(module_files[i].canon, canon)) continue;
+    if (module_files[i].state == 2) return; /* diamond: already merged */
+    /* state 1: on the load stack -> import cycle */
+    char chain[1024] = "";
+    for (int j = 0; j < module_depth; j++) {
+      if (j) strncat(chain, " -> ", sizeof chain - strlen(chain) - 1);
+      strncat(chain, module_stack[j], sizeof chain - strlen(chain) - 1);
+    }
+    strncat(chain, " -> ", sizeof chain - strlen(chain) - 1);
+    strncat(chain, display, sizeof chain - strlen(chain) - 1);
+    cur_file = import_node ? import_node->file : display;
+    diag("E_IMPORT_002", import_node ? import_node->line : 0,
+         import_node ? import_node->col : 0, "acyclic imports",
+         "break the cycle: move shared declarations into a third file "
+         "that both sides import",
+         "import cycle: %s", chain);
+  }
+  if (nmodule_files == capmodule_files) {
+    capmodule_files = capmodule_files ? capmodule_files * 2 : 16;
+    module_files = realloc(module_files,
+                           capmodule_files * sizeof(ModuleFile));
+    if (!module_files) exit(2);
+  }
+  int self = nmodule_files++;
+  module_files[self] = (ModuleFile){canon, display, 1};
+  if (module_depth < 128) module_stack[module_depth++] = display;
+
+  cur_file = display;
+  char *src = read_file(display);
+  ntokens = 0;
+  lex(src);
+  pos = 0;
+  Node *root = parse_file();
+  if (!is_main)
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == N_PROGRAM_DECL) {
+        cur_file = display;
+        diag("E_IMPORT_004", root->kids[i]->line, root->kids[i]->col,
+             "program block only in the main file",
+             "move program/budget/caps to the main file; imported files "
+             "contain only fn/struct (and their own imports)",
+             "program block in imported file '%s'", display);
+      }
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind != N_IMPORT) add(merged_root, root->kids[i]);
+  for (int i = 0; i < root->nkids; i++) {
+    Node *imp = root->kids[i];
+    if (imp->kind != N_IMPORT) continue;
+    const char *rel = imp->text;
+    size_t rl = strlen(rel);
+    cur_file = imp->file;
+    if (rl < 5 || strcmp(rel + rl - 4, ".mou") != 0 || rel[0] == '/' ||
+        strchr(rel, '\\'))
+      diag("E_IMPORT_003", imp->line, imp->col,
+           "relative .mou path inside the main file's directory tree",
+           "import paths look like import \"lexer.mou\" or "
+           "import \"sub/parser.mou\"",
+           "invalid import path '%s'", rel);
+    char *joined = arena_alloc(strlen(display) + rl + 2);
+    sprintf(joined, "%s/%s", dir_of(display), rel);
+    char *disp2 = normalize_path(joined);
+    if (!path_within(main_dir_norm, disp2))
+      diag("E_IMPORT_003", imp->line, imp->col,
+           "import inside the main file's directory tree",
+           "imports cannot escape the main file's directory with ../; "
+           "move the file inside or make the main file the tree root",
+           "import '%s' escapes the program directory", rel);
+    char canon_buf[PATH_MAX];
+    if (!realpath(disp2, canon_buf))
+      diag("E_IMPORT_001", imp->line, imp->col, "readable module file",
+           "check the path; imports are relative to the importing file",
+           "cannot open imported file '%s'", disp2);
+    if (!path_within(main_dir_canon, canon_buf))
+      diag("E_IMPORT_003", imp->line, imp->col,
+           "import inside the main file's directory tree",
+           "the import resolves (via symlink) outside the program "
+           "directory; imports cannot escape it",
+           "import '%s' resolves outside the program directory", rel);
+    load_module(disp2, arena_strndup(canon_buf, strlen(canon_buf)), 0, imp);
+  }
+  module_files[self].state = 2;
+  if (module_depth > 0) module_depth--;
+}
+
+static Node *load_program(const char *srcpath) {
+  main_display = normalize_path(srcpath);
+  main_dir_norm = dir_of(main_display);
+  char canon_buf[PATH_MAX];
+  main_dir_canon = realpath(main_dir_norm, canon_buf)
+    ? arena_strndup(canon_buf, strlen(canon_buf)) : main_dir_norm;
+  cur_file = main_display;
+  merged_root = node(N_PROGRAM_DECL, "<file>", NULL);
+  merged_root->text = arena_strndup("<file>", 6);
+  if (!realpath(main_display, canon_buf))
+    read_file(main_display); /* diagnoses E_IO_001 / E_LEX_004 */
+  load_module(main_display, arena_strndup(canon_buf, strlen(canon_buf)),
+              1, NULL);
+  return merged_root;
+}
+
 /* ---------- C code generation (M3) ---------- */
 /* Generates C11 (GNU statement expressions for `?`), links runtime/mou_rt.c.
    Backend is replaceable: M4 will emit x86-64 assembly from the same AST.
@@ -1803,7 +2175,8 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
       else if (!strcmp(t->name, "Caps")) snprintf(buf, cap, "MouCapsGen");
       else if (!strcmp(t->name, "ProcResult")) snprintf(buf, cap, "MouProcResult");
       else if (!strcmp(t->name, "Net") || !strcmp(t->name, "IoRead") ||
-               !strcmp(t->name, "IoWrite") || !strcmp(t->name, "Clock") ||
+               !strcmp(t->name, "IoWrite") || !strcmp(t->name, "IoReadDir") ||
+               !strcmp(t->name, "IoWriteDir") || !strcmp(t->name, "Clock") ||
                !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc") ||
                !strcmp(t->name, "Args"))
         snprintf(buf, cap, "MouCap");
@@ -1836,7 +2209,11 @@ static void print_c_string(const char *s) {
 static void gen_expr(Node *n);
 static void gen_stmt(Node *n);
 
-/* box expression node n (type from sema backfill) into MouVal */
+static void gen_box_var(const char *name, Type *t);
+/* box expression node n (type from sema backfill) into MouVal.
+   Ptr-boxed kinds carry distinct runtime tags (M5) so equality is
+   deep; a struct boxes as an array of MouVal field slots, the same
+   shape the asm backend uses, and gen_unbox_var reconstructs it. */
 static void gen_box_expr(Node *n) {
   Type *t = n->ty;
   if (!t || t->kind == TY_UNKNOWN) {
@@ -1848,7 +2225,10 @@ static void gen_box_expr(Node *n) {
     int id = tmp_counter++;
     fprintf(out, "({ %s _bt%d = ", ct, id);
     gen_expr(n);
-    fprintf(out, "; mou_box_ptr(&_bt%d, sizeof _bt%d); })", id, id);
+    char var[64]; snprintf(var, sizeof var, "_bt%d", id);
+    fputs("; ", out);
+    gen_box_var(var, t);
+    fputs("; })", out);
     return;
   }
   const char *fn = "mou_box_unit";
@@ -1874,8 +2254,36 @@ static void gen_box_var(const char *name, Type *t) {
     fprintf(out, "((void)(%s), mou_box_unit(0))", name);
     return;
   }
+  if (t->kind == TY_NAMED && find_struct(t->name)) {
+    StructInfo *st = find_struct(t->name);
+    int id = tmp_counter++;
+    fprintf(out, "({ MouVal *_bs%d = mou_alloc(sizeof(MouVal) * %d); ",
+            id, st->nfields ? st->nfields : 1);
+    for (int j = 0; j < st->nfields; j++) {
+      char field[512];
+      snprintf(field, sizeof field, "(%s).mou_f_%s", name, st->fnames[j]);
+      fprintf(out, "_bs%d[%d] = ", id, j);
+      gen_box_var(field, st->ftypes[j]);
+      fputs("; ", out);
+    }
+    fprintf(out, "mou_box_struct(_bs%d, sizeof(MouVal) * %d); })",
+            id, st->nfields);
+    return;
+  }
   if (type_is_ptr_boxed(t)) {
-    fprintf(out, "mou_box_ptr(&%s, sizeof %s)", name, name);
+    const char *fn = "mou_box_ptr";
+    if (t->kind == TY_LIST) fn = "mou_box_list";
+    else if (t->kind == TY_MAP) fn = "mou_box_map";
+    else if (t->kind == TY_OPTION) fn = "mou_box_option";
+    else if (t->kind == TY_RESULT) fn = "mou_box_result";
+    else if (t->kind == TY_NAMED && !strcmp(t->name, "Caps"))
+      fn = "mou_box_caps";
+    else if (t->kind == TY_NAMED && !strcmp(t->name, "ProcResult"))
+      fn = "mou_box_procresult";
+    if (!strcmp(fn, "mou_box_caps"))
+      fprintf(out, "mou_box_caps(&(%s), sizeof(%s))", name, name);
+    else
+      fprintf(out, "%s(%s)", fn, name);
     return;
   }
   const char *fn = "mou_box_unit";
@@ -1900,6 +2308,23 @@ static void gen_unbox_var(const char *val, Type *t) {
     fprintf(out, "((void)(%s), 0)", val);
     return;
   }
+  if (t->kind == TY_NAMED && find_struct(t->name)) {
+    StructInfo *st = find_struct(t->name);
+    int id = tmp_counter++;
+    fprintf(out, "({ MouVal *_us%d = (MouVal *)(%s).ptr; %s _ur%d; ",
+            id, val, ct, id);
+    if (st->nfields == 0)
+      fprintf(out, "_ur%d.mou_dummy = 0; ", id);
+    for (int j = 0; j < st->nfields; j++) {
+      char slot[64];
+      snprintf(slot, sizeof slot, "_us%d[%d]", id, j);
+      fprintf(out, "_ur%d.mou_f_%s = ", id, st->fnames[j]);
+      gen_unbox_var(slot, st->ftypes[j]);
+      fputs("; ", out);
+    }
+    fprintf(out, "_ur%d; })", id);
+    return;
+  }
   if (type_is_ptr_boxed(t)) {
     fprintf(out, "(*(%s *)(%s).ptr)", ct, val);
     return;
@@ -1917,30 +2342,6 @@ static void gen_unbox_var(const char *val, Type *t) {
   }
   fprintf(out, "(%s).%s", val, field);
 }
-/* unbox MouVal produced by a runtime call: gen_call prints the call */
-static void gen_unbox_call_open(Type *t) {
-  char ct[128]; ctype_str(t, ct, sizeof ct);
-  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) fputs("((void)(", out);
-  else if (type_is_ptr_boxed(t)) fprintf(out, "(*(%s *)((MouVal)(", ct);
-  else fputs("((MouVal)(", out);
-}
-static void gen_unbox_call_close(Type *t) {
-  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) { fputs("), 0)", out); return; }
-  if (type_is_ptr_boxed(t)) { fputs(")).ptr)", out); return; }
-  const char *field = "i";
-  switch (t->kind) {
-    case TY_FLOAT: field = "f"; break;
-    case TY_STR: case TY_BYTES: field = "s"; break;
-    case TY_NAMED:
-      if (!strcmp(t->name, "Err")) field = "err";
-      else if (!strcmp(t->name, "Response")) field = "resp";
-      else field = "cap";
-      break;
-    default: break;
-  }
-  fprintf(out, ")).%s", field);
-}
-
 static void gen_eq_expr(Node *l, Node *r) {
   Type *t = l->ty;
   if (t && t->kind == TY_NAMED && find_struct(t->name)) {
@@ -1968,11 +2369,41 @@ static void gen_call(Node *n) {
   if (callee->kind == N_MEMBER) {
     Node *base = callee->kids[0];
     const char *m = callee->text;
-    if (base->kind == N_IDENT && !base->uid &&
-        (!strcmp(base->text, "json") || !strcmp(base->text, "map"))) {
-      if (!strcmp(base->text, "map")) { fputs("mou_map_new()", out); return; }
-      fprintf(out, "mou_json_%s(", m);
-      gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]); fputc(')', out);
+    if (base->kind == N_IDENT && !base->uid && is_module_name(base->text)) {
+      const char *mod = base->text;
+      if (!strcmp(mod, "json")) {
+        fprintf(out, "mou_json_%s(", m);
+        gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
+        fputc(')', out);
+        return;
+      }
+      if (!strcmp(mod, "map") && !strcmp(m, "empty")) {
+        fputs("mou_map_new()", out);
+        return;
+      }
+      if (!strcmp(mod, "option")) { /* option.or(opt, fallback) */
+        int id = tmp_counter++;
+        fprintf(out, "({ MouVal _or%d = mou_option_or(", id);
+        gen_expr(n->kids[1]);
+        fputs(", ", out);
+        gen_box_expr(n->kids[2]);
+        fprintf(out, "); ");
+        char var[64]; snprintf(var, sizeof var, "_or%d", id);
+        gen_unbox_var(var, n->ty);
+        fputs("; })", out);
+        return;
+      }
+      /* str/list/map/err: runtime name is mou_<mod>_<fn>, except
+         list.push/sort and map.put/keys take a boxed element/value */
+      fprintf(out, "mou_%s_%s(", mod, m);
+      for (int i = 1; i < n->nkids; i++) {
+        if (i > 1) fputs(", ", out);
+        int boxed = (!strcmp(mod, "list") && !strcmp(m, "push") && i == 2) ||
+                    (!strcmp(mod, "map") && !strcmp(m, "put") && i == 3);
+        if (boxed) gen_box_expr(n->kids[i]);
+        else gen_expr(n->kids[i]);
+      }
+      fputc(')', out);
       return;
     }
     Type *bt = base->ty;
@@ -1986,6 +2417,15 @@ static void gen_call(Node *n) {
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead")) {
       fputs("mou_cap_io_read(", out); gen_expr(base); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir")) {
+      fputs("mou_cap_io_read_dir(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir")) {
+      fputs("mou_cap_io_write_dir(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Clock")) {
       fputs("mou_cap_clock_now(", out); gen_expr(base); fputc(')', out); return;
@@ -2109,7 +2549,8 @@ static void gen_expr(Node *n) {
       /* struct field / Response.body / Response.status */
       fputc('(', out); gen_expr(base);
       if (bt && bt->kind == TY_NAMED &&
-          (!strcmp(bt->name, "Response") || !strcmp(bt->name, "ProcResult")))
+          (!strcmp(bt->name, "Response") || !strcmp(bt->name, "ProcResult") ||
+           !strcmp(bt->name, "Err")))
         fprintf(out, ").%s", n->text);
       else
         fprintf(out, ").mou_f_%s", n->text);
@@ -2118,11 +2559,15 @@ static void gen_expr(Node *n) {
     case N_CALL: gen_call(n); return;
     case N_INDEX: {
       Type *bt = n->kids[0]->ty;
-      gen_unbox_call_open(n->ty);
+      int id = tmp_counter++;
+      fprintf(out, "({ MouVal _ix%d = ", id);
       if (bt && bt->kind == TY_MAP) fputs("mou_map_get_val(", out);
       else fputs("mou_list_get_val(", out);
-      gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
-      gen_unbox_call_close(n->ty);
+      gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]);
+      fprintf(out, "); ");
+      char var[64]; snprintf(var, sizeof var, "_ix%d", id);
+      gen_unbox_var(var, n->ty);
+      fputs("; })", out);
       return;
     }
     case N_TRY: {
@@ -2315,13 +2760,17 @@ static void gen_stmt(Node *n) {
         fprintf(out, "mou_deferred_push(mou_deferred_wrap_%s_%d, _dc%d, ",
                 site->fn->name, site->index, id);
         print_c_string(gen_fn->name);
-        fprintf(out, ", \"ensure\", %d, %d); }\n", n->line, n->col);
+        fprintf(out, ", \"ensure\", %d, %d, ", n->line, n->col);
+        print_c_string(n->file ? n->file : "");
+        fputs("); }\n", out);
       } else {
         fprintf(out, "if (!(");
         gen_expr(n->kids[0]);
         fprintf(out, ")) mou_contract_panic(");
         print_c_string(gen_fn->name);
-        fprintf(out, ", \"%s\", %d, %d);\n", kind, n->line, n->col);
+        fprintf(out, ", \"%s\", %d, %d, ", kind, n->line, n->col);
+        print_c_string(n->file ? n->file : "");
+        fputs(");\n", out);
       }
       return;
     }
@@ -2395,8 +2844,11 @@ static void gen_eq_field(Type *t, const char *a, const char *b) {
     return;
   }
   if (t && type_is_ptr_boxed(t)) {
-    fprintf(out, "mou_val_eq(mou_box_ptr(&(%s), sizeof(%s)), "
-                 "mou_box_ptr(&(%s), sizeof(%s)))", a, a, b, b);
+    fputs("mou_val_eq(", out);
+    gen_box_var(a, t);
+    fputs(", ", out);
+    gen_box_var(b, t);
+    fputc(')', out);
     return;
   }
   if (t && t->kind == TY_NAMED && !strcmp(t->name, "Err")) {
@@ -2512,7 +2964,9 @@ static void codegen(Node *root, const char *srcpath) {
       gen_expr(k->kids[0]);
       fputs(")) mou_contract_panic(", out);
       print_c_string(f->name);
-      fprintf(out, ", \"requires\", %d, %d);\n", k->line, k->col);
+      fprintf(out, ", \"requires\", %d, %d, ", k->line, k->col);
+      print_c_string(k->file ? k->file : "");
+      fputs(");\n", out);
     }
     Node *body = NULL;
     for (int j = 0; j < f->node->nkids; j++)
@@ -2532,7 +2986,9 @@ static void codegen(Node *root, const char *srcpath) {
       subst_name = NULL;
       fputs(")) mou_contract_panic(", out);
       print_c_string(f->name);
-      fprintf(out, ", \"ensures\", %d, %d);\n", k->line, k->col);
+      fprintf(out, ", \"ensures\", %d, %d, ", k->line, k->col);
+      print_c_string(k->file ? k->file : "");
+      fputs(");\n", out);
     }
     if (nlimits) fprintf(out, "mou_limit_pop(%d);\n", nlimits);
     fputs("mou_depth_exit();\nreturn _mou_result;\n}\n\n", out);
@@ -2549,7 +3005,7 @@ static void codegen(Node *root, const char *srcpath) {
   fputs("  MouCapsGen mou_caps = {0};\n  (void)mou_caps;\n", out);
   for (int i = 0; i < ncaps; i++) {
     fprintf(out, "  mou_caps.mou_cap_%s = (MouCap){", caps_tab[i].name);
-    print_c_string(caps_tab[i].effect ? caps_tab[i].effect : "");
+    print_c_string(caps_tab[i].kind ? caps_tab[i].kind : "");
     fputs(", ", out);
     print_c_string(caps_tab[i].scope ? caps_tab[i].scope : "");
     fputs("};\n", out);
@@ -2603,12 +3059,18 @@ static void codegen(Node *root, const char *srcpath) {
 #define ASM_F_RESP_BODY_DATA 72
 #define ASM_F_RESP_BODY_LEN 80
 #define ASM_F_RESP_STATUS 88
+#define ASM_F_ERR_CODE_DATA 40
+#define ASM_F_ERR_CODE_LEN 48
+#define ASM_F_ERR_MSG_DATA 56
+#define ASM_F_ERR_MSG_LEN 64
 #define ASM_F_CAP_KIND 96
 #define ASM_F_CAP_SCOPE 104
 #define ASM_F_PTR 112
 #define ASM_F_SIZE 120
 enum { ASM_TAG_UNIT, ASM_TAG_INT, ASM_TAG_FLOAT, ASM_TAG_BOOL, ASM_TAG_STR,
-       ASM_TAG_ERR, ASM_TAG_RESPONSE, ASM_TAG_CAP, ASM_TAG_PTR };
+       ASM_TAG_ERR, ASM_TAG_RESPONSE, ASM_TAG_CAP, ASM_TAG_PTR,
+       ASM_TAG_LIST, ASM_TAG_MAP, ASM_TAG_OPTION, ASM_TAG_RESULT,
+       ASM_TAG_STRUCT, ASM_TAG_CAPS, ASM_TAG_PROCRESULT }; /* = runtime tags */
 
 /* interned rodata constants, in first-use order */
 typedef struct { char *data; int len; } AsmStr;
@@ -2720,6 +3182,8 @@ static void asm_contract_panic_call(const char *kind, Node *n) {
   asm_emit("    leaq .Lstr%d(%%rip), %%rsi\n", asm_intern_cstr(kind));
   asm_emit("    movl $%d, %%edx\n", n->line);
   asm_emit("    movl $%d, %%ecx\n", n->col);
+  asm_emit("    leaq .Lstr%d(%%rip), %%r8\n",
+           asm_intern_cstr(n->file ? n->file : ""));
   asm_call("mou_contract_panic");
 }
 
@@ -2732,21 +3196,22 @@ static void asm_gen_call(Node *n, int dest) {
   if (callee->kind == N_MEMBER) {
     Node *base = callee->kids[0];
     const char *m = callee->text;
-    if (base->kind == N_IDENT && !base->uid &&
-        (!strcmp(base->text, "json") || !strcmp(base->text, "map"))) {
-      if (!strcmp(base->text, "map")) { /* map.empty() */
+    if (base->kind == N_IDENT && !base->uid && is_module_name(base->text)) {
+      /* every stdlib helper has shape (out, arg0, arg1, arg2) */
+      if (!strcmp(base->text, "map") && !strcmp(m, "empty")) {
         asm_lea_slot("%rdi", dest);
         asm_call("mou_asm_map_new");
         return;
       }
-      int t = asm_temp_claim(2);
-      asm_gen_expr(n->kids[1], asm_temp_off(t));
-      asm_gen_expr(n->kids[2], asm_temp_off(t + 1));
+      int t = asm_temp_claim(nargs);
+      for (int i = 0; i < nargs; i++)
+        asm_gen_expr(n->kids[1 + i], asm_temp_off(t + i));
+      static const char *regs[] = {"%rsi", "%rdx", "%rcx"};
       asm_lea_slot("%rdi", dest);
-      asm_lea_slot("%rsi", asm_temp_off(t));
-      asm_lea_slot("%rdx", asm_temp_off(t + 1));
-      asm_emit("    call mou_asm_json_%s\n", m);
-      asm_temp_release(2);
+      for (int i = 0; i < nargs && i < 3; i++)
+        asm_lea_slot(regs[i], asm_temp_off(t + i));
+      asm_emit("    call mou_asm_%s_%s\n", base->text, m);
+      asm_temp_release(nargs);
       return;
     }
     Type *bt = base->ty;
@@ -2762,15 +3227,21 @@ static void asm_gen_call(Node *n, int dest) {
       { helper = "mou_asm_cap_proc_run"; helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Args"))
       { helper = "mou_asm_cap_args_list"; helper_args = 0; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir"))
+      { helper = "mou_asm_cap_io_read_dir"; helper_args = 1; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
+      { helper = "mou_asm_cap_io_write_dir"; helper_args = 2; }
     else if (bt && bt->kind == TY_MAP)
       { helper = "mou_asm_map_get"; helper_args = 1; }
     if (helper) {
       int t = asm_temp_claim(1 + helper_args);
       asm_gen_expr(base, asm_temp_off(t));
-      if (helper_args) asm_gen_expr(n->kids[1], asm_temp_off(t + 1));
+      for (int i = 0; i < helper_args; i++)
+        asm_gen_expr(n->kids[1 + i], asm_temp_off(t + 1 + i));
       asm_lea_slot("%rdi", dest);
       asm_lea_slot("%rsi", asm_temp_off(t));
-      if (helper_args) asm_lea_slot("%rdx", asm_temp_off(t + 1));
+      if (helper_args > 0) asm_lea_slot("%rdx", asm_temp_off(t + 1));
+      if (helper_args > 1) asm_lea_slot("%rcx", asm_temp_off(t + 2));
       asm_call(helper);
       asm_temp_release(1 + helper_args);
       return;
@@ -2926,6 +3397,12 @@ static void asm_gen_member(Node *n, int dest) {
                asm_disp(boff, ASM_F_RESP_BODY_LEN));
       asm_store_str(dest);
     }
+  } else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Err")) {
+    int foff = !strcmp(n->text, "code") ? ASM_F_ERR_CODE_DATA
+                                        : ASM_F_ERR_MSG_DATA;
+    asm_emit("    movq %d(%%rbp), %%r10\n", asm_disp(boff, foff));
+    asm_emit("    movq %d(%%rbp), %%r11\n", asm_disp(boff, foff + 8));
+    asm_store_str(dest);
   } else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "ProcResult")) {
     asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(boff, ASM_F_PTR));
     if (!strcmp(n->text, "exit_code")) {
@@ -3149,7 +3626,7 @@ static void asm_gen_expr(Node *n, int dest) {
         asm_emit("    rep movsq\n");
       }
       asm_zero_slot(dest);
-      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_PTR,
+      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_STRUCT,
                asm_disp(dest, ASM_F_TAG));
       asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_PTR));
       asm_emit("    movq $%d, %d(%%rbp)\n", size, asm_disp(dest, ASM_F_SIZE));
@@ -3286,7 +3763,12 @@ static void asm_gen_stmt(Node *n) {
                  asm_intern_cstr("ensure"));
         asm_emit("    movl $%d, %%r8d\n", n->line);
         asm_emit("    movl $%d, %%r9d\n", n->col);
+        asm_emit("    pushq $0\n"); /* alignment pad above stack arg */
+        asm_emit("    leaq .Lstr%d(%%rip), %%rax\n",
+                 asm_intern_cstr(n->file ? n->file : ""));
+        asm_emit("    pushq %%rax\n");
         asm_call("mou_deferred_push");
+        asm_emit("    addq $16, %%rsp\n");
       } else {
         asm_gen_contract_check(n,
                                n->kind == N_REQUIRE ? "require" : "ensure");
@@ -3604,14 +4086,14 @@ static void asm_gen_entry(FnInfo *main_fn) {
     asm_emit("    movq %%rax, %%r10\n");
     for (int i = 0; i < ncaps; i++) {
       asm_emit("    leaq .Lstr%d(%%rip), %%rax\n",
-               asm_intern_cstr(caps_tab[i].effect ? caps_tab[i].effect : ""));
+               asm_intern_cstr(caps_tab[i].kind ? caps_tab[i].kind : ""));
       asm_emit("    movq %%rax, %d(%%r10)\n", i * 16);
       asm_emit("    leaq .Lstr%d(%%rip), %%rax\n",
                asm_intern_cstr(caps_tab[i].scope ? caps_tab[i].scope : ""));
       asm_emit("    movq %%rax, %d(%%r10)\n", i * 16 + 8);
     }
     asm_zero_slot(256);
-    asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_PTR,
+    asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_CAPS,
              asm_disp(256, ASM_F_TAG));
     asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(256, ASM_F_PTR));
     asm_emit("    movq $%d, %d(%%rbp)\n", size, asm_disp(256, ASM_F_SIZE));
@@ -3674,7 +4156,9 @@ static void codegen_asm(Node *root, const char *srcpath) {
     }
   }
   for (int i = 0; i < asm_nfloats; i++) {
-    asm_emit("    .align 8\n");
+    /* align 16: xorpd (float negation) faults on unaligned operands;
+       align 8 was a latent crash depending on rodata layout parity */
+    asm_emit("    .align 16\n");
     asm_emit(".Lf%d:\n", i);
     asm_emit("    .quad 0x%llx\n", (unsigned long long)asm_floats[i]);
   }
@@ -3871,9 +4355,8 @@ int main(int argc, char **argv) {
                     "<file.mou> [-o prog]\n", argv[0], argv[0]);
     return 2;
   }
-  char *src = read_file(srcpath);
-  lex(src);
-  Node *root = parse_file();
+  Node *root = load_program(srcpath);
+  srcpath = main_display; /* normalized spelling: deterministic output */
   sema_check(root);
   if (sema_errors > 0) return 1;
   if (!build) { dump(root, 0); return 0; }

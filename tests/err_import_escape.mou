@@ -1,0 +1,2 @@
+import "../outside.mou"
+fn main() -> Int { return 0 }

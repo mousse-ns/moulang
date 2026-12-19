@@ -1,0 +1,5 @@
+import "../lib.mou"
+
+fn deep_value() -> Int {
+  return point_sum(Point { x: 20, y: 22 })
+}

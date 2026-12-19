@@ -1,4 +1,4 @@
-/* Moulang runtime implementation (M4). See mou_rt.h.
+/* Moulang runtime implementation (M5). See mou_rt.h.
    Network goes through the system curl binary (fork/exec, no shell),
    after the capability scope (host allowlist) has been checked.
    proc.run fork/execvp's the single command named by its capability. */
@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <limits.h>
 
 MouBudget mou_budget;
 
@@ -63,17 +64,20 @@ static void json_escape_out(const char *s, int64_t len) {
 /* runtime diagnostics share the compiler's JSON field shape */
 _Noreturn void mou_panic(const char *code, const char *message) {
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
-  fputs("\",\"level\":\"error\",\"line\":0,\"col\":0,\"message\":\"", stderr);
+  fputs("\",\"level\":\"error\",\"file\":\"\",\"line\":0,\"col\":0,"
+        "\"message\":\"", stderr);
   json_escape_out(message, (int64_t)strlen(message));
   fputs("\",\"expected\":\"\",\"fix_hint\":\"\",\"candidates\":[],"
         "\"retry\":false}\n", stderr);
   exit(3);
 }
 _Noreturn void mou_contract_panic(const char *fn, const char *contract,
-                                  int line, int col) {
+                                  int line, int col, const char *file) {
+  fputs("{\"code\":\"E_CONTRACT_001\",\"level\":\"error\",\"file\":\"",
+        stderr);
+  json_escape_out(file ? file : "", (int64_t)strlen(file ? file : ""));
   fprintf(stderr,
-          "{\"code\":\"E_CONTRACT_001\",\"level\":\"error\","
-          "\"line\":%d,\"col\":%d,\"message\":\"contract violated: %s in fn ",
+          "\",\"line\":%d,\"col\":%d,\"message\":\"contract violated: %s in fn ",
           line, col, contract);
   json_escape_out(fn, (int64_t)strlen(fn));
   fputs("\",\"expected\":\"", stderr); fputs(contract, stderr);
@@ -145,20 +149,20 @@ static void effect_charge_or_panic(const char *effect) {
 typedef struct {
   MouDeferredCheck check;
   MouVal *caps;
-  const char *fn, *contract;
+  const char *fn, *contract, *file;
   int line, col;
 } Deferred;
 static Deferred *deferred;
 static int ndeferred, capdeferred;
 void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
                        const char *fn, const char *contract,
-                       int line, int col) {
+                       int line, int col, const char *file) {
   if (ndeferred == capdeferred) {
     capdeferred = capdeferred ? capdeferred * 2 : 32;
     deferred = realloc(deferred, (size_t)capdeferred * sizeof(Deferred));
     if (!deferred) mou_panic("E_BUDGET", "out of memory");
   }
-  deferred[ndeferred++] = (Deferred){check, caps, fn, contract, line, col};
+  deferred[ndeferred++] = (Deferred){check, caps, fn, contract, file, line, col};
 }
 int mou_deferred_mark(void) { return ndeferred; }
 void mou_deferred_run(int mark, MouVal result) {
@@ -173,7 +177,7 @@ void mou_deferred_run(int mark, MouVal result) {
   for (int i = 0; i < count; i++)
     if (!entries[i].check(entries[i].caps, result))
       mou_contract_panic(entries[i].fn, entries[i].contract,
-                         entries[i].line, entries[i].col);
+                         entries[i].line, entries[i].col, entries[i].file);
   free(entries);
 }
 
@@ -241,6 +245,59 @@ MouStr mou_float_str(double v) {
 }
 MouStr mou_bool_str(int v) { return mou_str_lit(v ? "true" : "false", v ? 4 : 5); }
 
+/* M5 string stdlib. Indices are byte offsets (Str is UTF-8 bytes);
+   slice clamps both ends into [0, len] and yields "" when start > end,
+   so it is total: lexer/parser code never panics on a slice. */
+MouStr mou_str_slice(MouStr s, int64_t start, int64_t end) {
+  if (start < 0) start = 0;
+  if (end > s.len) end = s.len;
+  if (start > s.len) start = s.len;
+  if (end < start) end = start;
+  int64_t n = end - start;
+  char *buf = mou_alloc((size_t)n + 1);
+  memcpy(buf, s.data + start, (size_t)n);
+  MouStr r = {buf, n};
+  return r;
+}
+/* first index >= start where needle occurs, else -1; empty needle
+   matches at clamp(start). The start parameter is what makes repeated
+   scanning (HTML tables, lexer) one entry instead of slice-and-search. */
+int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start) {
+  if (start < 0) start = 0;
+  if (needle.len == 0) return start <= hay.len ? start : -1;
+  for (int64_t i = start; i + needle.len <= hay.len; i++) {
+    mou_budget_checkpoint();
+    if (!memcmp(hay.data + i, needle.data, (size_t)needle.len)) return i;
+  }
+  return -1;
+}
+int64_t mou_str_byte_at(MouStr s, int64_t idx) {
+  if (idx < 0 || idx >= s.len) return -1;
+  return (unsigned char)s.data[idx];
+}
+/* interned strings: equal contents share one canonical copy, so a
+   symbol table can store/compare Str values without duplicating bytes.
+   Value semantics are unchanged (== was already by content). */
+typedef struct Interned { MouStr s; struct Interned *next; } Interned;
+static Interned *interned_tab[1024];
+MouStr mou_str_intern(MouStr s) {
+  unsigned h = 5381;
+  for (int64_t i = 0; i < s.len; i++)
+    h = h * 33 + (unsigned char)s.data[i];
+  for (Interned *e = interned_tab[h % 1024]; e; e = e->next)
+    if (mou_str_eq(e->s, s)) return e->s;
+  char *copy = mou_alloc((size_t)s.len + 1);
+  memcpy(copy, s.data, (size_t)s.len);
+  Interned *e = mou_alloc(sizeof(Interned));
+  e->s = (MouStr){copy, s.len};
+  e->next = interned_tab[h % 1024];
+  interned_tab[h % 1024] = e;
+  return e->s;
+}
+/* strict integer parse: optional '-', digits only, whole string,
+   no whitespace/plus/underscores; overflow is Err, never wraparound */
+MouResult mou_str_to_int(MouStr s); /* fwd: mou_err_result defined below */
+
 /* ---------- boxing ---------- */
 static MouVal val_tag(int tag) { MouVal v; memset(&v, 0, sizeof v); v.tag = tag; return v; }
 MouVal mou_box_unit(int v) { (void)v; return val_tag(MOU_TAG_UNIT); }
@@ -253,6 +310,18 @@ MouVal mou_box_response(MouResponse v) { MouVal x = val_tag(MOU_TAG_RESPONSE); x
 MouVal mou_box_cap(MouCap v) { MouVal x = val_tag(MOU_TAG_CAP); x.cap = v; return x; }
 MouVal mou_box_ptr(const void *p, size_t n) {
   MouVal x = val_tag(MOU_TAG_PTR); x.ptr = mou_dup(p, n); x.size = n; return x;
+}
+static MouVal box_tagged(int tag, const void *p, size_t n) {
+  MouVal x = val_tag(tag); x.ptr = mou_dup(p, n); x.size = n; return x;
+}
+MouVal mou_box_list(MouList v) { return box_tagged(MOU_TAG_LIST, &v, sizeof v); }
+MouVal mou_box_map(MouMap v) { return box_tagged(MOU_TAG_MAP, &v, sizeof v); }
+MouVal mou_box_option(MouOption v) { return box_tagged(MOU_TAG_OPTION, &v, sizeof v); }
+MouVal mou_box_result(MouResult v) { return box_tagged(MOU_TAG_RESULT, &v, sizeof v); }
+MouVal mou_box_struct(const void *p, size_t n) { return box_tagged(MOU_TAG_STRUCT, p, n); }
+MouVal mou_box_caps(const void *p, size_t n) { return box_tagged(MOU_TAG_CAPS, p, n); }
+MouVal mou_box_procresult(MouProcResult v) {
+  return box_tagged(MOU_TAG_PROCRESULT, &v, sizeof v);
 }
 int mou_val_eq(MouVal a, MouVal b) {
   if (a.tag != b.tag) return 0;
@@ -268,9 +337,68 @@ int mou_val_eq(MouVal a, MouVal b) {
       return a.resp.status == b.resp.status && mou_str_eq(a.resp.body, b.resp.body);
     case MOU_TAG_CAP:
       return !strcmp(a.cap.kind, b.cap.kind) && !strcmp(a.cap.scope, b.cap.scope);
+    case MOU_TAG_LIST: {
+      MouList x = *(MouList *)a.ptr, y = *(MouList *)b.ptr;
+      if (x.len != y.len) return 0;
+      for (int64_t i = 0; i < x.len; i++)
+        if (!mou_val_eq(x.items[i], y.items[i])) return 0;
+      return 1;
+    }
+    case MOU_TAG_MAP: {
+      /* order-insensitive: insertion order is not part of the value */
+      MouMap x = *(MouMap *)a.ptr, y = *(MouMap *)b.ptr;
+      if (x.len != y.len) return 0;
+      for (int64_t i = 0; i < x.len; i++) {
+        int found = 0;
+        for (int64_t j = 0; j < y.len; j++)
+          if (mou_str_eq(x.keys[i], y.keys[j])) {
+            if (!mou_val_eq(x.vals[i], y.vals[j])) return 0;
+            found = 1;
+            break;
+          }
+        if (!found) return 0;
+      }
+      return 1;
+    }
+    case MOU_TAG_OPTION: {
+      MouOption x = *(MouOption *)a.ptr, y = *(MouOption *)b.ptr;
+      if (!x.has || !y.has) return x.has == y.has;
+      return mou_val_eq(x.val, y.val);
+    }
+    case MOU_TAG_RESULT: {
+      MouResult x = *(MouResult *)a.ptr, y = *(MouResult *)b.ptr;
+      if (x.ok != y.ok) return 0;
+      return mou_val_eq(x.ok ? x.val : x.errv, y.ok ? y.val : y.errv);
+    }
+    case MOU_TAG_STRUCT: {
+      /* field slots are consecutive MouVals (asm representation); the
+         C backend boxes a native struct instead, whose layout is not
+         MouVal slots, so C-backend struct equality never routes here
+         (it uses generated mou_eq_<S>); boxed struct values reaching
+         this path are asm-shaped. Sizes must match either way. */
+      if (a.size != b.size) return 0;
+      if (a.size % sizeof(MouVal) != 0)
+        return !memcmp(a.ptr, b.ptr, a.size);
+      MouVal *x = a.ptr, *y = b.ptr;
+      for (size_t i = 0; i < a.size / sizeof(MouVal); i++)
+        if (!mou_val_eq(x[i], y[i])) return 0;
+      return 1;
+    }
+    case MOU_TAG_CAPS: {
+      if (a.size != b.size) return 0;
+      MouCap *x = a.ptr, *y = b.ptr;
+      for (size_t i = 0; i < a.size / sizeof(MouCap); i++)
+        if (strcmp(x[i].kind, y[i].kind) || strcmp(x[i].scope, y[i].scope))
+          return 0;
+      return 1;
+    }
+    case MOU_TAG_PROCRESULT: {
+      MouProcResult x = *(MouProcResult *)a.ptr, y = *(MouProcResult *)b.ptr;
+      return x.exit_code == y.exit_code &&
+             mou_str_eq(x.stdout, y.stdout) &&
+             mou_str_eq(x.stderr, y.stderr);
+    }
     case MOU_TAG_PTR:
-      /* struct/list/map/option/result copies: byte compare (generated
-         structs are zero-initialized; deep equality is an M3 refinement) */
       return a.size == b.size && !memcmp(a.ptr, b.ptr, a.size);
     default: return 0;
   }
@@ -308,6 +436,99 @@ MouVal mou_map_get_val(MouMap m, MouStr key) {
   if (!o.has) mou_panic("E_INDEX_001", "map key not present");
   return o.val;
 }
+/* M5: list.push / map.put return the updated header; thread it back
+   with assignment (xs = list.push(xs, v)). Append/insert may reuse the
+   backing array when capacity allows (amortized O(1) building, which
+   a compiler's token/AST lists need); an older header keeps its own
+   len, so it never observes appended elements. map.put on an existing
+   key copies the arrays first, so older headers never observe the
+   update either. Values stay observationally immutable. */
+MouList mou_list_push(MouList xs, MouVal v) {
+  if (xs.len == xs.cap) {
+    int64_t ncap = xs.cap ? xs.cap * 2 : 8;
+    MouVal *items = mou_alloc(sizeof(MouVal) * (size_t)ncap);
+    if (xs.len) memcpy(items, xs.items, sizeof(MouVal) * (size_t)xs.len);
+    xs.items = items;
+    xs.cap = ncap;
+  }
+  xs.items[xs.len++] = v;
+  return xs;
+}
+static int val_cmp(MouVal a, MouVal b) {
+  if (a.tag == MOU_TAG_STR && b.tag == MOU_TAG_STR)
+    return mou_str_cmp(a.s, b.s);
+  if (a.i < b.i) return -1;
+  if (a.i > b.i) return 1;
+  return 0;
+}
+/* stable merge sort of a copy; element type is Int or Str (sema) */
+static void sort_rec(MouVal *a, MouVal *tmp, int64_t lo, int64_t hi) {
+  if (hi - lo < 2) return;
+  int64_t mid = lo + (hi - lo) / 2;
+  sort_rec(a, tmp, lo, mid);
+  sort_rec(a, tmp, mid, hi);
+  int64_t i = lo, j = mid, k = lo;
+  while (i < mid && j < hi)
+    tmp[k++] = val_cmp(a[i], a[j]) <= 0 ? a[i++] : a[j++];
+  while (i < mid) tmp[k++] = a[i++];
+  while (j < hi) tmp[k++] = a[j++];
+  for (i = lo; i < hi; i++) a[i] = tmp[i];
+  mou_budget_checkpoint();
+}
+MouList mou_list_sort(MouList xs) {
+  MouList r = mou_list_new();
+  if (xs.len == 0) return r;
+  r.items = mou_alloc(sizeof(MouVal) * (size_t)xs.len);
+  memcpy(r.items, xs.items, sizeof(MouVal) * (size_t)xs.len);
+  r.len = r.cap = xs.len;
+  MouVal *tmp = mou_alloc(sizeof(MouVal) * (size_t)xs.len);
+  sort_rec(r.items, tmp, 0, r.len);
+  return r;
+}
+MouMap mou_map_put(MouMap m, MouStr key, MouVal v) {
+  for (int64_t i = 0; i < m.len; i++) {
+    if (!mou_str_eq(m.keys[i], key)) continue;
+    MouMap r = m;
+    r.keys = mou_alloc(sizeof(MouStr) * (size_t)(m.cap ? m.cap : 1));
+    r.vals = mou_alloc(sizeof(MouVal) * (size_t)(m.cap ? m.cap : 1));
+    memcpy(r.keys, m.keys, sizeof(MouStr) * (size_t)m.len);
+    memcpy(r.vals, m.vals, sizeof(MouVal) * (size_t)m.len);
+    r.vals[i] = v;
+    return r;
+  }
+  if (m.len == m.cap) {
+    int64_t ncap = m.cap ? m.cap * 2 : 8;
+    MouStr *keys = mou_alloc(sizeof(MouStr) * (size_t)ncap);
+    MouVal *vals = mou_alloc(sizeof(MouVal) * (size_t)ncap);
+    if (m.len) {
+      memcpy(keys, m.keys, sizeof(MouStr) * (size_t)m.len);
+      memcpy(vals, m.vals, sizeof(MouVal) * (size_t)m.len);
+    }
+    m.keys = keys;
+    m.vals = vals;
+    m.cap = ncap;
+  }
+  m.keys[m.len] = key;
+  m.vals[m.len] = v;
+  m.len++;
+  return m;
+}
+/* keys in ascending order: the one deterministic iteration order */
+MouList mou_map_keys(MouMap m) {
+  MouList r = mou_list_new();
+  if (m.len == 0) return r;
+  r.items = mou_alloc(sizeof(MouVal) * (size_t)m.len);
+  for (int64_t i = 0; i < m.len; i++) r.items[i] = mou_box_str(m.keys[i]);
+  r.len = r.cap = m.len;
+  return mou_list_sort(r);
+}
+MouErr mou_err_make(MouStr code, MouStr message) {
+  MouErr e = {code, message};
+  return e;
+}
+MouVal mou_option_or(MouOption o, MouVal fallback) {
+  return o.has ? o.val : fallback;
+}
 
 /* ---------- Option / Result ---------- */
 /* memset first: padding bytes are part of the boxed copy and take part
@@ -331,6 +552,29 @@ MouResult mou_err_result(const char *code, const char *message) {
   MouErr e = {str_from_buf(code), str_from_buf(message)};
   return mou_result_err(mou_box_err(e));
 }
+MouResult mou_str_to_int(MouStr s) {
+  int64_t i = 0;
+  int neg = 0;
+  if (i < s.len && s.data[i] == '-') { neg = 1; i++; }
+  if (i >= s.len)
+    return mou_err_result("E_STR_001", "str.to_int: no digits");
+  uint64_t acc = 0;
+  uint64_t limit = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+  for (; i < s.len; i++) {
+    unsigned char c = (unsigned char)s.data[i];
+    if (c < '0' || c > '9')
+      return mou_err_result("E_STR_001",
+                            "str.to_int: not a plain integer");
+    unsigned d = c - '0';
+    if (acc > (limit - d) / 10)
+      return mou_err_result("E_STR_001", "str.to_int: overflow");
+    acc = acc * 10 + d;
+  }
+  int64_t v = neg ? (acc == (uint64_t)INT64_MAX + 1 ? INT64_MIN
+                                                     : -(int64_t)acc)
+                  : (int64_t)acc;
+  return mou_result_ok(mou_box_int(v));
+}
 
 int64_t mou_idiv(int64_t a, int64_t b) {
   if (b == 0) mou_panic("E_ARITH_001", "integer division by zero");
@@ -349,20 +593,21 @@ static int cap_kind_ok(MouCap cap, const char *kind) {
 /* io.write: first write to a path in this process truncates, later writes append */
 static const char *written_paths[256];
 static int nwritten_paths;
-MouResult mou_cap_io_write(MouCap cap, MouStr text) {
-  const char *lim = effect_charge("io.write");
-  if (lim) return mou_err_result("E_BUDGET", lim);
-  if (!cap_kind_ok(cap, "io.write"))
-    return mou_err_result("E_CAP_001", "capability is not io.write");
+static MouResult io_write_path(const char *path, MouStr text) {
   int seen = 0;
   for (int i = 0; i < nwritten_paths; i++)
-    if (!strcmp(written_paths[i], cap.scope)) seen = 1;
-  FILE *f = fopen(cap.scope, seen ? "ab" : "wb");
+    if (!strcmp(written_paths[i], path)) seen = 1;
+  FILE *f = fopen(path, seen ? "ab" : "wb");
   if (!f) {
-    char msg[512]; snprintf(msg, sizeof msg, "cannot open '%s' for writing", cap.scope);
+    char msg[512]; snprintf(msg, sizeof msg, "cannot open '%s' for writing", path);
     return mou_err_result("E_IO_002", msg);
   }
-  if (!seen && nwritten_paths < 256) written_paths[nwritten_paths++] = cap.scope;
+  if (!seen && nwritten_paths < 256) {
+    size_t n = strlen(path) + 1;
+    char *copy = mou_alloc(n);
+    memcpy(copy, path, n);
+    written_paths[nwritten_paths++] = copy;
+  }
   if (text.len > 0 && fwrite(text.data, 1, (size_t)text.len, f) != (size_t)text.len) {
     fclose(f);
     return mou_err_result("E_IO_002", "write failed");
@@ -370,14 +615,17 @@ MouResult mou_cap_io_write(MouCap cap, MouStr text) {
   fclose(f);
   return mou_result_ok(mou_box_unit(0));
 }
-MouResult mou_cap_io_read(MouCap cap) {
-  const char *lim = effect_charge("io.read");
+MouResult mou_cap_io_write(MouCap cap, MouStr text) {
+  const char *lim = effect_charge("io.write");
   if (lim) return mou_err_result("E_BUDGET", lim);
-  if (!cap_kind_ok(cap, "io.read"))
-    return mou_err_result("E_CAP_001", "capability is not io.read");
-  FILE *f = fopen(cap.scope, "rb");
+  if (!cap_kind_ok(cap, "io.write"))
+    return mou_err_result("E_CAP_001", "capability is not io.write");
+  return io_write_path(cap.scope, text);
+}
+static MouResult io_read_path(const char *path) {
+  FILE *f = fopen(path, "rb");
   if (!f) {
-    char msg[512]; snprintf(msg, sizeof msg, "cannot open '%s' for reading", cap.scope);
+    char msg[512]; snprintf(msg, sizeof msg, "cannot open '%s' for reading", path);
     return mou_err_result("E_IO_002", msg);
   }
   size_t capb = 8192, len = 0;
@@ -398,6 +646,99 @@ MouResult mou_cap_io_read(MouCap cap) {
   buf[len] = 0;
   MouStr s = {buf, (int64_t)len};
   return mou_result_ok(mou_box_str(s));
+}
+MouResult mou_cap_io_read(MouCap cap) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.read"))
+    return mou_err_result("E_CAP_001", "capability is not io.read");
+  return io_read_path(cap.scope);
+}
+
+/* M5 directory-scoped io. The capability scope is a directory declared
+   in the program block; each call passes a relative path. The runtime
+   re-checks containment on every call: absolute paths, NUL bytes and
+   ".." components that would escape the directory are E_CAP_001 and
+   nothing is opened. When the target (read) or its parent (write)
+   exists, realpath containment is checked too, so a symlink inside
+   the directory cannot redirect access outside it. */
+static char *io_dir_join(const char *dir, MouStr path, int for_write) {
+  if (path.len == 0 || path.data[0] == '/' ||
+      (path.len > 0 && memchr(path.data, '\0', (size_t)path.len)))
+    return NULL;
+  /* lexical normalization of the relative path */
+  char *rel = mou_alloc((size_t)path.len + 1);
+  memcpy(rel, path.data, (size_t)path.len);
+  const char *comps[256];
+  int ncomp = 0;
+  char *save = NULL;
+  for (char *tok = strtok_r(rel, "/", &save); tok;
+       tok = strtok_r(NULL, "/", &save)) {
+    if (!strcmp(tok, ".")) continue;
+    if (!strcmp(tok, "..")) {
+      if (ncomp == 0) return NULL; /* escapes the directory */
+      ncomp--;
+      continue;
+    }
+    if (ncomp >= 256) return NULL;
+    comps[ncomp++] = tok;
+  }
+  if (ncomp == 0) return NULL; /* the directory itself is not a file */
+  size_t need = strlen(dir) + 2;
+  for (int i = 0; i < ncomp; i++) need += strlen(comps[i]) + 1;
+  char *joined = mou_alloc(need);
+  strcpy(joined, dir);
+  size_t dlen = strlen(joined);
+  if (dlen == 0 || joined[dlen - 1] != '/') strcat(joined, "/");
+  for (int i = 0; i < ncomp; i++) {
+    if (i) strcat(joined, "/");
+    strcat(joined, comps[i]);
+  }
+  /* symlink containment when resolvable */
+  char dir_real[PATH_MAX], tgt_real[PATH_MAX];
+  if (realpath(dir, dir_real)) {
+    const char *check = joined;
+    char parent[PATH_MAX];
+    if (for_write) {
+      snprintf(parent, sizeof parent, "%s", joined);
+      char *slash = strrchr(parent, '/');
+      if (slash && slash != parent) *slash = 0;
+      else if (slash) slash[1] = 0;
+      check = parent;
+    }
+    if (realpath(check, tgt_real)) {
+      size_t dl = strlen(dir_real);
+      int inside = !strcmp(tgt_real, dir_real) ||
+        (strncmp(tgt_real, dir_real, dl) == 0 &&
+         (dl == 1 || tgt_real[dl] == '/'));
+      if (!inside) return NULL;
+    }
+    /* unresolvable target/parent: fopen will fail with E_IO_002;
+       the lexical check above already confined the path */
+  }
+  return joined;
+}
+MouResult mou_cap_io_read_dir(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return mou_err_result("E_CAP_001", "capability is not io.read_dir");
+  char *joined = io_dir_join(cap.scope, path, 0);
+  if (!joined)
+    return mou_err_result("E_CAP_001",
+                          "path escapes the io.read_dir directory scope");
+  return io_read_path(joined);
+}
+MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return mou_err_result("E_CAP_001", "capability is not io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined)
+    return mou_err_result("E_CAP_001",
+                          "path escapes the io.write_dir directory scope");
+  return io_write_path(joined, text);
 }
 int64_t mou_cap_clock_now(MouCap cap) {
   effect_charge_or_panic("clock");
@@ -702,7 +1043,7 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   res.stdout.len = (int64_t)outb.len;
   res.stderr.data = errb.buf ? errb.buf : "";
   res.stderr.len = (int64_t)errb.len;
-  return mou_result_ok(mou_box_ptr(&res, sizeof res));
+  return mou_result_ok(mou_box_procresult(res));
 }
 
 /* ---------- json (minimal key lookup) ---------- */
@@ -817,13 +1158,13 @@ int mou_main_result(MouResult r) {
   if (r.errv.tag == MOU_TAG_ERR) {
     fputs("{\"code\":\"", stderr);
     json_escape_out(r.errv.err.code.data, r.errv.err.code.len);
-    fputs("\",\"level\":\"error\",\"line\":0,\"col\":0,"
+    fputs("\",\"level\":\"error\",\"file\":\"\",\"line\":0,\"col\":0,"
           "\"message\":\"", stderr);
     json_escape_out(r.errv.err.message.data, r.errv.err.message.len);
     fputs("\",\"expected\":\"\",\"fix_hint\":\"\",\"candidates\":[],"
           "\"retry\":false}\n", stderr);
   } else {
-    fputs("{\"code\":\"E_MAIN_001\",\"level\":\"error\",\"line\":0,"
+    fputs("{\"code\":\"E_MAIN_001\",\"level\":\"error\",\"file\":\"\",\"line\":0,"
           "\"col\":0,\"message\":\"main returned Err\",\"expected\":\"\","
           "\"fix_hint\":\"\",\"candidates\":[],\"retry\":false}\n", stderr);
   }
@@ -831,17 +1172,11 @@ int mou_main_result(MouResult r) {
 }
 
 /* ---------- asm backend ABI (M4): pointer adapters, see mou_rt.h ---------- */
-static MouVal asm_box_copy(const void *p, size_t n) {
-  return mou_box_ptr(p, n);
-}
 int mou_asm_val_eq_i(MouVal *a, MouVal *b) {
   MouVal x = *a, y = *b;
   return mou_val_eq(x, y);
 }
-void mou_asm_list_new(MouVal *out) {
-  MouList xs = mou_list_new();
-  *out = asm_box_copy(&xs, sizeof xs);
-}
+void mou_asm_list_new(MouVal *out) { *out = mou_box_list(mou_list_new()); }
 void mou_asm_list_of(MouVal *out, MouVal *elems, int64_t n) {
   MouList xs = mou_list_new();
   if (n > 0) {
@@ -850,7 +1185,7 @@ void mou_asm_list_of(MouVal *out, MouVal *elems, int64_t n) {
     xs.len = n;
     xs.cap = n;
   }
-  *out = asm_box_copy(&xs, sizeof xs);
+  *out = mou_box_list(xs);
 }
 void mou_asm_list_get_val(MouVal *out, MouVal *xs, int64_t idx) {
   MouList list = *(MouList *)xs->ptr;
@@ -858,13 +1193,9 @@ void mou_asm_list_get_val(MouVal *out, MouVal *xs, int64_t idx) {
 }
 void mou_asm_list_get(MouVal *out, MouVal *xs, int64_t idx) {
   MouList list = *(MouList *)xs->ptr;
-  MouOption o = mou_list_get(list, idx);
-  *out = asm_box_copy(&o, sizeof o);
+  *out = mou_box_option(mou_list_get(list, idx));
 }
-void mou_asm_map_new(MouVal *out) {
-  MouMap m = mou_map_new();
-  *out = asm_box_copy(&m, sizeof m);
-}
+void mou_asm_map_new(MouVal *out) { *out = mou_box_map(mou_map_new()); }
 void mou_asm_map_get_val(MouVal *out, MouVal *m, MouVal *key) {
   MouMap map = *(MouMap *)m->ptr;
   MouStr k = key->s;
@@ -873,24 +1204,20 @@ void mou_asm_map_get_val(MouVal *out, MouVal *m, MouVal *key) {
 void mou_asm_map_get(MouVal *out, MouVal *m, MouVal *key) {
   MouMap map = *(MouMap *)m->ptr;
   MouStr k = key->s;
-  MouOption o = mou_map_get(map, k);
-  *out = asm_box_copy(&o, sizeof o);
+  *out = mou_box_option(mou_map_get(map, k));
 }
 void mou_asm_some(MouVal *out, MouVal *v) {
-  MouOption o = mou_some(*v);
-  *out = asm_box_copy(&o, sizeof o);
+  MouVal x = *v;
+  *out = mou_box_option(mou_some(x));
 }
-void mou_asm_none(MouVal *out) {
-  MouOption o = mou_none();
-  *out = asm_box_copy(&o, sizeof o);
-}
+void mou_asm_none(MouVal *out) { *out = mou_box_option(mou_none()); }
 void mou_asm_result_ok(MouVal *out, MouVal *v) {
-  MouResult r = mou_result_ok(*v);
-  *out = asm_box_copy(&r, sizeof r);
+  MouVal x = *v;
+  *out = mou_box_result(mou_result_ok(x));
 }
 void mou_asm_result_err(MouVal *out, MouVal *v) {
-  MouResult r = mou_result_err(*v);
-  *out = asm_box_copy(&r, sizeof r);
+  MouVal x = *v;
+  *out = mou_box_result(mou_result_err(x));
 }
 void mou_asm_str_concat(MouVal *out, MouVal *a, MouVal *b) {
   MouStr x = a->s, y = b->s;
@@ -900,49 +1227,110 @@ void mou_asm_cap_net_get(MouVal *out, MouVal *cap, MouVal *url) {
   MouCap c = cap->cap;
   MouStr u = url->s;
   MouResult r = mou_cap_net_get(c, u);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_cap_io_write(MouVal *out, MouVal *cap, MouVal *text) {
   MouCap c = cap->cap;
   MouStr t = text->s;
   MouResult r = mou_cap_io_write(c, t);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_cap_io_read(MouVal *out, MouVal *cap) {
   MouCap c = cap->cap;
   MouResult r = mou_cap_io_read(c);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_cap_args_list(MouVal *out, MouVal *cap) {
   MouCap c = cap->cap;
-  MouList xs = mou_cap_args_list(c);
-  *out = asm_box_copy(&xs, sizeof xs);
+  *out = mou_box_list(mou_cap_args_list(c));
 }
 void mou_asm_cap_proc_run(MouVal *out, MouVal *cap, MouVal *args) {
   MouCap c = cap->cap;
   MouList xs = *(MouList *)args->ptr;
   MouResult r = mou_cap_proc_run(c, xs);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key) {
   MouStr b = body->s, k = key->s;
   MouResult r = mou_json_int(b, k);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_json_str(MouVal *out, MouVal *body, MouVal *key) {
   MouStr b = body->s, k = key->s;
   MouResult r = mou_json_str(b, k);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key) {
   MouStr b = body->s, k = key->s;
   MouResult r = mou_json_float(b, k);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
 }
 void mou_asm_json_bool(MouVal *out, MouVal *body, MouVal *key) {
   MouStr b = body->s, k = key->s;
   MouResult r = mou_json_bool(b, k);
-  *out = asm_box_copy(&r, sizeof r);
+  *out = mou_box_result(r);
+}
+void mou_asm_str_slice(MouVal *out, MouVal *s, MouVal *a, MouVal *b) {
+  MouStr x = s->s;
+  int64_t lo = a->i, hi = b->i;
+  *out = mou_box_str(mou_str_slice(x, lo, hi));
+}
+void mou_asm_str_find(MouVal *out, MouVal *hay, MouVal *needle, MouVal *start) {
+  MouStr h = hay->s, n = needle->s;
+  int64_t st = start->i;
+  *out = mou_box_int(mou_str_find(h, n, st));
+}
+void mou_asm_str_byte_at(MouVal *out, MouVal *s, MouVal *idx) {
+  MouStr x = s->s;
+  int64_t i = idx->i;
+  *out = mou_box_int(mou_str_byte_at(x, i));
+}
+void mou_asm_str_intern(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_str_intern(x));
+}
+void mou_asm_str_to_int(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_result(mou_str_to_int(x));
+}
+void mou_asm_list_push(MouVal *out, MouVal *xs, MouVal *v) {
+  MouList list = *(MouList *)xs->ptr;
+  MouVal x = *v;
+  *out = mou_box_list(mou_list_push(list, x));
+}
+void mou_asm_list_sort(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_list(mou_list_sort(list));
+}
+void mou_asm_map_put(MouVal *out, MouVal *m, MouVal *key, MouVal *v) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  MouVal x = *v;
+  *out = mou_box_map(mou_map_put(map, k, x));
+}
+void mou_asm_map_keys(MouVal *out, MouVal *m) {
+  MouMap map = *(MouMap *)m->ptr;
+  *out = mou_box_list(mou_map_keys(map));
+}
+void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message) {
+  MouStr c = code->s, msg = message->s;
+  *out = mou_box_err(mou_err_make(c, msg));
+}
+void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback) {
+  MouOption opt = *(MouOption *)o->ptr;
+  MouVal fb = *fallback;
+  *out = mou_option_or(opt, fb);
+}
+void mou_asm_cap_io_read_dir(MouVal *out, MouVal *cap, MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir(c, p));
+}
+void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
+                              MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr p = path->s, t = text->s;
+  *out = mou_box_result(mou_cap_io_write_dir(c, p, t));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

@@ -1,0 +1,10 @@
+// shared declarations: flat namespace, no qualifier at call sites
+struct Point { x: Int, y: Int }
+
+fn point_sum(p: Point) -> Int {
+  return p.x + p.y
+}
+
+fn lib_greeting() -> Str {
+  return "from-lib"
+}

@@ -1,0 +1,66 @@
+program m5_stdlib {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps { out: io.write("/dev/stdout") }
+}
+
+struct Pair { name: Str, value: Int }
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  mut log: Str = ""
+  // str.find / slice / byte_at / intern / to_int
+  let body = "price=385.00;low=270"
+  log = log + str.find(body, "385", 0).str + ","
+  log = log + str.find(body, "385", 8).str + ","
+  log = log + str.find(body, "zzz", 0).str + ","
+  log = log + str.find(body, "", 3).str + "\n"
+  log = log + str.slice(body, 6, 12) + ","
+  log = log + str.slice(body, 0 - 5, 5) + ","
+  log = log + str.slice(body, 10, 3) + ","
+  log = log + str.slice(body, 15, 999) + "\n"
+  log = log + str.byte_at("Az", 0).str + ","
+  log = log + str.byte_at("Az", 1).str + ","
+  log = log + str.byte_at("Az", 2).str + "\n"
+  log = log + (str.intern("sym") == str.intern("sy" + "m")).str + "\n"
+  log = log + str.to_int("385")?.str + ","
+  log = log + str.to_int("-42")?.str + ","
+  log = log + (str.to_int("12x") == err(err.make("E_STR_001", "str.to_int: not a plain integer"))).str
+  log = log + (str.to_int("") == str.to_int("99999999999999999999999")).str + "\n"
+  // list.push / sort (original unchanged, stable, Str too)
+  mut xs: List<Int> = []
+  xs = list.push(xs, 30)
+  xs = list.push(xs, 10)
+  xs = list.push(xs, 20)
+  let sorted = list.sort(xs)
+  log = log + xs[0].str + sorted[0].str + sorted[1].str + sorted[2].str
+  log = log + (sorted == [10, 20, 30]).str + (xs == [30, 10, 20]).str + "\n"
+  let names = list.sort(["pear", "apple", "fig"])
+  log = log + names[0] + "," + names[1] + "," + names[2] + "\n"
+  // map.put / keys / get + option.or (older header does not observe put)
+  mut m: Map<Str, Int> = map.empty()
+  m = map.put(m, "beta", 2)
+  let before = m
+  m = map.put(m, "alpha", 1)
+  m = map.put(m, "beta", 22)
+  let keys = map.keys(m)
+  log = log + keys[0] + "," + keys[1] + "," + m["beta"].str + ","
+  log = log + option.or(before.get("beta"), 0 - 1).str + ","
+  log = log + option.or(m.get("gamma"), 0 - 1).str + ","
+  log = log + before.len.str + m.len.str + "\n"
+  // deep equality: map order-insensitive, struct in list, option/result
+  mut m2: Map<Str, Int> = map.empty()
+  m2 = map.put(m2, "alpha", 1)
+  m2 = map.put(m2, "beta", 22)
+  log = log + (m == m2).str
+  let pairs = [Pair { name: "a", value: 1 }, Pair { name: "b", value: 2 }]
+  log = log + (pairs == [Pair { name: "a", value: 1 }, Pair { name: "b", value: 2 }]).str
+  log = log + (pairs[1].name == "b").str
+  log = log + (some(pairs[0]) == some(Pair { name: "a", value: 1 })).str
+  log = log + (ok(pairs) == ok(pairs)).str + "\n"
+  // err.make + fields
+  let e = err.make("E_DEMO_001", "demo failure")
+  log = log + e.code + ":" + e.message + "\n"
+  caps.out.write(log)?
+  return ok(unit)
+}

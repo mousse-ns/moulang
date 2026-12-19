@@ -1,0 +1,18 @@
+program m5_io_dir {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    out: io.write("/dev/stdout"),
+    dir_out: io.write_dir("."),
+    dir_in: io.read_dir(".")
+  }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read]
+  requires true
+{
+  caps.dir_out.write("m5_dir_out.txt", "dir-scope\n")?
+  caps.dir_out.write("./m5_dir_out.txt", "appended\n")?
+  let msg = caps.dir_in.read("m5_dir_out.txt")?
+  caps.out.write(msg)?
+  return ok(unit)
+}

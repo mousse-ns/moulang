@@ -6,8 +6,9 @@
 核心设计：无环境权限（能力显式传入）、效应进函数签名、错误是值（Result）、
 资源预算写进程序、诊断为 JSON 且带修复提示。
 
-状态：M4 完成（C 后端 + x86-64 汇编后端双后端行为一致；汇编版只调 as/ld 不依赖 cc 构建，运行时为预编译 bootstrap 对象；预算/@limit 强制、契约运行时检查、args/proc 能力、递归深度保护；自举路线见 DESIGN.md）。
+状态：M5 完成（模块系统 import 平铺合并、io 目录作用域、str/list/map/err/option 标准库补齐、容器深相等；C 后端 + x86-64 汇编后端双后端行为一致，汇编版只调 as/ld 不依赖 cc 构建，运行时为预编译 bootstrap 对象；预算/@limit 强制、契约运行时检查、args/proc 能力、递归深度保护；真实任务验收 apps/ssd_watch.mou 抓 TrendForce SSD/NAND 行情出报告，双后端一致；自举路线见 DESIGN.md）。
 设计文档见 DESIGN.md，调研见 RESEARCH.md，agent 操作指南见 AGENTS.md。
 
 构建与测试：`make test`（含 ASan/UBSan、build 运行与双后端 parity 测试；`make` 同时产出运行时对象 `runtime/mou_rt.o`）。
 编译程序：`./mouc build examples/hello.mou -o build/hello`（C 后端，默认）或 `./mouc build --backend=asm examples/hello.mou -o build/hello`（汇编后端，只调 as/ld）
+SSD 行情：`./mouc build apps/ssd_watch.mou -o build/ssd_watch && ./build/ssd_watch`（live 抓 TrendForce 写 build/ssd_report.md；加 `offline` 参数解析 apps/ssd_snapshot.html 快照）

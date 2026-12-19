@@ -1,0 +1,3 @@
+import "m5_mod/dup_lib.mou"
+fn shared_name() -> Int { return 2 }
+fn main() -> Int { return shared_name() }

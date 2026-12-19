@@ -1,0 +1,10 @@
+program m5_io_escape {
+  caps { dir_out: io.write_dir(".") }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.dir_out.write("../m5_escape.txt", "must not be written\n")?
+  return ok(unit)
+}

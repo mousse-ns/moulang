@@ -58,6 +58,10 @@ parity_case m3_limit tests/m3_limit.mou
 parity_case m3_limit_ok tests/m3_limit_ok.mou
 parity_case m3_recursion tests/m3_recursion.mou
 parity_case m3_mem tests/m3_mem.mou
+parity_case m5_stdlib tests/m5_stdlib.mou
+parity_case m5_io_dir tests/m5_io_dir.mou
+parity_case m5_io_escape tests/m5_io_escape.mou
+parity_case m5_mod tests/m5_mod/main.mou
 
 # cpu budget: exit code and error code must match; the "used" figure in
 # the message is timing-dependent even between two runs of one backend

@@ -1,0 +1,2 @@
+import "cycle_a.mou"
+fn cycle_b() -> Int { return 2 }

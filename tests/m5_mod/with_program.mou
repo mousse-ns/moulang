@@ -1,0 +1,4 @@
+program not_allowed_here {
+  caps { out: io.write("/dev/stdout") }
+}
+fn helper() -> Int { return 1 }

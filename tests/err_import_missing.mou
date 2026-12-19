@@ -1,0 +1,2 @@
+import "m5_mod/nope.mou"
+fn main() -> Int { return 0 }

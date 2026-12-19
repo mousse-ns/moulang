@@ -1,0 +1,2 @@
+import "m5_mod/cycle_a.mou"
+fn main() -> Int { return cycle_a() }

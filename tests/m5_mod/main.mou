@@ -1,0 +1,14 @@
+import "lib.mou"
+import "sub/deep.mou"
+
+program m5_mod {
+  caps { out: io.write("/dev/stdout") }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  let p = Point { x: 1, y: 2 }
+  caps.out.write(lib_greeting() + ":" + point_sum(p).str + ":" + deep_value().str + "\n")?
+  return ok(unit)
+}

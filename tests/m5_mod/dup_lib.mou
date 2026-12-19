@@ -1,0 +1,1 @@
+fn shared_name() -> Int { return 1 }

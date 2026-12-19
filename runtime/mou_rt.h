@@ -1,4 +1,4 @@
-/* Moulang runtime (M4). Zero third-party dependencies.
+/* Moulang runtime (M5). Zero third-party dependencies.
    Values: scalars are native C values; Str is an immutable byte string;
    List/Map/Option/Result elements are boxed in MouVal.
    Capabilities are values built from the program block; every effectful
@@ -20,7 +20,13 @@ typedef struct { const char *kind; const char *scope; } MouCap;
 
 enum {
   MOU_TAG_UNIT, MOU_TAG_INT, MOU_TAG_FLOAT, MOU_TAG_BOOL, MOU_TAG_STR,
-  MOU_TAG_ERR, MOU_TAG_RESPONSE, MOU_TAG_CAP, MOU_TAG_PTR
+  MOU_TAG_ERR, MOU_TAG_RESPONSE, MOU_TAG_CAP, MOU_TAG_PTR,
+  /* M5: ptr-boxed kinds get distinct tags so mou_val_eq can compare
+     containers/structs deeply instead of byte-comparing headers
+     (which made [1,2] == [1,2] false: the items pointers differ).
+     Values 0..8 are unchanged; the asm backend emits these tags. */
+  MOU_TAG_LIST, MOU_TAG_MAP, MOU_TAG_OPTION, MOU_TAG_RESULT,
+  MOU_TAG_STRUCT, MOU_TAG_CAPS, MOU_TAG_PROCRESULT
 };
 typedef struct {
   int64_t tag; /* int64, not int: no padding bytes anywhere in MouVal,
@@ -72,6 +78,12 @@ MouStr mou_str_concat(MouStr a, MouStr b);
 int mou_str_cmp(MouStr a, MouStr b);
 int mou_str_eq(MouStr a, MouStr b);
 MouStr mou_int_str(int64_t v);
+/* M5 string stdlib: byte indices; slice clamps, find/byte_at return -1 */
+MouStr mou_str_slice(MouStr s, int64_t start, int64_t end);
+int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start);
+int64_t mou_str_byte_at(MouStr s, int64_t idx);
+MouStr mou_str_intern(MouStr s);
+MouResult mou_str_to_int(MouStr s);
 MouStr mou_float_str(double v);
 MouStr mou_bool_str(int v);
 
@@ -85,6 +97,13 @@ MouVal mou_box_err(MouErr v);
 MouVal mou_box_response(MouResponse v);
 MouVal mou_box_cap(MouCap v);
 MouVal mou_box_ptr(const void *p, size_t n);
+MouVal mou_box_list(MouList v);
+MouVal mou_box_map(MouMap v);
+MouVal mou_box_option(MouOption v);
+MouVal mou_box_result(MouResult v);
+MouVal mou_box_struct(const void *p, size_t n);
+MouVal mou_box_caps(const void *p, size_t n);
+MouVal mou_box_procresult(MouProcResult v);
 int mou_val_eq(MouVal a, MouVal b);
 
 /* containers */
@@ -92,7 +111,13 @@ MouList mou_list_new(void);
 MouList mou_list_of(int n, ...);
 MouVal mou_list_get_val(MouList xs, int64_t idx);
 MouOption mou_list_get(MouList xs, int64_t idx);
+MouList mou_list_push(MouList xs, MouVal v);
+MouList mou_list_sort(MouList xs); /* Int/Str elements, stable, new list */
 MouMap mou_map_new(void);
+MouMap mou_map_put(MouMap m, MouStr key, MouVal v);
+MouList mou_map_keys(MouMap m); /* sorted ascending: deterministic */
+MouErr mou_err_make(MouStr code, MouStr message);
+MouVal mou_option_or(MouOption o, MouVal fallback);
 MouVal mou_map_get_val(MouMap m, MouStr key);
 MouOption mou_map_get(MouMap m, MouStr key);
 
@@ -111,6 +136,10 @@ int64_t mou_imod(int64_t a, int64_t b);
 MouResult mou_cap_net_get(MouCap cap, MouStr url);
 MouResult mou_cap_io_write(MouCap cap, MouStr text);
 MouResult mou_cap_io_read(MouCap cap);
+/* M5 directory-scoped io: scope is a directory, the argument is a
+   relative path that must stay inside it (runtime re-checked) */
+MouResult mou_cap_io_read_dir(MouCap cap, MouStr path);
+MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text);
 int64_t mou_cap_clock_now(MouCap cap);
 int64_t mou_cap_rand_int(MouCap cap, int64_t max);
 MouList mou_cap_args_list(MouCap cap);
@@ -131,7 +160,7 @@ MouResult mou_json_bool(MouStr body, MouStr key);
 typedef int (*MouDeferredCheck)(MouVal *caps, MouVal result);
 void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
                        const char *fn, const char *contract,
-                       int line, int col);
+                       int line, int col, const char *file);
 int mou_deferred_mark(void);
 void mou_deferred_run(int mark, MouVal result);
 
@@ -139,7 +168,7 @@ void mou_deferred_run(int mark, MouVal result);
 int mou_main_result(MouResult r);
 _Noreturn void mou_panic(const char *code, const char *message);
 _Noreturn void mou_contract_panic(const char *fn, const char *contract,
-                                  int line, int col);
+                                  int line, int col, const char *file);
 
 #endif
 
@@ -176,5 +205,19 @@ void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_str(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_bool(MouVal *out, MouVal *body, MouVal *key);
+void mou_asm_str_slice(MouVal *out, MouVal *s, MouVal *a, MouVal *b);
+void mou_asm_str_find(MouVal *out, MouVal *hay, MouVal *needle, MouVal *start);
+void mou_asm_str_byte_at(MouVal *out, MouVal *s, MouVal *idx);
+void mou_asm_str_intern(MouVal *out, MouVal *s);
+void mou_asm_str_to_int(MouVal *out, MouVal *s);
+void mou_asm_list_push(MouVal *out, MouVal *xs, MouVal *v);
+void mou_asm_list_sort(MouVal *out, MouVal *xs);
+void mou_asm_map_put(MouVal *out, MouVal *m, MouVal *key, MouVal *v);
+void mou_asm_map_keys(MouVal *out, MouVal *m);
+void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message);
+void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback);
+void mou_asm_cap_io_read_dir(MouVal *out, MouVal *cap, MouVal *path);
+void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
+                              MouVal *text);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

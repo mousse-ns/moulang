@@ -24,7 +24,9 @@ test: mouc mouc_asan runtime/mou_rt.o
 	for f in examples/price_watch.mou examples/hello.mou examples/price_watch_local.mou \
 	         tests/ok_struct.mou tests/ok_option.mou tests/ok_contract.mou \
 	         tests/ok_effects.mou tests/ok_return_path.mou tests/ok_shadow.mou \
-	         tests/ok_contract_struct.mou tests/err_cap_scope.mou; do \
+	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
+	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
+	         tests/m5_mod/main.mou apps/ssd_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
 	done; \
@@ -51,6 +53,11 @@ test: mouc mouc_asan runtime/mou_rt.o
 	check_err tests/err_contract.mou E_SEMA_011; \
 	check_err tests/err_multi.mou E_SEMA_002; \
 	check_err tests/err_contract_effect.mou E_SEMA_014; \
+	check_err tests/err_import_cycle.mou E_IMPORT_002; \
+	check_err tests/err_import_missing.mou E_IMPORT_001; \
+	check_err tests/err_import_escape.mou E_IMPORT_003; \
+	check_err tests/err_import_dup.mou E_SEMA_008; \
+	check_err tests/err_import_program.mou E_IMPORT_004; \
 	if ./mouc tests/err_undefined.mou 2>&1 >/dev/null | grep -q '"candidates":\["price"\]'; then echo "PASS candidates err_undefined"; else echo "FAIL candidates err_undefined"; fail=1; fi; \
 	if [ "$$(./mouc tests/err_multi.mou 2>&1 >/dev/null | grep -c E_SEMA_002)" -ge 2 ]; then echo "PASS multi-error err_multi"; else echo "FAIL multi-error err_multi"; fail=1; fi; \
 	if ./mouc tests/err_parse.mou 2>&1 >/dev/null | grep -q '"level":"error".*"candidates":\[\]'; then echo "PASS diag-shape err_parse"; else echo "FAIL diag-shape err_parse"; fail=1; fi; \
@@ -65,7 +72,7 @@ test: mouc mouc_asan runtime/mou_rt.o
 	if ./mouc "$$TMP/big.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS big-struct-80-fields"; else echo "FAIL big-struct-80-fields"; cat "$$TMP/err"; fail=1; fi; \
 	python3 -c "print('fn f() -> Int effects [' + ', '.join(['net']*20) + '] requires true { return 1 }')" > "$$TMP/effects.mou"; \
 	if ./mouc "$$TMP/effects.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS many-effects"; else echo "FAIL many-effects"; cat "$$TMP/err"; fail=1; fi; \
-	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou tests/m3_*.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
+	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou tests/m3_*.mou tests/m5_*.mou tests/m5_mod/main.mou apps/ssd_watch.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
 	  ASAN_OPTIONS=detect_leaks=0 ./mouc_asan $$f > /dev/null 2>"$$TMP/err"; \
 	  if grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
 	    echo "FAIL asan $$f"; cat "$$TMP/err"; fail=1; \
@@ -106,6 +113,7 @@ test: mouc mouc_asan runtime/mou_rt.o
 	run_m3 recursion 3 E_STACK_001; \
 	if sh tests/run_m3_net_bytes.sh > "$$TMP/err" 2>&1; then echo "PASS m3 net_bytes (exit 1)"; else echo "FAIL m3 net_bytes"; cat "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_asm_parity.sh > "$$TMP/asm_parity.log" 2>&1; then cat "$$TMP/asm_parity.log"; else cat "$$TMP/asm_parity.log"; echo "FAIL asm parity suite"; fail=1; fi; \
+	if sh tests/run_m5.sh > "$$TMP/m5.log" 2>&1; then cat "$$TMP/m5.log"; else cat "$$TMP/m5.log"; echo "FAIL m5 suite"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q hello-proc "$$TMP/out" && ! grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
