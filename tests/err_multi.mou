@@ -1,0 +1,5 @@
+fn main() -> Int {
+  let a: Int = "x"
+  let b: Str = 3
+  return a
+}

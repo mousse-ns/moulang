@@ -1,0 +1,13 @@
+program demo {
+  caps { net: net.allow("api.example.com") }
+}
+fn fetch(net: Net) -> Result<Str, Err> effects [net]
+  requires true
+{
+  let resp = net.get("https://api.example.com/")?
+  return ok(resp.body)
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [] {
+  let body = fetch(caps.net)?
+  return ok(unit)
+}

@@ -1,0 +1,4 @@
+fn main() -> Int {
+  let price = 10
+  return prce + 1
+}

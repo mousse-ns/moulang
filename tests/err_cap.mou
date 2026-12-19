@@ -1,0 +1,9 @@
+program demo {
+  caps { out: io.write("out.txt") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.ot.write("hi")?
+  return ok(unit)
+}

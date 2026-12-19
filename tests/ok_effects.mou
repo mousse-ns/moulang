@@ -1,0 +1,15 @@
+program demo {
+  caps { out: io.write("out.txt") }
+}
+fn save(caps: Caps, msg: Str) -> Result<Unit, Err> effects [io.write]
+  requires msg.len > 0
+{
+  caps.out.write(msg)?
+  return ok(unit)
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  save(caps, "hi")?
+  return ok(unit)
+}

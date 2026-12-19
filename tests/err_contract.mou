@@ -1,0 +1,1 @@
+fn f(x: Int) -> Int requires x { return x }
