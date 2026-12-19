@@ -79,7 +79,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 - M0：lexer + parser + AST 打印，能解析上面的示例
 - M1：语义检查（类型/效应/能力）+ JSON 诊断
 - M2：生成 C 后端 + 运行时，示例程序真跑通（抓价写文件）
-- M3：预算强制 + 契约运行时检查
+- M3：预算强制 + 契约运行时检查（已完成 2026-12-20，见文末 M3 决议）
 - M4：x86-64 汇编后端，摆脱 cc 依赖
 - M5：用它重写一个真实日常任务（如 SSD 行情抓取），验收可用性
 
@@ -138,9 +138,10 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 - **M2 生成 C 后端 + 运行时**：`mouc build file.mou -o prog` 生成 C 调 cc 出 ELF；
   示例真跑通（本地 HTTP 抓价写报告、文件写读打印）；能力作用域运行时拦截；
   旧测试不回归。验收：`make test` 全绿含 build 运行测试。
-- **M3 预算强制 + 契约运行时检查**：cpu/mem/net 超限返回结构化 Err（E_BUDGET）而非被杀；
-  `@limit` 效应扣费强制；requires/ensures/require/ensure 生成运行时检查，违反报 JSON 诊断；
-  命令行参数与 proc.run 能力落地。验收：构造超限/违约程序，断言错误码与退出行为。
+- **M3 预算强制 + 契约运行时检查**（已完成 2026-12-20）：cpu/mem/net 超限结构化
+  E_BUDGET 而非被杀；`@limit` 效应扣费强制；requires/ensures/require/ensure
+  生成运行时检查，违反报 JSON 诊断；命令行参数与 proc.run 能力落地；
+  递归深度保护。验收：`make test` 115/115，含超限/违约程序的错误码与退出码断言。
 - **M4 x86-64 汇编后端**：直出汇编、调 as/ld（或自带 ELF 写出），摆脱 cc 依赖；
   生成 C 后端保留为对照。验收：同一批示例两后端行为一致，汇编版不依赖 cc 构建。
 - **M5 真实任务验收**：用 Moulang 重写 SSD 行情抓取（现 cron 任务的抓取部分）并实际跑一周；
@@ -156,3 +157,29 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
   写不顺先怀疑语言设计、记录摩擦，不开后门语法。
 - 编译器自身是最大的真实程序：它需要的便利（字符串处理、容器、诊断）就是 agent 日常需要的，
   两边共用一套标准库，不为编译器做专用扩展。
+
+## M3 语义决议（2026-12-20）
+
+1. **预算超限分两条路径、同一错误码 `E_BUDGET`**：net_bytes 与 `@limit`
+   在 Result 路径上返回 Err（传播到 main 退出 1）；cpu/mem 在纯计算路径
+   无 Result 可传播，结构化 panic 退出 3。未声明的 budget 字段无上限，
+   显式 0 是零额度。cpu 计本进程 CPU 时间，检查点在函数入口与每轮
+   while 循环；mem 计运行时堆分配累计字节，分配前检查；net_bytes 计
+   响应 body 累计，超限整次失败、body 不截断。子进程 CPU/内存不计入
+   budget，由 10 秒超时与 16 MiB 输出上限约束。
+2. **`@limit=N` 是每次激活的额度**，不是全程序累计：该函数一次调用期间
+   该效应的原始操作（含被调函数内的）至多 N 次，嵌套激活各自计数同时
+   扣费，尝试即计数。理由：防无限重试要的是单次任务的额度；全程序累计
+   会让长驻/多次调用的合法程序在不可预测的时点死掉。
+3. **契约**：requires 入口查、体内 require/ensure 立即查、含 `result`
+   的体内 ensure 捕获变量值延迟到 epilogue 查、签名 ensures 在 epilogue
+   查；`?` 传播路径也过 epilogue。违反 `E_CONTRACT_001` 单行 JSON
+   （function/contract/line/col）退出 3。契约表达式必须纯（E_SEMA_014）。
+4. **args 独立效应**（不并入 proc）：读 argv 与起进程是两种权限。
+   `caps { args: args.system() }`，唯一入口 `args.list() -> List<Str>`，
+   不含程序名。
+5. **proc.run(argv)**：命令即能力作用域，不经 shell fork/execvp；作用域
+   只接受裸名（PATH 解析）或绝对路径，相对路径/shell 语法运行时
+   E_CAP_001。非零退出码是 Ok(ProcResult) 的数据不是 Err；exec 失败/
+   信号/超时/输出超限是 Err E_PROC_001。
+6. **递归深度上限 8192** 层激活，超限 E_STACK_001 退出 3。

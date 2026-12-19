@@ -1,0 +1,15 @@
+program ensures_demo {
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn neg(x: Int) -> Int
+  requires x > 0
+  ensures result > 0
+{
+  return 0 - x
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.stdout.write(neg(1).str)?
+  return ok(unit)
+}

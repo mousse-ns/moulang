@@ -1,0 +1,14 @@
+program contract_effect {
+  caps { net: net.allow("api.example.com") }
+}
+fn probe(net: Net) -> Bool effects [net]
+  requires true
+{
+  let resp = net.get("https://api.example.com/x")
+  return true
+}
+fn f(net: Net) -> Int effects [net]
+  requires probe(net)
+{
+  return 1
+}

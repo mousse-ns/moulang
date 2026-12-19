@@ -1,3 +1,4 @@
 mouc
+mouc_asan
 build/
 *.o

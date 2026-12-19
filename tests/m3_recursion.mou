@@ -1,0 +1,13 @@
+program recursion_demo {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn dive(n: Int) -> Int {
+  return dive(n + 1)
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.stdout.write(dive(0).str)?
+  return ok(unit)
+}

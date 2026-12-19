@@ -1,0 +1,13 @@
+program deferred_ensure_demo {
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn f(x: Int) -> Int {
+  ensure result > x + 10
+  return x + 1
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.stdout.write(f(1).str)?
+  return ok(unit)
+}

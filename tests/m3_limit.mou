@@ -1,0 +1,17 @@
+program limit_demo {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn write_twice(out: IoWrite) -> Result<Unit, Err> effects [io.write @limit=1]
+  requires true
+{
+  out.write("first\n")?
+  out.write("second\n")?
+  return ok(unit)
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  write_twice(caps.stdout)?
+  return ok(unit)
+}

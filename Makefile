@@ -40,6 +40,7 @@ test: mouc mouc_asan
 	check_err tests/err_redecl.mou E_SEMA_008; \
 	check_err tests/err_contract.mou E_SEMA_011; \
 	check_err tests/err_multi.mou E_SEMA_002; \
+	check_err tests/err_contract_effect.mou E_SEMA_014; \
 	if ./mouc tests/err_undefined.mou 2>&1 >/dev/null | grep -q '"candidates":\["price"\]'; then echo "PASS candidates err_undefined"; else echo "FAIL candidates err_undefined"; fail=1; fi; \
 	if [ "$$(./mouc tests/err_multi.mou 2>&1 >/dev/null | grep -c E_SEMA_002)" -ge 2 ]; then echo "PASS multi-error err_multi"; else echo "FAIL multi-error err_multi"; fail=1; fi; \
 	if ./mouc tests/err_parse.mou 2>&1 >/dev/null | grep -q '"level":"error".*"candidates":\[\]'; then echo "PASS diag-shape err_parse"; else echo "FAIL diag-shape err_parse"; fail=1; fi; \
@@ -54,7 +55,7 @@ test: mouc mouc_asan
 	if ./mouc "$$TMP/big.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS big-struct-80-fields"; else echo "FAIL big-struct-80-fields"; cat "$$TMP/err"; fail=1; fi; \
 	python3 -c "print('fn f() -> Int effects [' + ', '.join(['net']*20) + '] requires true { return 1 }')" > "$$TMP/effects.mou"; \
 	if ./mouc "$$TMP/effects.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS many-effects"; else echo "FAIL many-effects"; cat "$$TMP/err"; fail=1; fi; \
-	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
+	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou tests/m3_*.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
 	  ASAN_OPTIONS=detect_leaks=0 ./mouc_asan $$f > /dev/null 2>"$$TMP/err"; \
 	  if grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
 	    echo "FAIL asan $$f"; cat "$$TMP/err"; fail=1; \
@@ -70,6 +71,34 @@ test: mouc mouc_asan
 	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err"; then \
 	  echo "PASS runtime cap-scope intercept"; else echo "FAIL runtime cap-scope intercept"; cat "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_price_watch_local.sh > "$$TMP/err" 2>&1; then echo "PASS build+run price_watch_local"; else echo "FAIL build+run price_watch_local"; cat "$$TMP/err"; fail=1; fi; \
+	run_m3() { \
+	  m3_name=$$1; m3_exit=$$2; m3_pat=$$3; shift 3; \
+	  if ! ./mouc build tests/m3_$$m3_name.mou -o build/m3_$$m3_name 2>"$$TMP/err"; then \
+	    echo "FAIL m3 build $$m3_name"; cat "$$TMP/err"; fail=1; return; \
+	  fi; \
+	  timeout 15 ./build/m3_$$m3_name "$$@" >"$$TMP/out" 2>"$$TMP/err"; m3_code=$$?; \
+	  if [ "$$m3_code" -eq "$$m3_exit" ] && grep -q "$$m3_pat" "$$TMP/out" "$$TMP/err"; then \
+	    echo "PASS m3 $$m3_name (exit $$m3_code)"; \
+	  else echo "FAIL m3 $$m3_name (exit $$m3_code, want $$m3_exit, pattern $$m3_pat)"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	}; \
+	run_m3 cpu 3 E_BUDGET; \
+	run_m3 mem 3 E_BUDGET; \
+	run_m3 limit 1 E_BUDGET; \
+	run_m3 limit_ok 0 once; \
+	run_m3 requires 3 '"contract":"requires"'; \
+	run_m3 ensures 3 '"contract":"ensures"'; \
+	run_m3 body_contract 3 '"contract":"require"'; \
+	run_m3 deferred_ensure 3 '"contract":"ensure"'; \
+	run_m3 args 0 'arg0=hello-args' hello-args world; \
+	run_m3 proc 0 'exit=0 out=hello-proc'; \
+	run_m3 proc 0 'fail_exit=1'; \
+	run_m3 proc_scope 1 E_CAP_001; \
+	run_m3 recursion 3 E_STACK_001; \
+	if sh tests/run_m3_net_bytes.sh > "$$TMP/err" 2>&1; then echo "PASS m3 net_bytes (exit 1)"; else echo "FAIL m3 net_bytes"; cat "$$TMP/err"; fail=1; fi; \
+	if cc -std=gnu11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
+	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q hello-proc "$$TMP/out" && ! grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
+	  echo "PASS m3 proc asan-runtime"; else echo "FAIL m3 proc asan-runtime"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	exit $$fail
 
 clean:

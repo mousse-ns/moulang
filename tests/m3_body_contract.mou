@@ -1,0 +1,14 @@
+program body_contract_demo {
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn f(x: Int) -> Int {
+  require x > 0
+  ensure result >= x
+  return x + 1
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.stdout.write(f(0).str)?
+  return ok(unit)
+}

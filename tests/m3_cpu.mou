@@ -1,0 +1,12 @@
+program cpu_budget {
+  budget { cpu_ms: 5, mem_mb: 64, net_bytes: 0 }
+}
+fn main() -> Result<Unit, Err> effects []
+  requires true
+{
+  mut total: Int = 0
+  while true {
+    total = total + 1
+  }
+  return ok(unit)
+}

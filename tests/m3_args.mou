@@ -1,0 +1,16 @@
+program args_demo {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps { args: args.system(), stdout: io.write("/dev/stdout") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [args, io.write]
+  requires true
+{
+  let argv = caps.args.list()
+  caps.stdout.write("argc=" + argv.len.str + "\n")?
+  if argv.len > 0 {
+    caps.stdout.write("arg0=" + argv[0] + "\n")?
+  } else {
+    caps.stdout.write("arg0=none\n")?
+  }
+  return ok(unit)
+}

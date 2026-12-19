@@ -1,0 +1,10 @@
+program net_budget {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 10 }
+  caps { net: net.allow("127.0.0.1") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [net]
+  requires true
+{
+  let resp = caps.net.get("http://127.0.0.1:18766/price.json")?
+  return ok(unit)
+}

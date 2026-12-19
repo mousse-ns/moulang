@@ -1,4 +1,4 @@
-/* Moulang compiler: lexer + parser + sema + C codegen (M2).
+/* Moulang compiler: lexer + parser + sema + C codegen (M3).
    Modes: mouc file.mou (AST dump) | mouc build file.mou [-o prog].
    Diagnostics are single-line JSON on stderr with stable codes. */
 #define _POSIX_C_SOURCE 200809L
@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <limits.h>
+#include <errno.h>
 
 /* ---------- diagnostics ---------- */
 static void json_escape(const char *s) {
@@ -205,6 +206,7 @@ struct Node {
   Node **kids; int nkids, capkids;
   Type *ty;            /* sema backfill: expression type (M2 codegen) */
   int uid;             /* sema backfill: unique variable id for codegen */
+  int aux;             /* sema backfill: `result` uid on ensure nodes */
 };
 static Node *node(NodeKind k, const char *text, Token *tok) {
   Node *n = arena_alloc(sizeof(Node));
@@ -710,7 +712,8 @@ typedef struct {
   const char *name; Node *node;
   const char **pnames; Type **ptypes; int *puids; int nparams;
   Type *ret;
-  const char **effects; int neffects, capeffects;
+  const char **effects; long long *limits; /* parallel; -1 = no @limit */
+  int neffects, capeffects;
   int has_contract;
 } FnInfo;
 typedef struct {
@@ -719,6 +722,7 @@ typedef struct {
 } StructInfo;
 typedef struct { const char *name; Type *type; const char *effect; const char *scope; } CapInfo;
 static long long budget_cpu_ms, budget_mem_mb, budget_net_bytes;
+static int budget_cpu_set, budget_mem_set, budget_net_set; /* unset = unlimited */
 
 static FnInfo *fns; static int nfns, capfns;
 static StructInfo *structs; static int nstructs, capstructs;
@@ -798,9 +802,11 @@ static Var *var_lookup(const char *name) {
 }
 
 static FnInfo *cur_fn;
+static int in_contract;       /* checking a contract expression */
+static int contract_diag_done; /* one E_SEMA_014 per contract clause */
 
 static const char *KNOWN_EFFECTS[] = {
-  "pure", "io.read", "io.write", "net", "clock", "rand", "proc", NULL
+  "pure", "io.read", "io.write", "net", "clock", "rand", "proc", "args", NULL
 };
 static int effect_known(const char *e) {
   for (int i = 0; KNOWN_EFFECTS[i]; i++) if (!strcmp(e, KNOWN_EFFECTS[i])) return 1;
@@ -811,6 +817,16 @@ static int fn_has_effect(FnInfo *f, const char *e) {
   return 0;
 }
 static void require_effect(const char *effect, Node *n, const char *what) {
+  if (in_contract) {
+    /* contracts must be pure: no effectful calls, whatever the fn declares */
+    if (!contract_diag_done) {
+      contract_diag_done = 1;
+      sema_diag("error", "E_SEMA_014", n, "pure contract expression",
+        "contracts may only call pure functions; move effectful work into the body",
+        NULL, NULL, "contract expression uses effect '%s' via %s", effect, what);
+    }
+    return;
+  }
   if (!cur_fn || fn_has_effect(cur_fn, effect)) return;
   char chain[256];
   snprintf(chain, sizeof chain, "%s -> %s (missing effect %s)",
@@ -873,7 +889,8 @@ static Type *resolve_type(Node *n) {
   }
   /* capability / builtin named types */
   static const char *named[] = {"Err", "Net", "IoRead", "IoWrite", "Clock",
-                                "Rand", "Proc", "Caps", "Response", NULL};
+                                "Rand", "Proc", "Args", "Caps", "Response",
+                                "ProcResult", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
     if (!strcmp(name, "Caps") && !has_caps_decl)
       sema_diag("error", "E_SEMA_006", n, "caps { ... } in program block",
@@ -885,7 +902,7 @@ static Type *resolve_type(Node *n) {
   const char *pool[128]; int np = 0;
   static const char *all[] = {"Int","Float","Bool","Str","Bytes","Unit","List",
     "Map","Option","Result","Err","Net","IoRead","IoWrite","Clock","Rand",
-    "Proc","Caps","Response", NULL};
+    "Proc","Args","Caps","Response","ProcResult", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
@@ -945,6 +962,9 @@ static Type *check_member(Node *n) {
     }
     if (!strcmp(bt->name, "Response") && !strcmp(field, "body")) return &ty_str;
     if (!strcmp(bt->name, "Response") && !strcmp(field, "status")) return &ty_int;
+    if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "exit_code")) return &ty_int;
+    if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "stdout")) return &ty_str;
+    if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "stderr")) return &ty_str;
   }
   if (!strcmp(field, "len") &&
       (bt->kind == TY_STR || bt->kind == TY_BYTES || bt->kind == TY_LIST ||
@@ -1043,6 +1063,19 @@ static Type *check_call(Node *n) {
       check_args(n, 1, want, 1, "Rand.int");
       require_effect("rand", n, "Rand.int");
       return &ty_int;
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Proc") && !strcmp(m, "run")) {
+      Type *want[1] = {ty_make(TY_LIST, "List", &ty_str, NULL)};
+      check_args(n, 1, want, 1, "Proc.run");
+      require_effect("proc", n, "Proc.run");
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED, intern("ProcResult"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Args") && !strcmp(m, "list")) {
+      check_args(n, 1, NULL, 0, "Args.list");
+      require_effect("args", n, "Args.list");
+      return ty_make(TY_LIST, "List", &ty_str, NULL);
     }
     if (bt->kind == TY_LIST && !strcmp(m, "get")) {
       Type *want[1] = {&ty_int};
@@ -1193,6 +1226,12 @@ static Type *check_expr_inner(Node *n) {
       return &ty_unknown;
     }
     case N_TRY: {
+      if (in_contract && !contract_diag_done) {
+        contract_diag_done = 1;
+        sema_diag("error", "E_SEMA_014", n, "pure contract expression",
+          "contracts cannot use ?; check the Result value explicitly",
+          NULL, NULL, "contract expression uses ?");
+      }
       Type *t = check_expr(n->kids[0]);
       if (t->kind == TY_RESULT) {
         if (cur_fn && cur_fn->ret->kind != TY_RESULT &&
@@ -1344,8 +1383,10 @@ static void check_stmt(Node *n) {
       if (cur_fn) cur_fn->has_contract = 1;
       int mark = nvars;
       if (n->kind == N_ENSURE && cur_fn)
-        var_push(intern("result"), cur_fn->ret, 0);
+        n->aux = var_push(intern("result"), cur_fn->ret, 0);
+      in_contract = 1; contract_diag_done = 0;
       Type *t = check_expr(n->kids[0]);
+      in_contract = 0;
       nvars = mark;
       if (t->kind != TY_BOOL && t->kind != TY_UNKNOWN)
         sema_diag("error", "E_SEMA_011", n, "Bool",
@@ -1432,11 +1473,26 @@ static void register_program(Node *n) {
           sema_diag("error", "E_SEMA_013", f, "integer literal",
             "budget values are integer literals", NULL, NULL,
             "budget field '%s' must be an integer literal", f->text);
-        else {
+        else if (ok) {
+          errno = 0;
           long long val = strtoll(f->kids[0]->text, NULL, 10);
-          if (!strcmp(f->text, "cpu_ms")) budget_cpu_ms = val;
-          else if (!strcmp(f->text, "mem_mb")) budget_mem_mb = val;
-          else if (!strcmp(f->text, "net_bytes")) budget_net_bytes = val;
+          int *setp = !strcmp(f->text, "cpu_ms") ? &budget_cpu_set
+                    : !strcmp(f->text, "mem_mb") ? &budget_mem_set
+                    : &budget_net_set;
+          if (errno == ERANGE || val < 0)
+            sema_diag("error", "E_SEMA_013", f, "non-negative integer",
+              "give a budget value that fits in 64 bits", NULL, NULL,
+              "budget field '%s' value out of range", f->text);
+          else if (*setp)
+            sema_diag("error", "E_SEMA_013", f, "each budget field once",
+              "remove the duplicate budget field", NULL, NULL,
+              "duplicate budget field '%s'", f->text);
+          else {
+            *setp = 1;
+            if (!strcmp(f->text, "cpu_ms")) budget_cpu_ms = val;
+            else if (!strcmp(f->text, "mem_mb")) budget_mem_mb = val;
+            else budget_net_bytes = val;
+          }
         }
       }
     } else if (sec->kind == N_CAPS) {
@@ -1461,6 +1517,7 @@ static void register_program(Node *n) {
             {"net","allow","Net","net",1}, {"io","write","IoWrite","io.write",1},
             {"io","read","IoRead","io.read",1}, {"clock","system","Clock","clock",0},
             {"rand","system","Rand","rand",0}, {"proc","allow","Proc","proc",1},
+            {"args","system","Args","args",0},
             {NULL,NULL,NULL,NULL,0}
           };
           for (int k = 0; ctors[k].mod; k++)
@@ -1470,7 +1527,7 @@ static void register_program(Node *n) {
               eff = ctors[k].eff;
               if (v->nkids - 1 != ctors[k].nargs)
                 sema_diag("error", "E_SEMA_003", v, "matching argument count",
-                  "capability constructors take a scope string (or none for clock/rand)",
+                  "capability constructors take a scope string (or none for clock/rand/args)",
                   NULL, NULL, "%s.%s takes %d argument(s)", mod, meth, ctors[k].nargs);
               else if (ctors[k].nargs == 1 && v->kids[1]->kind != N_STR)
                 sema_diag("error", "E_SEMA_013", v, "string literal scope",
@@ -1480,7 +1537,7 @@ static void register_program(Node *n) {
         }
         if (!ok)
           sema_diag("error", "E_SEMA_013", f,
-            "net.allow / io.write / io.read / clock.system / rand.system / proc.allow",
+            "net.allow / io.write / io.read / clock.system / rand.system / proc.allow / args.system",
             "capabilities are created only by these constructors with a literal scope",
             NULL, NULL, "invalid capability constructor for '%s'", name);
         if (ncaps == capcaps) {
@@ -1587,19 +1644,49 @@ static void sema_check(Node *root) {
         f->ret = resolve_type(k);
       } else if (k->kind == N_EFFECT) {
         const char *e = intern(k->text);
+        long long limit = -1;
+        if (k->nkids > 0) { /* @limit=N */
+          errno = 0;
+          limit = strtoll(k->kids[0]->text, NULL, 10);
+          if (errno == ERANGE || limit < 0) {
+            sema_diag("error", "E_SEMA_009", k, "non-negative @limit",
+              "give a limit that fits in 64 bits", NULL, NULL,
+              "@limit value out of range for effect '%s'", e);
+            limit = -1;
+          }
+          if (!strcmp(e, "pure"))
+            sema_diag("error", "E_SEMA_009", k, "pure without @limit",
+              "pure performs no operations; remove the @limit", NULL, NULL,
+              "pure cannot carry @limit");
+        }
         if (!effect_known(e)) {
           char cand[512];
-          candidates_json(e, KNOWN_EFFECTS, 7, cand, sizeof cand);
+          candidates_json(e, KNOWN_EFFECTS, 8, cand, sizeof cand);
           sema_diag("error", "E_SEMA_009", k,
-            "pure, io.read, io.write, net, clock, rand, or proc",
+            "pure, io.read, io.write, net, clock, rand, proc, or args",
             "use a known effect name", cand, NULL, "unknown effect '%s'", e);
-        } else if (!fn_has_effect(f, e)) {
-          if (f->neffects == f->capeffects) {
-            f->capeffects = f->capeffects ? f->capeffects * 2 : 8;
-            f->effects = realloc(f->effects, f->capeffects * sizeof(char *));
-            if (!f->effects) exit(2);
+        } else {
+          int idx = -1;
+          for (int q = 0; q < f->neffects; q++)
+            if (!strcmp(f->effects[q], e)) idx = q;
+          if (idx < 0) {
+            if (f->neffects == f->capeffects) {
+              f->capeffects = f->capeffects ? f->capeffects * 2 : 8;
+              f->effects = realloc(f->effects, f->capeffects * sizeof(char *));
+              f->limits = realloc(f->limits, f->capeffects * sizeof(long long));
+              if (!f->effects || !f->limits) exit(2);
+            }
+            f->effects[f->neffects] = e;
+            f->limits[f->neffects] = limit;
+            f->neffects++;
+          } else if (limit >= 0 && f->limits[idx] >= 0 &&
+                     f->limits[idx] != limit) {
+            sema_diag("error", "E_SEMA_009", k, "one @limit per effect",
+              "declare the effect once with a single @limit", NULL, NULL,
+              "conflicting @limit for effect '%s' in %s", e, name);
+          } else if (limit >= 0) {
+            f->limits[idx] = limit;
           }
-          f->effects[f->neffects++] = e;
         }
       } else if (k->kind == N_REQUIRE || k->kind == N_ENSURE) {
         f->has_contract = 1;
@@ -1622,8 +1709,10 @@ static void sema_check(Node *root) {
       Node *k = f->node->kids[j];
       if (k->kind == N_REQUIRE || k->kind == N_ENSURE) {
         int m2 = nvars;
-        if (k->kind == N_ENSURE) var_push(intern("result"), f->ret, 0);
+        if (k->kind == N_ENSURE) k->aux = var_push(intern("result"), f->ret, 0);
+        in_contract = 1; contract_diag_done = 0;
         Type *t = check_expr(k->kids[0]);
+        in_contract = 0;
         if (t->kind != TY_BOOL && t->kind != TY_UNKNOWN)
           sema_diag("error", "E_SEMA_011", k, "Bool",
             "contracts are Bool expressions; ensures may use result",
@@ -1683,11 +1772,17 @@ static char *read_file(const char *path) {
 }
 
 
-/* ---------- C code generation (M2) ---------- */
+/* ---------- C code generation (M3) ---------- */
 /* Generates C11 (GNU statement expressions for `?`), links runtime/mou_rt.c.
-   Backend is replaceable: M4 will emit x86-64 assembly from the same AST. */
+   Backend is replaceable: M4 will emit x86-64 assembly from the same AST.
+   Every return path (return, `?` propagation, fallthrough) goes through
+   one epilogue per function: deferred ensures, signature ensures,
+   @limit frame pop, depth decrement. */
 static FILE *out;
 static int tmp_counter;
+static FnInfo *gen_fn;          /* function currently being generated */
+static int subst_uid;           /* ident uid rendered as subst_name */
+static const char *subst_name;  /* (signature ensures: result -> _mou_result) */
 
 static void ctype_str(Type *t, char *buf, size_t cap) {
   if (!t) { snprintf(buf, cap, "int64_t"); return; }
@@ -1704,9 +1799,11 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
       if (!strcmp(t->name, "Err")) snprintf(buf, cap, "MouErr");
       else if (!strcmp(t->name, "Response")) snprintf(buf, cap, "MouResponse");
       else if (!strcmp(t->name, "Caps")) snprintf(buf, cap, "MouCapsGen");
+      else if (!strcmp(t->name, "ProcResult")) snprintf(buf, cap, "MouProcResult");
       else if (!strcmp(t->name, "Net") || !strcmp(t->name, "IoRead") ||
                !strcmp(t->name, "IoWrite") || !strcmp(t->name, "Clock") ||
-               !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc"))
+               !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc") ||
+               !strcmp(t->name, "Args"))
         snprintf(buf, cap, "MouCap");
       else snprintf(buf, cap, "Mou_%s", t->name);
       return;
@@ -1716,7 +1813,9 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
 static int type_is_ptr_boxed(Type *t) {
   return t && (t->kind == TY_LIST || t->kind == TY_MAP ||
                t->kind == TY_OPTION || t->kind == TY_RESULT ||
-               (t->kind == TY_NAMED && find_struct(t->name)));
+               (t->kind == TY_NAMED &&
+                (find_struct(t->name) || !strcmp(t->name, "Caps") ||
+                 !strcmp(t->name, "ProcResult"))));
 }
 static void print_c_string(const char *s) {
   fputc('"', out);
@@ -1766,6 +1865,31 @@ static void gen_box_expr(Node *n) {
   fprintf(out, "%s(", fn);
   gen_expr(n);
   fputc(')', out);
+}
+/* box a named C variable of known type into MouVal */
+static void gen_box_var(const char *name, Type *t) {
+  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) {
+    fprintf(out, "((void)(%s), mou_box_unit(0))", name);
+    return;
+  }
+  if (type_is_ptr_boxed(t)) {
+    fprintf(out, "mou_box_ptr(&%s, sizeof %s)", name, name);
+    return;
+  }
+  const char *fn = "mou_box_unit";
+  switch (t->kind) {
+    case TY_INT: fn = "mou_box_int"; break;
+    case TY_FLOAT: fn = "mou_box_float"; break;
+    case TY_BOOL: fn = "mou_box_bool"; break;
+    case TY_STR: case TY_BYTES: fn = "mou_box_str"; break;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) fn = "mou_box_err";
+      else if (!strcmp(t->name, "Response")) fn = "mou_box_response";
+      else fn = "mou_box_cap";
+      break;
+    default: break;
+  }
+  fprintf(out, "%s(%s)", fn, name);
 }
 /* unbox a MouVal-valued C expression string */
 static void gen_unbox_var(const char *val, Type *t) {
@@ -1864,6 +1988,13 @@ static void gen_call(Node *n) {
       fputs("mou_cap_rand_int(", out); gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Proc")) {
+      fputs("mou_cap_proc_run(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Args")) {
+      fputs("mou_cap_args_list(", out); gen_expr(base); fputc(')', out); return;
+    }
     if (bt && bt->kind == TY_LIST) {
       fputs("mou_list_get(", out); gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
@@ -1914,6 +2045,7 @@ static void gen_expr(Node *n) {
     case N_BOOL: fputs(!strcmp(n->text, "true") ? "1" : "0", out); return;
     case N_IDENT:
       if (!strcmp(n->text, "unit")) fputs("0", out);
+      else if (subst_name && n->uid == subst_uid) fputs(subst_name, out);
       else fprintf(out, "mou_v%d", n->uid);
       return;
     case N_LIST:
@@ -1960,7 +2092,8 @@ static void gen_expr(Node *n) {
       }
       /* struct field / Response.body / Response.status */
       fputc('(', out); gen_expr(base);
-      if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Response"))
+      if (bt && bt->kind == TY_NAMED &&
+          (!strcmp(bt->name, "Response") || !strcmp(bt->name, "ProcResult")))
         fprintf(out, ").%s", n->text);
       else
         fprintf(out, ").mou_f_%s", n->text);
@@ -1981,7 +2114,8 @@ static void gen_expr(Node *n) {
       char val[64]; snprintf(val, sizeof val, "_tr%d.val", id);
       fprintf(out, "({ MouResult _tr%d = ", id);
       gen_expr(n->kids[0]);
-      fprintf(out, "; if (!_tr%d.ok) return _tr%d; ", id, id);
+      fprintf(out, "; if (!_tr%d.ok) { _mou_result = _tr%d; "
+                   "goto _mou_epilogue; } ", id, id);
       gen_unbox_var(val, n->ty);
       fputs("; })", out);
       return;
@@ -2026,6 +2160,95 @@ static void gen_expr(Node *n) {
   }
 }
 
+/* --- deferred body ensures (ensure mentioning `result`) ---
+   Each such ensure site gets a generated check function taking the
+   captured variables (by value, at the moment the ensure executes)
+   plus the eventual result; registration pushes it on the runtime
+   deferred stack, the epilogue runs them in registration order. */
+typedef struct { Node *node; FnInfo *fn; int index; } DeferredSite;
+static DeferredSite *deferred_sites;
+static int ndeferred_sites, capdeferred_sites;
+
+static int expr_mentions_uid(Node *n, int uid) {
+  if (n->kind == N_IDENT && n->uid == uid) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (expr_mentions_uid(n->kids[i], uid)) return 1;
+  return 0;
+}
+static void collect_deferred(Node *n, FnInfo *fn, int *counter) {
+  if (n->kind == N_ENSURE && n->aux &&
+      expr_mentions_uid(n->kids[0], n->aux)) {
+    if (ndeferred_sites == capdeferred_sites) {
+      capdeferred_sites = capdeferred_sites ? capdeferred_sites * 2 : 16;
+      deferred_sites = realloc(deferred_sites,
+                               capdeferred_sites * sizeof(DeferredSite));
+      if (!deferred_sites) exit(2);
+    }
+    deferred_sites[ndeferred_sites++] =
+      (DeferredSite){n, fn, (*counter)++};
+  }
+  for (int i = 0; i < n->nkids; i++) collect_deferred(n->kids[i], fn, counter);
+}
+static DeferredSite *find_deferred_site(Node *n) {
+  for (int i = 0; i < ndeferred_sites; i++)
+    if (deferred_sites[i].node == n) return &deferred_sites[i];
+  return NULL;
+}
+/* captured variables of a deferred ensure: idents other than result/unit */
+static void collect_captures(Node *n, int result_uid,
+                             Node **caps, int *ncaps, int maxcaps) {
+  if (n->kind == N_IDENT && n->uid && n->uid != result_uid &&
+      strcmp(n->text, "unit")) {
+    for (int i = 0; i < *ncaps; i++)
+      if (caps[i]->uid == n->uid) return;
+    if (*ncaps < maxcaps) caps[(*ncaps)++] = n;
+    return;
+  }
+  for (int i = 0; i < n->nkids; i++)
+    collect_captures(n->kids[i], result_uid, caps, ncaps, maxcaps);
+}
+#define MAX_CAPTURES 64
+static void gen_deferred_helpers(void) {
+  for (int i = 0; i < nfns; i++) {
+    FnInfo *f = &fns[i];
+    int counter = 0;
+    for (int j = 0; j < f->node->nkids; j++)
+      if (f->node->kids[j]->kind == N_EXPR_STMT)
+        collect_deferred(f->node->kids[j], f, &counter);
+  }
+  for (int i = 0; i < ndeferred_sites; i++) {
+    DeferredSite *site = &deferred_sites[i];
+    Node *n = site->node;
+    Node *caps[MAX_CAPTURES]; int ncaps = 0;
+    collect_captures(n->kids[0], n->aux, caps, &ncaps, MAX_CAPTURES);
+    if (ncaps >= MAX_CAPTURES)
+      diag("E_SEMA_010", n->line, n->col, "fewer captured variables",
+           "split the ensure clause; at most 63 variables can be captured",
+           "ensure captures too many variables");
+    char rt[128]; ctype_str(site->fn->ret, rt, sizeof rt);
+    fprintf(out, "static int mou_deferred_%s_%d(", site->fn->name, site->index);
+    for (int j = 0; j < ncaps; j++) {
+      char ct[128]; ctype_str(caps[j]->ty, ct, sizeof ct);
+      fprintf(out, "%s%s mou_v%d", j ? ", " : "", ct, caps[j]->uid);
+    }
+    fprintf(out, "%s%s mou_v%d) {\n  return (", ncaps ? ", " : "", rt, n->aux);
+    gen_expr(n->kids[0]);
+    fputs(");\n}\n", out);
+    fprintf(out, "static int mou_deferred_wrap_%s_%d(MouVal *_caps, "
+                 "MouVal _result) {\n  return mou_deferred_%s_%d(",
+            site->fn->name, site->index, site->fn->name, site->index);
+    for (int j = 0; j < ncaps; j++) {
+      char val[64]; snprintf(val, sizeof val, "_caps[%d]", j);
+      if (j) fputs(", ", out);
+      gen_unbox_var(val, caps[j]->ty);
+    }
+    if (ncaps) fputs(", ", out);
+    gen_unbox_var("_result", site->fn->ret);
+    fputs(");\n}\n", out);
+  }
+  if (ndeferred_sites) fputc('\n', out);
+}
+
 static void gen_block(Node *n) {
   fputs("{\n", out);
   for (int i = 0; i < n->nkids; i++) gen_stmt(n->kids[i]);
@@ -2045,21 +2268,49 @@ static void gen_stmt(Node *n) {
       return;
     }
     case N_RETURN:
-      fputs("return ", out);
+      fputs("_mou_result = ", out);
       if (n->nkids) gen_expr(n->kids[0]); else fputs("0", out);
-      fputs(";\n", out);
+      fputs("; goto _mou_epilogue;\n", out);
       return;
-    case N_REQUIRE: case N_ENSURE:
-      fputs("/* contract: runtime check lands in M3 */\n", out);
+    case N_REQUIRE: case N_ENSURE: {
+      const char *kind = n->kind == N_REQUIRE ? "require" : "ensure";
+      DeferredSite *site =
+        n->kind == N_ENSURE ? find_deferred_site(n) : NULL;
+      if (site) {
+        Node *caps[MAX_CAPTURES]; int ncaps = 0;
+        collect_captures(n->kids[0], n->aux, caps, &ncaps, MAX_CAPTURES);
+        int id = tmp_counter++;
+        fprintf(out, "{ MouVal *_dc%d = mou_alloc(sizeof(MouVal) * %d); ",
+                id, ncaps ? ncaps : 1);
+        for (int j = 0; j < ncaps; j++) {
+          fprintf(out, "_dc%d[%d] = ", id, j);
+          gen_box_expr(caps[j]);
+          fputs("; ", out);
+        }
+        fprintf(out, "mou_deferred_push(mou_deferred_wrap_%s_%d, _dc%d, ",
+                site->fn->name, site->index, id);
+        print_c_string(gen_fn->name);
+        fprintf(out, ", \"ensure\", %d, %d); }\n", n->line, n->col);
+      } else {
+        fprintf(out, "if (!(");
+        gen_expr(n->kids[0]);
+        fprintf(out, ")) mou_contract_panic(");
+        print_c_string(gen_fn->name);
+        fprintf(out, ", \"%s\", %d, %d);\n", kind, n->line, n->col);
+      }
       return;
+    }
     case N_IF:
       fputs("if (", out); gen_expr(n->kids[0]); fputs(") ", out);
       gen_block(n->kids[1]);
       if (n->nkids > 2) { fputs("else ", out); gen_block(n->kids[2]); }
       return;
     case N_WHILE:
-      fputs("while (", out); gen_expr(n->kids[0]); fputs(") ", out);
-      gen_block(n->kids[1]);
+      fputs("while (", out); gen_expr(n->kids[0]);
+      fputs(") {\nmou_budget_checkpoint();\n", out);
+      for (int i = 0; i < n->kids[1]->nkids; i++)
+        gen_stmt(n->kids[1]->kids[i]);
+      fputs("}\n", out);
       return;
     case N_ASSIGN:
       fprintf(out, "mou_v%d = ", n->kids[0]->uid);
@@ -2202,6 +2453,8 @@ static void codegen(Node *root, const char *srcpath) {
   }
   fputc('\n', out);
 
+  gen_deferred_helpers();
+
   /* definitions */
   for (int i = 0; i < nfns; i++) {
     FnInfo *f = &fns[i];
@@ -2214,21 +2467,68 @@ static void codegen(Node *root, const char *srcpath) {
       fprintf(out, "%s%s mou_v%d", j ? ", " : "", ct, f->puids[j]);
     }
     fputs(") {\n", out);
+    gen_fn = f;
     for (int j = 0; j < f->nparams; j++)
       fprintf(out, "(void)mou_v%d;\n", f->puids[j]);
+    fprintf(out, "%s _mou_result = ", rt);
+    gen_default(f->ret);
+    fputs(";\n", out);
+    fprintf(out, "mou_depth_enter(");
+    print_c_string(f->name);
+    fputs(");\n", out);
+    int nlimits = 0;
+    for (int j = 0; j < f->neffects; j++) {
+      if (f->limits[j] < 0) continue;
+      nlimits++;
+      fputs("mou_limit_push(", out);
+      print_c_string(f->name);
+      fputs(", ", out);
+      print_c_string(f->effects[j]);
+      fprintf(out, ", %lldLL);\n", f->limits[j]);
+    }
+    fputs("int _mou_deferred_mark = mou_deferred_mark();\n", out);
+    /* signature requires, in declaration order */
+    for (int j = 0; j < f->node->nkids; j++) {
+      Node *k = f->node->kids[j];
+      if (k->kind != N_REQUIRE) continue;
+      fputs("if (!(", out);
+      gen_expr(k->kids[0]);
+      fputs(")) mou_contract_panic(", out);
+      print_c_string(f->name);
+      fprintf(out, ", \"requires\", %d, %d);\n", k->line, k->col);
+    }
     Node *body = NULL;
     for (int j = 0; j < f->node->nkids; j++)
       if (f->node->kids[j]->kind == N_EXPR_STMT) body = f->node->kids[j];
     if (body) for (int j = 0; j < body->nkids; j++) gen_stmt(body->kids[j]);
-    fputs("return ", out);
-    gen_default(f->ret);
-    fputs(";\n}\n\n", out);
+    fputs("goto _mou_epilogue;\n_mou_epilogue:\n", out);
+    fputs("mou_deferred_run(_mou_deferred_mark, ", out);
+    gen_box_var("_mou_result", f->ret);
+    fputs(");\n", out);
+    /* signature ensures, in declaration order, result bound */
+    for (int j = 0; j < f->node->nkids; j++) {
+      Node *k = f->node->kids[j];
+      if (k->kind != N_ENSURE) continue;
+      fputs("if (!(", out);
+      subst_uid = k->aux; subst_name = "_mou_result";
+      gen_expr(k->kids[0]);
+      subst_name = NULL;
+      fputs(")) mou_contract_panic(", out);
+      print_c_string(f->name);
+      fprintf(out, ", \"ensures\", %d, %d);\n", k->line, k->col);
+    }
+    if (nlimits) fprintf(out, "mou_limit_pop(%d);\n", nlimits);
+    fputs("mou_depth_exit();\nreturn _mou_result;\n}\n\n", out);
+    gen_fn = NULL;
   }
 
   /* C entry: build caps + budget from program block */
-  fputs("int main(void) {\n", out);
+  fputs("int main(int argc, char **argv) {\n", out);
   fprintf(out, "  mou_budget_init(%lldLL, %lldLL, %lldLL);\n",
-          budget_cpu_ms, budget_mem_mb, budget_net_bytes);
+          budget_cpu_set ? budget_cpu_ms : -1LL,
+          budget_mem_set ? budget_mem_mb : -1LL,
+          budget_net_set ? budget_net_bytes : -1LL);
+  fputs("  mou_args_init(argc, argv);\n", out);
   fputs("  MouCapsGen mou_caps = {0};\n", out);
   for (int i = 0; i < ncaps; i++) {
     fprintf(out, "  mou_caps.mou_cap_%s = (MouCap){", caps_tab[i].name);

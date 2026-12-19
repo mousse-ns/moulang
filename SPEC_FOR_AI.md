@@ -1,4 +1,4 @@
-# Moulang 规范（给 agent）v0.3 / M2
+# Moulang 规范（给 agent）v0.4 / M3
 
 写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
 `./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 生成 C（`build/<name>.c`）
@@ -7,6 +7,8 @@
 警告（`level:"warning"`）不导致失败，但应修复。
 可执行程序需要 `fn main(caps: Caps) -> Result<Unit, Err>`（或无参 main）；
 main 返回 Err 时运行时把 Err 以 JSON 打到 stderr 并以 1 退出，成功以 0 退出。
+结构化 panic（契约违反、cpu/mem 预算超限、递归深度超限、索引/算术错误）
+同样输出单行 JSON 到 stderr，以 3 退出。
 
 ## 程序结构
 
@@ -19,10 +21,13 @@ program price_watch {
 }
 ```
 
-- `budget` 字段只有 `cpu_ms` / `mem_mb` / `net_bytes`，值必须是整数字面量。
+- `budget` 字段只有 `cpu_ms` / `mem_mb` / `net_bytes`，值必须是非负整数字面量，
+  每字段至多写一次（重复/溢出报 E_SEMA_013）。**未声明的字段不强制（无上限）**，
+  声明为 0 表示零额度。强制语义见「预算强制」节。
 - `caps` 声明能力，值只能是能力构造器且作用域是字符串字面量：
   `net.allow("host")`→`Net`、`io.write("path")`→`IoWrite`、`io.read("path")`→`IoRead`、
-  `clock.system()`→`Clock`、`rand.system()`→`Rand`、`proc.allow("cmd")`→`Proc`。
+  `clock.system()`→`Clock`、`rand.system()`→`Rand`、`proc.allow("cmd")`→`Proc`、
+  `args.system()`→`Args`。
 - 反例：`caps { x: open("f") }`（E_SEMA_013）；`budget { time: 5 }`（E_SEMA_013）。
 
 ## 函数与效应
@@ -39,30 +44,50 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 ```
 
 - 参数必须标注类型；省略 `-> Type` 表示返回 `Unit`；省略 `effects` 表示无效应（pure）。
-- 效应只有：`pure`、`io.read`、`io.write`、`net`、`clock`、`rand`、`proc`。
-  `pure` 不能与其它效应同列。效应可带 `@limit=N` 预算。
+- 效应只有：`pure`、`io.read`、`io.write`、`net`、`clock`、`rand`、`proc`、`args`。
+  `pure` 不能与其它效应同列，也不能带 `@limit`。同一效应重复声明时 `@limit`
+  必须一致（E_SEMA_009）。`args` 独立于 `proc`：读命令行参数不等于能起进程，
+  最小权限分开授权。
 - **效应覆盖**：调用方效应集必须覆盖被调用方；直接用能力方法也一样
   （`Net.get` 需 `net`，`IoWrite.write` 需 `io.write`，`IoRead.read` 需 `io.read`，
-  `Clock.now` 需 `clock`，`Rand.int` 需 `rand`）。违反报 E_SEMA_004 并给出传播链。
+  `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
+  `Args.list` 需 `args`）。违反报 E_SEMA_004 并给出传播链。
+- **`@limit=N` 语义**：该函数**每次调用（激活）期间**，该效应的原始操作
+  （能力方法调用，含被调用函数里发生的）至多 N 次；每次新调用重新计数，
+  不是全程序累计。嵌套激活各自计数、同时扣费（外层帧也为内层操作扣费）。
+  尝试即计数（之后因作用域等失败也算）。超限时该操作不执行：
+  返回 Result 的操作（net/io/proc）得到 Err `E_BUDGET`；不返回 Result 的
+  （clock/rand/args）结构化 panic `E_BUDGET`、退出码 3。
 - 反例：`effects []` 的函数调用 `effects [net]` 的函数（E_SEMA_004）。
 - 无重载、无默认参数；参数个数必须精确匹配（E_SEMA_003）。
 
 ## 契约
 
 - 签名区：`requires <Bool>` / `ensures <Bool>` 写在返回类型与 effects 之后、函数体之前，可多条。
-  `ensures` 里可用 `result` 指代返回值。
+  `ensures` 里可用 `result` 指代返回值（`requires` 里没有 `result`）。
 - 体内兼容写法：`require <Bool>` / `ensure <Bool>` 作为语句。
 - 契约必须是 `Bool`，否则 E_SEMA_011。反例：`requires x`（x 是 Int）。
 - 签名区与体内 `ensure` 都可使用 `result`；契约里可写结构体字面量
   （结构体名必须大写开头，如 `P { x: 1 }`，小写名后跟 `{` 是块不是字面量）。
-- M2 契约只查类型，运行时检查在 M3。
+- **运行时检查（M3）**：`requires` 在函数入口按声明序检查；`require` 与
+  不含 `result` 的体内 `ensure` 在语句处立即检查；含 `result` 的体内
+  `ensure` 在语句执行时捕获所引用变量的值、登记为延迟检查，在函数
+  epilogue 按登记序检查（每次执行登记一条，循环里执行多次就查多次）；
+  签名区 `ensures` 在 epilogue、延迟检查之后按声明序检查。
+  所有返回路径都过 epilogue，包括 `?` 传播 Err 的路径（`ensures` 拿到
+  的 `result` 就是那个 Err）。
+- 违反任一契约：stderr 单行 JSON `E_CONTRACT_001`（含 `function`、
+  `contract`（requires/ensures/require/ensure）、契约的 line/col），退出码 3。
+- **契约必须纯**：契约表达式只能调用 pure 函数，不能用能力方法、
+  有效应函数或 `?`，违反报 E_SEMA_014（与函数声明了什么效应无关）。
 - 有效应但无任何契约的函数触发警告 W_LINT_001。给它加至少一条契约。
 
 ## 类型
 
 基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
-`Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/Clock/Rand/Proc`、
-`Caps`（caps 集合，须先在 program 块声明 caps）、`Err`、`Response`（`.body: Str`、`.status: Int`）。
+`Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/Clock/Rand/Proc/Args`、
+`Caps`（caps 集合，须先在 program 块声明 caps）、`Err`、`Response`（`.body: Str`、`.status: Int`）、
+`ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
 
 **无隐式转换。** 正例 `"price=" + price.str`；反例 `"price=" + price`（E_SEMA_002）。
 `.str` 可用于 Int/Float/Bool。`.len` 可用于 Str/Bytes/List/Map，返回 Int。
@@ -107,7 +132,10 @@ total = total + 1  // 只有 mut 可赋值
   均返回 `Result<T, Err>`；`map.empty()`→`Map<Str, T>`（由标注推断）。
 - 能力方法：`net.get(url: Str)`→`Result<Response, Err>`；
   `out.write(s: Str)`→`Result<Unit, Err>`；`inp.read()`→`Result<Str, Err>`；
-  `clock.now()`→`Int`；`rand.int(max: Int)`→`Int`。
+  `clock.now()`→`Int`；`rand.int(max: Int)`→`Int`；
+  `args.list()`→`List<Str>`（argv 不含程序名，即 argv[1..]；无参数时空列表；
+  效应 `args`，一种入口，没有 get）；
+  `p.run(argv: List<Str>)`→`Result<ProcResult, Err>`（效应 `proc`，见下）。
 - `caps.<name>` 引用已声明能力；未声明报 E_SEMA_006 并给候选名。
 - 未定义名字报 E_SEMA_001 并给 `candidates` 近似名——优先按候选修正拼写。
 - 函数不是值，不能把函数名当变量用（E_SEMA_010）。
@@ -115,6 +143,21 @@ total = total + 1  // 只有 mut 可赋值
 ## 完整示例
 
 见 `examples/price_watch.mou`。注意其中 `main` 无契约会触发 W_LINT_001 警告（不失败）。
+
+## 预算强制（M3）
+
+`program budget` 三字段运行时强制，未声明的字段无上限：
+
+| 字段 | 计量 | 检查点 | 超限行为 |
+|---|---|---|---|
+| `cpu_ms` | 本进程 CPU 时间（CLOCK_PROCESS_CPUTIME_ID，不含子进程） | 函数入口、每轮 while 循环、长读循环 | 结构化 panic `E_BUDGET`，退出 3 |
+| `mem_mb` | 运行时堆分配累计字节（arena 不回收，累计≈驻留；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲） | 每次分配前 | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
+| `net_bytes` | `net.get` 响应 body 字节累计（不含响应头） | 每次响应；下载中途已确定超限即杀 curl | 该次 `net.get` 返回 Err `E_BUDGET`，body 丢弃不截断 |
+
+cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
+在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
+（Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
+内存不计入 budget，分别由 10 秒超时与输出上限约束（见运行时行为）。
 
 ## 诊断格式
 
@@ -152,19 +195,24 @@ total = total + 1  // 只有 mut 可赋值
 | E_SEMA_011 | 条件或契约不是 Bool |
 | E_SEMA_012 | 非 Unit 函数无 return |
 | E_SEMA_013 | budget/caps 声明非法 |
+| E_SEMA_014 | 契约表达式不纯（有效应调用或 ?） |
 | W_LINT_001 | 有效应但无契约（警告） |
 | E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时缺失 |
 | E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
-| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / 能力种类不符） |
+| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / proc 命令形式非法 / 能力种类不符） |
 | E_IO_002 | 运行时文件打开/写入失败 |
 | E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
 | E_JSON_001 | json.* 键不存在 |
 | E_JSON_002 | json.* 值类型不符 |
+| E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3） |
+| E_CONTRACT_001 | 契约违反（结构化 panic，退出码 3，含 function/contract/line/col） |
+| E_STACK_001 | 递归深度超过 8192（结构化 panic，退出码 3） |
+| E_PROC_001 | proc.run 执行失败（无法 exec / 被信号杀 / 10 秒超时 / 输出超 16 MiB） |
 | E_INDEX_001 | 运行时索引越界 / Map 键不存在（结构化 panic，退出码 3） |
 | E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
 | E_MAIN_001 | main 返回非 Err 类型的 Err |
 
-## 运行时行为（M2）
+## 运行时行为（M3）
 
 - 能力在启动时按 program 块 caps 构建；每次效应调用运行时复查作用域：
   `net.get` 的 URL host 必须与 `net.allow("host")` 精确一致，否则 Err E_CAP_001（不发请求）。
@@ -172,10 +220,23 @@ total = total + 1  // 只有 mut 可赋值
 - `io.write` 作用域是文件路径：进程内首次写截断、后续追加。打印到终端用
   `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
 - `json.int/str/float/bool` 是最小键查找解析：键缺失 E_JSON_001，类型不符 E_JSON_002。
-- 预算（cpu/mem/net）M2 只计数不强制，M3 强制并返回 E_BUDGET。
-- 内存不回收（arena 式泄漏），长驻程序等 M3 后再评估。
+- 预算强制与 `@limit` 扣费见上文；契约运行时检查见「契约」节。
+- 递归深度上限 8192 层函数激活（main 算 1 层），超限 `E_STACK_001`
+  结构化 panic 退出 3，不段错误。
+- `proc.run(argv)`：命令就是能力作用域本身，不经 shell，fork/execvp，
+  argv[0] 为作用域、其后为传入列表。作用域只接受两种形式：裸命令名
+  （`[A-Za-z0-9._-]+`，非 `.`/`..`，由 execvp 按 PATH 解析）或绝对路径
+  （同字符集分量、无 `..` 分量）；相对路径（`./echo`）、空白、shell
+  元字符一律运行时 `E_CAP_001`，不 fork。参数含 NUL 报 E_PROC_001。
+  正常退出（含非零码）返回 Ok(ProcResult)，非零码不是 Err，由调用方查
+  `exit_code`；无法 exec、被信号杀、10 秒超时、stdout/stderr 任一超过
+  16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
+- `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
+- 内存不回收（arena 式泄漏），长驻程序等后续里程碑再评估。
 
-## M2 边界（还没做）
+## M3 边界（还没做）
 
-契约运行时检查、预算强制、@limit 扣费（M3）；汇编后端（M4）；模块系统（M5 设计）；
-无 Int↔Float 转换函数；`err(e)` 的成功类型靠上下文匹配；结构体相等对容器字段是字节比较。
+汇编后端（M4）；模块系统（M5 设计）；无 Int↔Float 转换函数；
+`err(e)` 的成功类型靠上下文匹配；结构体相等对容器字段是字节比较；
+cpu/mem 预算不含子进程（curl/proc 由各自超时/输出上限约束）；
+未声明 budget 字段无上限（写程序时应显式声明）。

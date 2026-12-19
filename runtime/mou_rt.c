@@ -1,7 +1,8 @@
-/* Moulang runtime implementation (M2). See mou_rt.h.
+/* Moulang runtime implementation (M3). See mou_rt.h.
    Network goes through the system curl binary (fork/exec, no shell),
-   after the capability scope (host allowlist) has been checked. */
-#define _POSIX_C_SOURCE 200809L
+   after the capability scope (host allowlist) has been checked.
+   proc.run fork/execvp's the single command named by its capability. */
+#define _GNU_SOURCE /* pipe2(O_CLOEXEC) */
 #include "mou_rt.h"
 
 #include <stdio.h>
@@ -9,15 +10,24 @@
 #include <string.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
 MouBudget mou_budget;
 
-static int64_t now_ms(void) {
+static int64_t now_ms(void) { /* wall clock, for timeouts */
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static int64_t cpu_now_ms(void) { /* this process's CPU time */
+  struct timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes) {
@@ -26,7 +36,18 @@ void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes) {
   mou_budget.net_bytes_limit = net_bytes;
   mou_budget.net_bytes_used = 0;
   mou_budget.mem_bytes_used = 0;
-  mou_budget.start_ms = now_ms();
+  mou_budget.start_cpu_ms = cpu_now_ms();
+}
+void mou_budget_checkpoint(void) {
+  if (mou_budget.cpu_ms_limit < 0) return;
+  int64_t used = cpu_now_ms() - mou_budget.start_cpu_ms;
+  if (used > mou_budget.cpu_ms_limit) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "cpu budget exceeded: cpu_ms limit %lld, used %lld",
+             (long long)mou_budget.cpu_ms_limit, (long long)used);
+    mou_panic("E_BUDGET", msg);
+  }
 }
 
 static void json_escape_out(const char *s, int64_t len) {
@@ -39,15 +60,137 @@ static void json_escape_out(const char *s, int64_t len) {
     else fputc(c, stderr);
   }
 }
+/* runtime diagnostics share the compiler's JSON field shape */
 _Noreturn void mou_panic(const char *code, const char *message) {
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
-  fputs("\",\"level\":\"error\",\"message\":\"", stderr);
+  fputs("\",\"level\":\"error\",\"line\":0,\"col\":0,\"message\":\"", stderr);
   json_escape_out(message, (int64_t)strlen(message));
+  fputs("\",\"expected\":\"\",\"fix_hint\":\"\",\"candidates\":[],"
+        "\"retry\":false}\n", stderr);
+  exit(3);
+}
+_Noreturn void mou_contract_panic(const char *fn, const char *contract,
+                                  int line, int col) {
+  fprintf(stderr,
+          "{\"code\":\"E_CONTRACT_001\",\"level\":\"error\","
+          "\"line\":%d,\"col\":%d,\"message\":\"contract violated: %s in fn ",
+          line, col, contract);
+  json_escape_out(fn, (int64_t)strlen(fn));
+  fputs("\",\"expected\":\"", stderr); fputs(contract, stderr);
+  fputs(" holds\",\"fix_hint\":\"fix the caller (requires/require) or the "
+        "function body (ensures/ensure)\",\"candidates\":[],\"function\":\"",
+        stderr);
+  json_escape_out(fn, (int64_t)strlen(fn));
+  fputs("\",\"contract\":\"", stderr); fputs(contract, stderr);
   fputs("\",\"retry\":false}\n", stderr);
   exit(3);
 }
 
+/* ---------- recursion depth + @limit frames ---------- */
+static int mou_depth;
+void mou_depth_enter(const char *fn) {
+  mou_budget_checkpoint();
+  if (++mou_depth > MOU_MAX_DEPTH) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "recursion depth limit %d exceeded entering fn %s",
+             MOU_MAX_DEPTH, fn);
+    mou_panic("E_STACK_001", msg);
+  }
+}
+void mou_depth_exit(void) { mou_depth--; }
+
+typedef struct {
+  const char *fn, *effect;
+  int64_t limit, used;
+} LimitFrame;
+static LimitFrame *limit_frames;
+static int nlimit_frames, caplimit_frames;
+void mou_limit_push(const char *fn, const char *effect, int64_t limit) {
+  if (nlimit_frames == caplimit_frames) {
+    caplimit_frames = caplimit_frames ? caplimit_frames * 2 : 32;
+    limit_frames = realloc(limit_frames,
+                           (size_t)caplimit_frames * sizeof(LimitFrame));
+    if (!limit_frames) mou_panic("E_BUDGET", "out of memory");
+  }
+  limit_frames[nlimit_frames++] = (LimitFrame){fn, effect, limit, 0};
+}
+void mou_limit_pop(int count) { nlimit_frames -= count; }
+/* Charge one primitive effect operation against every active frame for
+   that effect. Returns NULL if within all limits, else a message naming
+   the exceeded frame; the operation must not be performed. Attempted
+   operations count even if they later fail for another reason. */
+static char limit_msg[256];
+static const char *effect_charge(const char *effect) {
+  for (int i = 0; i < nlimit_frames; i++) {
+    LimitFrame *fr = &limit_frames[i];
+    if (strcmp(fr->effect, effect)) continue;
+    if (fr->used >= fr->limit) {
+      snprintf(limit_msg, sizeof limit_msg,
+               "effect limit exceeded: %s @limit=%lld in fn %s",
+               effect, (long long)fr->limit, fr->fn);
+      return limit_msg;
+    }
+  }
+  for (int i = 0; i < nlimit_frames; i++)
+    if (!strcmp(limit_frames[i].effect, effect)) limit_frames[i].used++;
+  return NULL;
+}
+static void effect_charge_or_panic(const char *effect) {
+  const char *msg = effect_charge(effect);
+  if (msg) mou_panic("E_BUDGET", msg);
+}
+
+/* ---------- deferred body-ensure checks ---------- */
+typedef struct {
+  MouDeferredCheck check;
+  MouVal *caps;
+  const char *fn, *contract;
+  int line, col;
+} Deferred;
+static Deferred *deferred;
+static int ndeferred, capdeferred;
+void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
+                       const char *fn, const char *contract,
+                       int line, int col) {
+  if (ndeferred == capdeferred) {
+    capdeferred = capdeferred ? capdeferred * 2 : 32;
+    deferred = realloc(deferred, (size_t)capdeferred * sizeof(Deferred));
+    if (!deferred) mou_panic("E_BUDGET", "out of memory");
+  }
+  deferred[ndeferred++] = (Deferred){check, caps, fn, contract, line, col};
+}
+int mou_deferred_mark(void) { return ndeferred; }
+void mou_deferred_run(int mark, MouVal result) {
+  int count = ndeferred - mark;
+  if (count <= 0) return;
+  /* take the entries off the stack first: a check may call pure
+     functions, which push and run their own deferred checks */
+  Deferred *entries = malloc((size_t)count * sizeof(Deferred));
+  if (!entries) mou_panic("E_BUDGET", "out of memory");
+  memcpy(entries, deferred + mark, (size_t)count * sizeof(Deferred));
+  ndeferred = mark;
+  for (int i = 0; i < count; i++)
+    if (!entries[i].check(entries[i].caps, result))
+      mou_contract_panic(entries[i].fn, entries[i].contract,
+                         entries[i].line, entries[i].col);
+  free(entries);
+}
+
 void *mou_alloc(size_t n) {
+  if (mou_budget.mem_mb_limit >= 0) {
+    int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
+      ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
+    if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
+      char msg[256];
+      snprintf(msg, sizeof msg,
+               "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
+               "requested %zu bytes",
+               (long long)mou_budget.mem_mb_limit,
+               (long long)mou_budget.mem_bytes_used, n);
+      mou_panic("E_BUDGET", msg);
+    }
+  }
   void *p = calloc(1, n ? n : 1);
   if (!p) mou_panic("E_BUDGET", "out of memory");
   mou_budget.mem_bytes_used += (int64_t)n;
@@ -198,6 +341,8 @@ static int cap_kind_ok(MouCap cap, const char *kind) {
 static const char *written_paths[256];
 static int nwritten_paths;
 MouResult mou_cap_io_write(MouCap cap, MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result("E_BUDGET", lim);
   if (!cap_kind_ok(cap, "io.write"))
     return mou_err_result("E_CAP_001", "capability is not io.write");
   int seen = 0;
@@ -217,6 +362,8 @@ MouResult mou_cap_io_write(MouCap cap, MouStr text) {
   return mou_result_ok(mou_box_unit(0));
 }
 MouResult mou_cap_io_read(MouCap cap) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result("E_BUDGET", lim);
   if (!cap_kind_ok(cap, "io.read"))
     return mou_err_result("E_CAP_001", "capability is not io.read");
   FILE *f = fopen(cap.scope, "rb");
@@ -235,6 +382,7 @@ MouResult mou_cap_io_read(MouCap cap) {
     }
     size_t got = fread(buf + len, 1, 4096, f);
     len += got;
+    mou_budget_checkpoint();
     if (got < 4096) break;
   }
   fclose(f);
@@ -243,10 +391,12 @@ MouResult mou_cap_io_read(MouCap cap) {
   return mou_result_ok(mou_box_str(s));
 }
 int64_t mou_cap_clock_now(MouCap cap) {
+  effect_charge_or_panic("clock");
   if (!cap_kind_ok(cap, "clock")) mou_panic("E_CAP_001", "capability is not clock");
   return (int64_t)time(NULL);
 }
 int64_t mou_cap_rand_int(MouCap cap, int64_t max) {
+  effect_charge_or_panic("rand");
   if (!cap_kind_ok(cap, "rand")) mou_panic("E_CAP_001", "capability is not rand");
   if (max <= 0) return 0;
   static int seeded;
@@ -268,6 +418,8 @@ static int url_host_allowed(const char *scope, MouStr url) {
   return strlen(scope) == hlen && !strncmp(scope, p, hlen);
 }
 MouResult mou_cap_net_get(MouCap cap, MouStr url) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result("E_BUDGET", lim);
   if (!cap_kind_ok(cap, "net"))
     return mou_err_result("E_CAP_001", "capability is not net");
   if (!url_host_allowed(cap.scope, url)) {
@@ -283,6 +435,8 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
   if (pid < 0) return mou_err_result("E_NET_001", "fork failed");
   if (pid == 0) {
     dup2(pipefd[1], STDOUT_FILENO);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) dup2(devnull, STDERR_FILENO);
     close(pipefd[0]); close(pipefd[1]);
     execlp("curl", "curl", "-sS", "--max-time", "10",
            "-w", "\n%{http_code}", urlbuf, (char *)NULL);
@@ -301,6 +455,23 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
     ssize_t got = read(pipefd[0], buf + len, 4096);
     if (got <= 0) break;
     len += (size_t)got;
+    mou_budget_checkpoint();
+    /* bound the download itself: body is len minus curl's status line
+       (at most 32 bytes), so past limit+32 the budget is certainly blown */
+    if (mou_budget.net_bytes_limit >= 0 &&
+        mou_budget.net_bytes_used + (int64_t)len >
+          mou_budget.net_bytes_limit + 32) {
+      kill(pid, SIGKILL);
+      close(pipefd[0]);
+      int st = 0;
+      waitpid(pid, &st, 0);
+      char msg[256];
+      snprintf(msg, sizeof msg,
+               "net budget exceeded: net_bytes limit %lld, used %lld",
+               (long long)mou_budget.net_bytes_limit,
+               (long long)(mou_budget.net_bytes_used + (int64_t)len));
+      return mou_err_result("E_BUDGET", msg);
+    }
   }
   close(pipefd[0]);
   int status = 0;
@@ -324,11 +495,205 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
     }
   }
   mou_budget.net_bytes_used += (int64_t)body_len;
+  if (mou_budget.net_bytes_limit >= 0 &&
+      mou_budget.net_bytes_used > mou_budget.net_bytes_limit) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "net budget exceeded: net_bytes limit %lld, used %lld",
+             (long long)mou_budget.net_bytes_limit,
+             (long long)mou_budget.net_bytes_used);
+    return mou_err_result("E_BUDGET", msg); /* body discarded, not truncated */
+  }
   MouResponse resp;
   resp.body.data = buf;
   resp.body.len = (int64_t)body_len;
   resp.status = http_status;
   return mou_result_ok(mou_box_response(resp));
+}
+
+/* ---------- args capability ---------- */
+static int mou_argc;
+static char **mou_argv;
+void mou_args_init(int argc, char **argv) {
+  mou_argc = argc;
+  mou_argv = argv;
+}
+MouList mou_cap_args_list(MouCap cap) {
+  effect_charge_or_panic("args");
+  if (!cap_kind_ok(cap, "args"))
+    mou_panic("E_CAP_001", "capability is not args");
+  MouList xs = mou_list_new();
+  int n = mou_argc > 1 ? mou_argc - 1 : 0; /* argv[0] excluded */
+  if (n > 0) {
+    xs.items = mou_alloc(sizeof(MouVal) * (size_t)n);
+    xs.cap = n;
+    for (int i = 0; i < n; i++) {
+      MouStr s = {mou_argv[i + 1], (int64_t)strlen(mou_argv[i + 1])};
+      xs.items[xs.len++] = mou_box_str(s);
+    }
+  }
+  return xs;
+}
+
+/* ---------- proc capability ---------- */
+/* Scope is the one allowed command, executed directly (no shell):
+   either a bare name ([A-Za-z0-9._-]+, not "." or "..", resolved via
+   PATH by execvp) or an absolute path with the same component charset
+   and no ".." component. Relative paths, whitespace, and shell
+   metacharacters are rejected with E_CAP_001 before any fork. */
+static int proc_scope_ok(const char *scope) {
+  if (!scope || !*scope) return 0;
+  if (!strcmp(scope, ".") || !strcmp(scope, "..")) return 0;
+  int absolute = scope[0] == '/';
+  const char *comp = scope + (absolute ? 1 : 0);
+  if (!*comp) return 0;
+  for (const char *p = comp;; p++) {
+    if (*p == '/' || *p == 0) {
+      size_t clen = (size_t)(p - comp);
+      if (clen == 0) return 0; /* empty component: "//" or trailing "/" */
+      if (clen == 2 && comp[0] == '.' && comp[1] == '.') return 0;
+      if (*p == 0) return 1;
+      if (!absolute) return 0; /* relative path with slash */
+      comp = p + 1;
+      continue;
+    }
+    if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-')
+      return 0;
+  }
+}
+
+#define MOU_PROC_TIMEOUT_MS 10000
+#define MOU_PROC_OUTPUT_LIMIT (16 * 1024 * 1024)
+
+typedef struct { char *buf; size_t len, cap; } OutBuf;
+static int outbuf_append(OutBuf *b, const char *data, size_t n) {
+  if (b->len + n > MOU_PROC_OUTPUT_LIMIT) return 0;
+  if (b->len + n + 1 > b->cap) {
+    size_t ncap = b->cap ? b->cap : 8192;
+    while (b->len + n + 1 > ncap) ncap *= 2;
+    char *nb = mou_alloc(ncap);
+    if (b->len) memcpy(nb, b->buf, b->len);
+    b->buf = nb;
+    b->cap = ncap;
+  }
+  memcpy(b->buf + b->len, data, n);
+  b->len += n;
+  b->buf[b->len] = 0;
+  return 1;
+}
+
+MouResult mou_cap_proc_run(MouCap cap, MouList args) {
+  const char *lim = effect_charge("proc");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "proc"))
+    return mou_err_result("E_CAP_001", "capability is not proc");
+  if (!proc_scope_ok(cap.scope)) {
+    char msg[512];
+    snprintf(msg, sizeof msg,
+             "command '%s' is not an allowed proc scope "
+             "(bare name or absolute path, no shell syntax)", cap.scope);
+    return mou_err_result("E_CAP_001", msg);
+  }
+  /* build argv before fork: scope + copied NUL-terminated arguments */
+  char **argv = mou_alloc(sizeof(char *) * (size_t)(args.len + 2));
+  argv[0] = (char *)cap.scope;
+  for (int64_t i = 0; i < args.len; i++) {
+    MouVal v = args.items[i];
+    if (v.tag != MOU_TAG_STR)
+      return mou_err_result("E_PROC_001", "proc argument is not a Str");
+    if (v.s.len > 0 && memchr(v.s.data, '\0', (size_t)v.s.len))
+      return mou_err_result("E_PROC_001", "proc argument contains a NUL byte");
+    char *copy = mou_alloc((size_t)v.s.len + 1);
+    memcpy(copy, v.s.data, (size_t)v.s.len);
+    argv[i + 1] = copy;
+  }
+  argv[args.len + 1] = NULL;
+
+  int out_pipe[2], err_pipe[2], exec_pipe[2];
+  if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 ||
+      pipe2(exec_pipe, O_CLOEXEC) != 0)
+    return mou_err_result("E_PROC_001", "pipe failed");
+  pid_t pid = fork();
+  if (pid < 0) return mou_err_result("E_PROC_001", "fork failed");
+  if (pid == 0) {
+    dup2(out_pipe[1], STDOUT_FILENO);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(err_pipe[0]); close(err_pipe[1]);
+    close(exec_pipe[0]);
+    execvp(cap.scope, argv);
+    int e = errno;
+    ssize_t w = write(exec_pipe[1], &e, sizeof e);
+    (void)w;
+    _exit(127);
+  }
+  close(out_pipe[1]); close(err_pipe[1]); close(exec_pipe[1]);
+  OutBuf outb = {NULL, 0, 0}, errb = {NULL, 0, 0};
+  int fds[3] = {out_pipe[0], err_pipe[0], exec_pipe[0]};
+  int exec_errno = 0, status = 0, reaped = 0, failure = 0;
+  const char *failure_msg = NULL;
+  int64_t deadline = now_ms() + MOU_PROC_TIMEOUT_MS;
+  while (!reaped || fds[0] >= 0 || fds[1] >= 0 || fds[2] >= 0) {
+    if (!reaped) {
+      pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid) reaped = 1;
+    }
+    int64_t remain = deadline - now_ms();
+    if (remain <= 0 && !failure) {
+      failure = 1;
+      failure_msg = "proc timed out after 10000 ms";
+      kill(pid, SIGKILL);
+    }
+    struct pollfd pf[3];
+    for (int i = 0; i < 3; i++) {
+      pf[i].fd = fds[i];
+      pf[i].events = POLLIN;
+      pf[i].revents = 0;
+    }
+    int timeout = remain > 50 ? 50 : (remain > 0 ? (int)remain : 0);
+    if (poll(pf, 3, timeout) < 0 && errno != EINTR) break;
+    for (int i = 0; i < 3; i++) {
+      if (fds[i] < 0 || !(pf[i].revents & (POLLIN | POLLHUP | POLLERR)))
+        continue;
+      char chunk[4096];
+      ssize_t got = read(fds[i], chunk, sizeof chunk);
+      if (got <= 0) {
+        close(fds[i]);
+        fds[i] = -1;
+        continue;
+      }
+      if (i == 2) {
+        if (got == (ssize_t)sizeof(int)) memcpy(&exec_errno, chunk, sizeof(int));
+      } else if (!failure &&
+                 !outbuf_append(i == 0 ? &outb : &errb, chunk, (size_t)got)) {
+        failure = 1;
+        failure_msg = "proc output exceeds 16 MiB limit";
+        kill(pid, SIGKILL);
+      }
+    }
+    mou_budget_checkpoint();
+  }
+  if (!reaped) waitpid(pid, &status, 0);
+  if (failure) return mou_err_result("E_PROC_001", failure_msg);
+  if (exec_errno) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot execute '%s': %s",
+             cap.scope, strerror(exec_errno));
+    return mou_err_result("E_PROC_001", msg);
+  }
+  if (WIFSIGNALED(status)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "proc '%s' killed by signal %d",
+             cap.scope, WTERMSIG(status));
+    return mou_err_result("E_PROC_001", msg);
+  }
+  MouProcResult res;
+  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  res.stdout.data = outb.buf ? outb.buf : "";
+  res.stdout.len = (int64_t)outb.len;
+  res.stderr.data = errb.buf ? errb.buf : "";
+  res.stderr.len = (int64_t)errb.len;
+  return mou_result_ok(mou_box_ptr(&res, sizeof res));
 }
 
 /* ---------- json (minimal key lookup) ---------- */
@@ -443,12 +808,15 @@ int mou_main_result(MouResult r) {
   if (r.errv.tag == MOU_TAG_ERR) {
     fputs("{\"code\":\"", stderr);
     json_escape_out(r.errv.err.code.data, r.errv.err.code.len);
-    fputs("\",\"level\":\"error\",\"message\":\"", stderr);
+    fputs("\",\"level\":\"error\",\"line\":0,\"col\":0,"
+          "\"message\":\"", stderr);
     json_escape_out(r.errv.err.message.data, r.errv.err.message.len);
-    fputs("\",\"retry\":false}\n", stderr);
+    fputs("\",\"expected\":\"\",\"fix_hint\":\"\",\"candidates\":[],"
+          "\"retry\":false}\n", stderr);
   } else {
-    fputs("{\"code\":\"E_MAIN_001\",\"level\":\"error\","
-          "\"message\":\"main returned Err\",\"retry\":false}\n", stderr);
+    fputs("{\"code\":\"E_MAIN_001\",\"level\":\"error\",\"line\":0,"
+          "\"col\":0,\"message\":\"main returned Err\",\"expected\":\"\","
+          "\"fix_hint\":\"\",\"candidates\":[],\"retry\":false}\n", stderr);
   }
   return 1;
 }

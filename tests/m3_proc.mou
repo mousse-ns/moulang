@@ -1,0 +1,17 @@
+program proc_demo {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    echo: proc.allow("echo"),
+    fail: proc.allow("false"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [proc, io.write]
+  requires true
+{
+  let r = caps.echo.run(["hello-proc"])?
+  caps.stdout.write("exit=" + r.exit_code.str + " out=" + r.stdout)?
+  let f = caps.fail.run([])?
+  caps.stdout.write("fail_exit=" + f.exit_code.str + "\n")?
+  return ok(unit)
+}

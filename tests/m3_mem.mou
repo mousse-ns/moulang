@@ -1,0 +1,12 @@
+program mem_budget {
+  budget { cpu_ms: 5000, mem_mb: 1, net_bytes: 0 }
+}
+fn main() -> Result<Unit, Err> effects []
+  requires true
+{
+  mut s: Str = "x"
+  while s.len < 100000000 {
+    s = s + s
+  }
+  return ok(unit)
+}

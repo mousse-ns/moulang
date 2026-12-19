@@ -1,0 +1,15 @@
+program requires_demo {
+  caps { stdout: io.write("/dev/stdout") }
+}
+fn pos(x: Int) -> Int
+  requires x > 0
+  ensures result > 0
+{
+  return x
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.stdout.write(pos(0 - 1).str)?
+  return ok(unit)
+}

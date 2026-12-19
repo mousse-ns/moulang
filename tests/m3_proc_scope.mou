@@ -1,0 +1,9 @@
+program proc_scope_demo {
+  caps { echo: proc.allow("./echo") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [proc]
+  requires true
+{
+  let r = caps.echo.run(["hi"])?
+  return ok(unit)
+}

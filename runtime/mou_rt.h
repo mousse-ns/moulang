@@ -1,9 +1,11 @@
-/* Moulang runtime (M2). Zero third-party dependencies.
+/* Moulang runtime (M3). Zero third-party dependencies.
    Values: scalars are native C values; Str is an immutable byte string;
    List/Map/Option/Result elements are boxed in MouVal.
    Capabilities are values built from the program block; every effectful
    runtime call re-checks its capability scope (defense in depth).
-   Budget counters are maintained but not enforced until M3. */
+   Budgets are enforced: cpu/mem overruns are structured panics (exit 3),
+   net_bytes and @limit overruns on Result-returning operations are Err
+   values with code E_BUDGET. A limit of -1 means "not declared: unlimited". */
 #ifndef MOU_RT_H
 #define MOU_RT_H
 
@@ -13,6 +15,7 @@
 typedef struct { const char *data; int64_t len; } MouStr;
 typedef struct { MouStr code; MouStr message; } MouErr;
 typedef struct { MouStr body; int64_t status; } MouResponse;
+typedef struct { int64_t exit_code; MouStr stdout; MouStr stderr; } MouProcResult;
 typedef struct { const char *kind; const char *scope; } MouCap;
 
 enum {
@@ -37,14 +40,27 @@ typedef struct { int has; MouVal val; } MouOption;
 typedef struct { int ok; MouVal val; MouVal errv; } MouResult;
 
 typedef struct {
-  int64_t cpu_ms_limit, mem_mb_limit, net_bytes_limit;
+  int64_t cpu_ms_limit, mem_mb_limit, net_bytes_limit; /* -1 = unlimited */
   int64_t net_bytes_used, mem_bytes_used;
-  int64_t start_ms;
+  int64_t start_cpu_ms;
 } MouBudget;
 extern MouBudget mou_budget;
 void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes);
+/* cpu checkpoint: called on function entry and every loop iteration */
+void mou_budget_checkpoint(void);
 
-/* allocation (counted against mem budget; leaks by design in M2) */
+/* recursion depth guard (limit MOU_MAX_DEPTH, structured panic beyond) */
+#define MOU_MAX_DEPTH 8192
+void mou_depth_enter(const char *fn);
+void mou_depth_exit(void);
+
+/* @limit frames: one frame per limited effect per function activation.
+   Every primitive effect operation charges all active frames for its
+   effect; exceeding any frame fails the operation with E_BUDGET. */
+void mou_limit_push(const char *fn, const char *effect, int64_t limit);
+void mou_limit_pop(int count);
+
+/* allocation (counted against mem budget; leaks by design, arena-style) */
 void *mou_alloc(size_t n);
 void *mou_dup(const void *p, size_t n);
 
@@ -95,6 +111,11 @@ MouResult mou_cap_io_write(MouCap cap, MouStr text);
 MouResult mou_cap_io_read(MouCap cap);
 int64_t mou_cap_clock_now(MouCap cap);
 int64_t mou_cap_rand_int(MouCap cap, int64_t max);
+MouList mou_cap_args_list(MouCap cap);
+MouResult mou_cap_proc_run(MouCap cap, MouList args);
+
+/* argv, stored at startup; only reachable through an Args capability */
+void mou_args_init(int argc, char **argv);
 
 /* json: minimal key lookup, Result<T, Err> */
 MouResult mou_json_int(MouStr body, MouStr key);
@@ -102,8 +123,20 @@ MouResult mou_json_str(MouStr body, MouStr key);
 MouResult mou_json_float(MouStr body, MouStr key);
 MouResult mou_json_bool(MouStr body, MouStr key);
 
+/* deferred body-ensure checks (ensure mentioning `result`): registered
+   when the ensure statement executes, with captured variable values,
+   and run in registration order at the function's epilogue. */
+typedef int (*MouDeferredCheck)(MouVal *caps, MouVal result);
+void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
+                       const char *fn, const char *contract,
+                       int line, int col);
+int mou_deferred_mark(void);
+void mou_deferred_run(int mark, MouVal result);
+
 /* program entry helpers: print Err as JSON, return exit code */
 int mou_main_result(MouResult r);
 _Noreturn void mou_panic(const char *code, const char *message);
+_Noreturn void mou_contract_panic(const char *fn, const char *contract,
+                                  int line, int col);
 
 #endif
