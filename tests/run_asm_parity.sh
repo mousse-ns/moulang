@@ -47,6 +47,8 @@ parity_case hello examples/hello.mou
 parity_case coverage tests/asm_coverage.mou a b
 parity_case edge tests/asm_edge.mou
 parity_case cap_scope tests/err_cap_scope.mou
+parity_case net_scheme tests/err_net_scheme.mou
+parity_case net_userinfo tests/err_net_userinfo.mou
 parity_case m3_args tests/m3_args.mou hello-args world
 parity_case m3_proc tests/m3_proc.mou
 parity_case m3_proc_scope tests/m3_proc_scope.mou

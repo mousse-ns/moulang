@@ -5,6 +5,8 @@
           mouc build [--backend=c|asm] file.mou [-o prog].
    Diagnostics are single-line JSON on stderr with stable codes. */
 #define _POSIX_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 200809L /* realpath */
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -832,7 +834,8 @@ static int in_contract;       /* checking a contract expression */
 static int contract_diag_done; /* one E_SEMA_014 per contract clause */
 
 static const char *KNOWN_EFFECTS[] = {
-  "pure", "io.read", "io.write", "net", "clock", "rand", "proc", "args", NULL
+  "pure", "io.read", "io.write", "net", "clock", "rand", "proc", "args",
+  "sys", NULL
 };
 static int effect_known(const char *e) {
   for (int i = 0; KNOWN_EFFECTS[i]; i++) if (!strcmp(e, KNOWN_EFFECTS[i])) return 1;
@@ -917,7 +920,7 @@ static Type *resolve_type(Node *n) {
   static const char *named[] = {"Err", "Net", "IoRead", "IoWrite",
                                 "IoReadDir", "IoWriteDir", "Clock",
                                 "Rand", "Proc", "Args", "Caps", "Response",
-                                "ProcResult", NULL};
+                                "ProcResult", "Sys", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
     if (!strcmp(name, "Caps") && !has_caps_decl)
       sema_diag("error", "E_SEMA_006", n, "caps { ... } in program block",
@@ -930,7 +933,7 @@ static Type *resolve_type(Node *n) {
   static const char *all[] = {"Int","Float","Bool","Str","Bytes","Unit","List",
     "Map","Option","Result","Err","Net","IoRead","IoWrite","IoReadDir",
     "IoWriteDir","Clock","Rand",
-    "Proc","Args","Caps","Response","ProcResult", NULL};
+    "Proc","Args","Caps","Response","ProcResult","Sys", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
@@ -945,7 +948,7 @@ static void undefined_name(Node *n, const char *name) {
   for (int i = 0; i < nvars && np < 200; i++) pool[np++] = vars[i].name;
   for (int i = 0; i < nfns && np < 240; i++) pool[np++] = fns[i].name;
   static const char *bi[] = {"ok","err","some","none","unit","json","map",
-                             "str","list","err","option",NULL};
+                             "str","list","err","option","result",NULL};
   for (int i = 0; bi[i] && np < 256; i++) pool[np++] = bi[i];
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", n, "defined name",
@@ -956,7 +959,8 @@ static void undefined_name(Node *n, const char *name) {
 /* builtin stdlib modules (M5): one entry per operation, module form
    like json.int; a local variable with the same name shadows it */
 static int is_module_name(const char *name) {
-  static const char *mods[] = {"json","map","str","list","err","option",NULL};
+  static const char *mods[] = {"json","map","str","list","err","option",
+                               "result",NULL};
   for (int i = 0; mods[i]; i++) if (!strcmp(name, mods[i])) return 1;
   return 0;
 }
@@ -1199,13 +1203,31 @@ static Type *check_call(Node *n) {
         for (int i = 3; i < n->nkids; i++) check_expr(n->kids[i]);
         return ot->kind == TY_OPTION ? ot->a : &ty_unknown;
       }
+      if (!strcmp(mod, "result") && !strcmp(m, "is_ok")) {
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, 1, what);
+          return &ty_bool;
+        }
+        Type *rt = check_expr(n->kids[1]);
+        if (rt->kind != TY_RESULT && rt->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Result",
+            "result.is_ok takes a Result", NULL, NULL,
+            "result.is_ok: expected Result, found non-Result");
+        if (n->nkids != 2)
+          sema_diag("error", "E_SEMA_003", n, "one argument",
+            "result.is_ok(r) tests whether a Result is Ok", NULL, NULL,
+            "result.is_ok takes 1 argument, found %d", n->nkids - 1);
+        for (int i = 2; i < n->nkids; i++) check_expr(n->kids[i]);
+        return &ty_bool;
+      }
       static const char *pool[] = {"int","str","float","bool","empty","put",
         "keys","find","slice","byte_at","intern","to_int","push","sort",
-        "make","or"};
-      char cand[512]; candidates_json(m, pool, 16, cand, sizeof cand);
+        "make","or","is_ok"};
+      char cand[512]; candidates_json(m, pool, 17, cand, sizeof cand);
       sema_diag("error", "E_SEMA_006", callee, "known module function",
         "json: int/str/float/bool; str: find/slice/byte_at/intern/to_int; "
-        "list: push/sort; map: empty/put/keys; err: make; option: or",
+        "list: push/sort; map: empty/put/keys; err: make; option: or; "
+        "result: is_ok",
         cand, NULL, "unknown function '%s.%s'", mod, m);
       for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
       return &ty_unknown;
@@ -1245,6 +1267,50 @@ static Type *check_call(Node *n) {
       require_effect("io.write", n, "IoWriteDir.write");
       return ty_make(TY_RESULT, "Result", &ty_unit,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir") &&
+        (!strcmp(m, "realpath") || !strcmp(m, "stat"))) {
+      Type *want[1] = {&ty_str};
+      char what[64]; snprintf(what, sizeof what, "IoReadDir.%s", m ? m : "");
+      check_args(n, 1, want, 1, what);
+      require_effect("io.read", n, what);
+      return ty_make(TY_RESULT, "Result",
+                     !strcmp(m, "realpath") ? &ty_str : &ty_int,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") &&
+        !strcmp(m, "mkdir")) {
+      Type *want[1] = {&ty_str};
+      check_args(n, 1, want, 1, "IoWriteDir.mkdir");
+      require_effect("io.write", n, "IoWriteDir.mkdir");
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Sys")) {
+      if (!strcmp(m, "exit")) {
+        Type *want[1] = {&ty_int};
+        check_args(n, 1, want, 1, "Sys.exit");
+        require_effect("sys", n, "Sys.exit");
+        return &ty_unit;
+      }
+      if (!strcmp(m, "env")) {
+        Type *want[1] = {&ty_str};
+        check_args(n, 1, want, 1, "Sys.env");
+        require_effect("sys", n, "Sys.env");
+        return ty_make(TY_OPTION, "Option", &ty_str, NULL);
+      }
+      if (!strcmp(m, "prog")) {
+        check_args(n, 1, NULL, 0, "Sys.prog");
+        require_effect("sys", n, "Sys.prog");
+        return &ty_str;
+      }
+      if (!strcmp(m, "cwd") || !strcmp(m, "exe_dir")) {
+        char what[64]; snprintf(what, sizeof what, "Sys.%s", m);
+        check_args(n, 1, NULL, 0, what);
+        require_effect("sys", n, what);
+        return ty_make(TY_RESULT, "Result", &ty_str,
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      }
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") && !strcmp(m, "now")) {
       check_args(n, 1, NULL, 0, "Clock.now");
@@ -1716,6 +1782,7 @@ static void register_program(Node *n) {
             {"rand","system","Rand","rand","rand",0},
             {"proc","allow","Proc","proc","proc",1},
             {"args","system","Args","args","args",0},
+            {"sys","system","Sys","sys","sys",0},
             {NULL,NULL,NULL,NULL,NULL,0}
           };
           for (int k = 0; ctors[k].mod; k++)
@@ -1726,7 +1793,7 @@ static void register_program(Node *n) {
               kind = ctors[k].kind;
               if (v->nkids - 1 != ctors[k].nargs)
                 sema_diag("error", "E_SEMA_003", v, "matching argument count",
-                  "capability constructors take a scope string (or none for clock/rand/args)",
+                  "capability constructors take a scope string (or none for clock/rand/args/sys)",
                   NULL, NULL, "%s.%s takes %d argument(s)", mod, meth, ctors[k].nargs);
               else if (ctors[k].nargs == 1 && v->kids[1]->kind != N_STR)
                 sema_diag("error", "E_SEMA_013", v, "string literal scope",
@@ -1736,7 +1803,7 @@ static void register_program(Node *n) {
         }
         if (!ok)
           sema_diag("error", "E_SEMA_013", f,
-            "net.allow / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system",
+            "net.allow / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system / sys.system",
             "capabilities are created only by these constructors with a literal scope",
             NULL, NULL, "invalid capability constructor for '%s'", name);
         if (ncaps == capcaps) {
@@ -1867,9 +1934,9 @@ static void sema_check(Node *root) {
         }
         if (!effect_known(e)) {
           char cand[512];
-          candidates_json(e, KNOWN_EFFECTS, 8, cand, sizeof cand);
+          candidates_json(e, KNOWN_EFFECTS, 9, cand, sizeof cand);
           sema_diag("error", "E_SEMA_009", k,
-            "pure, io.read, io.write, net, clock, rand, proc, or args",
+            "pure, io.read, io.write, net, clock, rand, proc, args, or sys",
             "use a known effect name", cand, NULL, "unknown effect '%s'", e);
         } else {
           int idx = -1;
@@ -2178,7 +2245,7 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
                !strcmp(t->name, "IoWrite") || !strcmp(t->name, "IoReadDir") ||
                !strcmp(t->name, "IoWriteDir") || !strcmp(t->name, "Clock") ||
                !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc") ||
-               !strcmp(t->name, "Args"))
+               !strcmp(t->name, "Args") || !strcmp(t->name, "Sys"))
         snprintf(buf, cap, "MouCap");
       else snprintf(buf, cap, "Mou_%s", t->name);
       return;
@@ -2419,12 +2486,26 @@ static void gen_call(Node *n) {
       fputs("mou_cap_io_read(", out); gen_expr(base); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir")) {
-      fputs("mou_cap_io_read_dir(", out); gen_expr(base); fputs(", ", out);
+      fprintf(out, "mou_cap_io_read_dir%s(", !strcmp(m, "read") ? "" :
+              !strcmp(m, "realpath") ? "_realpath" : "_stat");
+      gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir")) {
+      if (!strcmp(m, "mkdir")) {
+        fputs("mou_cap_io_write_dir_mkdir(", out); gen_expr(base);
+        fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out); return;
+      }
       fputs("mou_cap_io_write_dir(", out); gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
+      fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Sys")) {
+      fprintf(out, "mou_cap_sys_%s(", m);
+      gen_expr(base);
+      if (!strcmp(m, "exit") || !strcmp(m, "env")) {
+        fputs(", ", out); gen_expr(n->kids[1]);
+      }
       fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Clock")) {
@@ -3228,9 +3309,21 @@ static void asm_gen_call(Node *n, int dest) {
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Args"))
       { helper = "mou_asm_cap_args_list"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir"))
-      { helper = "mou_asm_cap_io_read_dir"; helper_args = 1; }
+      { helper = !strcmp(m, "read") ? "mou_asm_cap_io_read_dir" :
+                 !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath"
+                                        : "mou_asm_cap_io_read_dir_stat";
+        helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
-      { helper = "mou_asm_cap_io_write_dir"; helper_args = 2; }
+      { helper = !strcmp(m, "mkdir") ? "mou_asm_cap_io_write_dir_mkdir"
+                                     : "mou_asm_cap_io_write_dir";
+        helper_args = !strcmp(m, "mkdir") ? 1 : 2; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Sys"))
+      { helper = !strcmp(m, "exit") ? "mou_asm_cap_sys_exit" :
+                 !strcmp(m, "env") ? "mou_asm_cap_sys_env" :
+                 !strcmp(m, "cwd") ? "mou_asm_cap_sys_cwd" :
+                 !strcmp(m, "prog") ? "mou_asm_cap_sys_prog"
+                                   : "mou_asm_cap_sys_exe_dir";
+        helper_args = (!strcmp(m, "exit") || !strcmp(m, "env")) ? 1 : 0; }
     else if (bt && bt->kind == TY_MAP)
       { helper = "mou_asm_map_get"; helper_args = 1; }
     if (helper) {

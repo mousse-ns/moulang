@@ -1,0 +1,765 @@
+// Parser: recursive descent mirroring the C bootstrap parser.
+// State PS threads the token position and the node table; each parse
+// function returns PR { ps, node } with the node created bottom-up.
+
+struct PS { pos: Int, nodes: List<Node> }
+struct PR { ps: PS, node: Int }
+struct MR { ps: PS, hit: Int }
+struct ER { ps: PS, tok: Tok }
+struct FR { ps: PS, kids: List<Int> }
+
+fn ps_cur(toks: List<Tok>, ps: PS) -> Tok { return toks[ps.pos] }
+fn ps_check(toks: List<Tok>, ps: PS, kind: Int) -> Bool {
+  return toks[ps.pos].kind == kind
+}
+fn ps_advance(ps: PS) -> PS {
+  return PS { pos: ps.pos + 1, nodes: ps.nodes }
+}
+fn ps_match(toks: List<Tok>, ps: PS, kind: Int) -> MR {
+  if ps_check(toks, ps, kind) {
+    return MR { ps: ps_advance(ps), hit: 1 }
+  }
+  return MR { ps: ps, hit: 0 }
+}
+fn ps_tok_name(kind: Int) -> Str {
+  if kind == 0 { return "end of file" }
+  if kind == 1 { return "identifier" }
+  if kind == 2 { return "integer" }
+  if kind == 3 { return "float" }
+  if kind == 4 { return "string" }
+  if kind == 24 { return "'{'" }
+  if kind == 25 { return "'}'" }
+  if kind == 26 { return "'('" }
+  if kind == 27 { return "')'" }
+  if kind == 28 { return "'['" }
+  if kind == 29 { return "']'" }
+  if kind == 30 { return "','" }
+  if kind == 31 { return "':'" }
+  if kind == 35 { return "'->'" }
+  if kind == 37 { return "'='" }
+  if kind == 42 { return "'>'" }
+  return "token"
+}
+fn ps_expect(caps: Caps, toks: List<Tok>, ps: PS, kind: Int,
+             fix: Str) -> ER effects [io.write, sys]
+  requires true
+{
+  let t = ps_cur(toks, ps)
+  if t.kind != kind {
+    dg_fatal(caps, "E_PARSE_001", t.file, t.line, t.col,
+             ps_tok_name(kind), fix,
+             "expected " + ps_tok_name(kind) + ", found " +
+               ps_tok_name(t.kind) + " '" + t.text + "'")
+  }
+  return ER { ps: ps_advance(ps), tok: t }
+}
+// contextual keywords (caps/budget/effects/require/ensure) as names
+fn ps_expect_name(caps: Caps, toks: List<Tok>, ps: PS, fix: Str) -> ER
+  effects [io.write, sys]
+  requires true
+{
+  let t = ps_cur(toks, ps)
+  if t.kind == 1 || t.kind == 7 || t.kind == 6 || t.kind == 16 ||
+     t.kind == 12 || t.kind == 13 {
+    return ER { ps: ps_advance(ps), tok: t }
+  }
+  return ps_expect(caps, toks, ps, 1, fix)
+}
+fn ps_node(ps: PS, kind: Int, text: Str, has_text: Int, tok: Tok,
+           kids: List<Int>) -> PR {
+  let node = Node { kind: kind, text: text, has_text: has_text,
+                    line: tok.line, col: tok.col, file: tok.file,
+                    kids: kids }
+  let nodes = list.push(ps.nodes, node)
+  return PR { ps: PS { pos: ps.pos, nodes: nodes },
+              node: nodes.len - 1 }
+}
+
+fn ps_type(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let er = ps_expect(caps, toks, ps, 1,
+                     "write a type name like Int, Str, Result<Int, Err>")
+  mut cur = er.ps
+  mut kids: List<Int> = []
+  let m = ps_match(toks, cur, 40)
+  cur = m.ps
+  if m.hit == 1 {
+    let r = ps_type(caps, toks, cur)
+    cur = r.ps
+    kids = list.push(kids, r.node)
+    mut more = true
+    while more {
+      let mm = ps_match(toks, cur, 30)
+      cur = mm.ps
+      if mm.hit == 1 {
+        let r2 = ps_type(caps, toks, cur)
+        cur = r2.ps
+        kids = list.push(kids, r2.node)
+      } else {
+        more = false
+      }
+    }
+    let er2 = ps_expect(caps, toks, cur, 42,
+                        "close the type arguments with '>'")
+    cur = er2.ps
+  }
+  return ps_node(cur, 8, er.tok.text, 1, er.tok, kids)
+}
+
+// field list inside braces already consumed: name ':' expr, ...
+fn ps_fields(caps: Caps, toks: List<Tok>, ps: PS) -> FR
+  effects [io.write, sys]
+  requires true
+{
+  mut cur = ps
+  mut kids: List<Int> = []
+  if ps_check(toks, cur, 25) {
+    return FR { ps: cur, kids: kids }
+  }
+  mut more = true
+  while more {
+    let er = ps_expect(caps, toks, cur, 1, "write a field name")
+    cur = er.ps
+    let er2 = ps_expect(caps, toks, cur, 31,
+                        "separate field name and value with ':'")
+    cur = er2.ps
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let fr = ps_node(cur, 7, er.tok.text, 1, er.tok, [r.node])
+    cur = fr.ps
+    kids = list.push(kids, fr.node)
+    let m = ps_match(toks, cur, 30)
+    cur = m.ps
+    if m.hit == 0 {
+      more = false
+    } else {
+      if ps_check(toks, cur, 25) { more = false }
+    }
+  }
+  return FR { ps: cur, kids: kids }
+}
+
+fn ps_program_decl(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let kw = ps_cur(toks, ps)
+  mut cur = ps_advance(ps)
+  let er = ps_expect(caps, toks, cur, 1,
+                     "name the program: program <name> { ... }")
+  cur = er.ps
+  let er2 = ps_expect(caps, toks, cur, 24,
+                      "open the program block with '{'")
+  cur = er2.ps
+  mut kids: List<Int> = []
+  while !ps_check(toks, cur, 25) {
+    let t = ps_cur(toks, cur)
+    if t.kind == 0 {
+      dg_fatal(caps, "E_PARSE_002", t.file, t.line, t.col, "'}'",
+               "close the program block", "unterminated program block")
+    }
+    if t.kind == 6 || t.kind == 7 {
+      cur = ps_advance(cur)
+      mut seckind = 2
+      if t.kind == 6 { seckind = 1 }
+      let er3 = ps_expect(caps, toks, cur, 24, "open the section with '{'")
+      cur = er3.ps
+      let fr = ps_fields(caps, toks, cur)
+      cur = fr.ps
+      let er4 = ps_expect(caps, toks, cur, 25,
+                          "close the section with '}'")
+      cur = er4.ps
+      let sec = ps_node(cur, seckind, t.text, 1, t, fr.kids)
+      cur = sec.ps
+      kids = list.push(kids, sec.node)
+    } else {
+      dg_fatal(caps, "E_PARSE_003", t.file, t.line, t.col,
+               "budget or caps section",
+               "a program block contains only budget { ... } and caps { ... }",
+               "unexpected '" + t.text + "' in program block")
+    }
+  }
+  cur = ps_advance(cur)
+  return ps_node(cur, 0, er.tok.text, 1, kw, kids)
+}
+
+fn ps_struct_decl(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let kw = ps_cur(toks, ps)
+  mut cur = ps_advance(ps)
+  let er = ps_expect(caps, toks, cur, 1, "name the struct")
+  cur = er.ps
+  if er.tok.text.len == 0 ||
+     !cm_is_upper(str.byte_at(er.tok.text, 0)) {
+    dg_fatal(caps, "E_PARSE_001", er.tok.file, er.tok.line, er.tok.col,
+             "capitalized struct name",
+             "struct names start with an uppercase letter, e.g. Point",
+             "struct name '" + er.tok.text +
+               "' must start with an uppercase letter")
+  }
+  let er2 = ps_expect(caps, toks, cur, 24, "open the struct body with '{'")
+  cur = er2.ps
+  mut kids: List<Int> = []
+  if !ps_check(toks, cur, 25) {
+    mut more = true
+    while more {
+      let fe = ps_expect(caps, toks, cur, 1, "write a field name")
+      cur = fe.ps
+      let fe2 = ps_expect(caps, toks, cur, 31,
+                          "separate field name and type with ':'")
+      cur = fe2.ps
+      let r = ps_type(caps, toks, cur)
+      cur = r.ps
+      let fr = ps_node(cur, 7, fe.tok.text, 1, fe.tok, [r.node])
+      cur = fr.ps
+      kids = list.push(kids, fr.node)
+      let m = ps_match(toks, cur, 30)
+      cur = m.ps
+      if m.hit == 0 {
+        more = false
+      } else {
+        if ps_check(toks, cur, 25) { more = false }
+      }
+    }
+  }
+  let er3 = ps_expect(caps, toks, cur, 25, "close the struct body with '}'")
+  cur = er3.ps
+  return ps_node(cur, 4, er.tok.text, 1, kw, kids)
+}
+
+fn ps_fn(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let kw = ps_cur(toks, ps)
+  mut cur = ps_advance(ps)
+  let er = ps_expect(caps, toks, cur, 1, "name the function")
+  cur = er.ps
+  let er2 = ps_expect(caps, toks, cur, 26,
+                      "open the parameter list with '('")
+  cur = er2.ps
+  mut kids: List<Int> = []
+  if !ps_check(toks, cur, 27) {
+    mut more = true
+    while more {
+      let pe = ps_expect_name(caps, toks, cur, "write a parameter name")
+      cur = pe.ps
+      let pe2 = ps_expect(caps, toks, cur, 31,
+                          "annotate the parameter type: name: Type")
+      cur = pe2.ps
+      let r = ps_type(caps, toks, cur)
+      cur = r.ps
+      let prm = ps_node(cur, 5, pe.tok.text, 1, pe.tok, [r.node])
+      cur = prm.ps
+      kids = list.push(kids, prm.node)
+      let m = ps_match(toks, cur, 30)
+      cur = m.ps
+      if m.hit == 0 { more = false }
+    }
+  }
+  let er3 = ps_expect(caps, toks, cur, 27,
+                      "close the parameter list with ')'")
+  cur = er3.ps
+  let ma = ps_match(toks, cur, 35)
+  cur = ma.ps
+  if ma.hit == 1 {
+    let r = ps_type(caps, toks, cur)
+    cur = r.ps
+    kids = list.push(kids, r.node)
+  }
+  let me = ps_match(toks, cur, 16)
+  cur = me.ps
+  if me.hit == 1 {
+    let eb = ps_expect(caps, toks, cur, 28,
+                       "list effects in brackets: effects [net, io.write]")
+    cur = eb.ps
+    if !ps_check(toks, cur, 29) {
+      mut more = true
+      while more {
+        let ee = ps_expect(caps, toks, cur, 1,
+                           "write an effect name like net or io.write")
+        cur = ee.ps
+        mut buf = ee.tok.text
+        mut dotted = true
+        while dotted {
+          let md = ps_match(toks, cur, 33)
+          cur = md.ps
+          if md.hit == 1 {
+            let part = ps_expect(caps, toks, cur, 1,
+                                 "complete the dotted effect name")
+            cur = part.ps
+            buf = cm_trunc(buf + "." + part.tok.text, 255)
+          } else {
+            dotted = false
+          }
+        }
+        mut ekids: List<Int> = []
+        let mat = ps_match(toks, cur, 36)
+        cur = mat.ps
+        if mat.hit == 1 {
+          let lim = ps_expect(caps, toks, cur, 1, "write limit=N after '@'")
+          cur = lim.ps
+          if lim.tok.text != "limit" {
+            dg_fatal(caps, "E_PARSE_004", lim.tok.file, lim.tok.line,
+                     lim.tok.col, "limit",
+                     "effect budgets are written @limit=N",
+                     "unknown effect annotation '@" + lim.tok.text + "'")
+          }
+          let ea = ps_expect(caps, toks, cur, 37, "write @limit=N")
+          cur = ea.ps
+          let num = ps_expect(caps, toks, cur, 2,
+                              "give the limit as an integer")
+          cur = num.ps
+          let nn = ps_node(cur, 17, num.tok.text, 1, num.tok, [])
+          cur = nn.ps
+          ekids = list.push(ekids, nn.node)
+        }
+        let eff = ps_node(cur, 6, cm_trunc(buf, 255), 1, ee.tok, ekids)
+        cur = eff.ps
+        kids = list.push(kids, eff.node)
+        let m = ps_match(toks, cur, 30)
+        cur = m.ps
+        if m.hit == 0 { more = false }
+      }
+    }
+    let er4 = ps_expect(caps, toks, cur, 29,
+                        "close the effects list with ']'")
+    cur = er4.ps
+  }
+  mut contracts = true
+  while contracts {
+    let t = ps_cur(toks, cur)
+    if t.kind == 14 || t.kind == 15 {
+      cur = ps_advance(cur)
+      let r = ps_expr(caps, toks, cur)
+      cur = r.ps
+      mut ckind = 12
+      if t.kind == 14 { ckind = 11 }
+      let cn = ps_node(cur, ckind, "sig", 1, t, [r.node])
+      cur = cn.ps
+      kids = list.push(kids, cn.node)
+    } else {
+      contracts = false
+    }
+  }
+  let body = ps_block(caps, toks, cur)
+  cur = body.ps
+  kids = list.push(kids, body.node)
+  return ps_node(cur, 3, er.tok.text, 1, kw, kids)
+}
+
+fn ps_stmt(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let t = ps_cur(toks, ps)
+  if t.kind == 9 || t.kind == 10 {
+    let ismut = t.kind == 10
+    mut cur = ps_advance(ps)
+    let ne = ps_expect_name(caps, toks, cur, "name the variable")
+    cur = ne.ps
+    mut kids: List<Int> = []
+    if ismut {
+      let mn = ps_node(cur, 21, "mut", 1, t, [])
+      cur = mn.ps
+      kids = list.push(kids, mn.node)
+    }
+    let mc = ps_match(toks, cur, 31)
+    cur = mc.ps
+    if mc.hit == 1 {
+      let r = ps_type(caps, toks, cur)
+      cur = r.ps
+      kids = list.push(kids, r.node)
+    }
+    let ea = ps_expect(caps, toks, cur, 37, "initialize with '='")
+    cur = ea.ps
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    kids = list.push(kids, r.node)
+    let ms = ps_match(toks, cur, 32)
+    cur = ms.ps
+    return ps_node(cur, 9, ne.tok.text, 1, t, kids)
+  }
+  if t.kind == 11 {
+    mut cur = ps_advance(ps)
+    mut kids: List<Int> = []
+    if !ps_check(toks, cur, 25) && !ps_check(toks, cur, 32) {
+      let r = ps_expr(caps, toks, cur)
+      cur = r.ps
+      kids = list.push(kids, r.node)
+    }
+    let ms = ps_match(toks, cur, 32)
+    cur = ms.ps
+    return ps_node(cur, 10, "", 0, t, kids)
+  }
+  if t.kind == 12 || t.kind == 13 {
+    mut cur = ps_advance(ps)
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let ms = ps_match(toks, cur, 32)
+    cur = ms.ps
+    mut kind = 12
+    if t.kind == 12 { kind = 11 }
+    return ps_node(cur, kind, "", 0, t, [r.node])
+  }
+  if t.kind == 17 {
+    mut cur = ps_advance(ps)
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let b = ps_block(caps, toks, cur)
+    cur = b.ps
+    mut kids = [r.node, b.node]
+    let me = ps_match(toks, cur, 18)
+    cur = me.ps
+    if me.hit == 1 {
+      let b2 = ps_block(caps, toks, cur)
+      cur = b2.ps
+      kids = list.push(kids, b2.node)
+    }
+    return ps_node(cur, 13, "", 0, t, kids)
+  }
+  if t.kind == 19 {
+    mut cur = ps_advance(ps)
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let b = ps_block(caps, toks, cur)
+    cur = b.ps
+    return ps_node(cur, 14, "", 0, t, [r.node, b.node])
+  }
+  let e = ps_expr(caps, toks, ps)
+  mut cur = e.ps
+  let ma = ps_match(toks, cur, 37)
+  cur = ma.ps
+  if ma.hit == 1 {
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let ms = ps_match(toks, cur, 32)
+    cur = ms.ps
+    return ps_node(cur, 15, "", 0, t, [e.node, r.node])
+  }
+  let ms = ps_match(toks, cur, 32)
+  cur = ms.ps
+  return ps_node(cur, 16, "", 0, t, [e.node])
+}
+
+fn ps_block(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let er = ps_expect(caps, toks, ps, 24, "open the block with '{'")
+  mut cur = er.ps
+  mut kids: List<Int> = []
+  while !ps_check(toks, cur, 25) {
+    let t = ps_cur(toks, cur)
+    if t.kind == 0 {
+      dg_fatal(caps, "E_PARSE_002", t.file, t.line, t.col, "'}'",
+               "close the block", "unterminated block")
+    }
+    let r = ps_stmt(caps, toks, cur)
+    cur = r.ps
+    kids = list.push(kids, r.node)
+  }
+  cur = ps_advance(cur)
+  return ps_node(cur, 16, "block", 1, er.tok, kids)
+}
+
+fn ps_primary(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let t = ps_cur(toks, ps)
+  if t.kind == 2 {
+    return ps_node(ps_advance(ps), 17, t.text, 1, t, [])
+  }
+  if t.kind == 3 {
+    return ps_node(ps_advance(ps), 18, t.text, 1, t, [])
+  }
+  if t.kind == 4 {
+    return ps_node(ps_advance(ps), 19, t.text, 1, t, [])
+  }
+  if t.kind == 20 || t.kind == 21 {
+    return ps_node(ps_advance(ps), 20, t.text, 1, t, [])
+  }
+  if t.kind == 26 {
+    mut cur = ps_advance(ps)
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let er = ps_expect(caps, toks, cur, 27,
+                       "close the parenthesized expression with ')'")
+    cur = er.ps
+    return PR { ps: cur, node: r.node }
+  }
+  if t.kind == 28 {
+    mut cur = ps_advance(ps)
+    mut kids: List<Int> = []
+    if !ps_check(toks, cur, 29) {
+      let r = ps_expr(caps, toks, cur)
+      cur = r.ps
+      kids = list.push(kids, r.node)
+      mut more = true
+      while more {
+        let m = ps_match(toks, cur, 30)
+        cur = m.ps
+        if m.hit == 1 {
+          if ps_check(toks, cur, 29) {
+            more = false
+          } else {
+            let r2 = ps_expr(caps, toks, cur)
+            cur = r2.ps
+            kids = list.push(kids, r2.node)
+          }
+        } else {
+          more = false
+        }
+      }
+    }
+    let er = ps_expect(caps, toks, cur, 29,
+                       "close the list literal with ']'")
+    cur = er.ps
+    return ps_node(cur, 28, "", 0, t, kids)
+  }
+  if t.kind == 1 || t.kind == 7 || t.kind == 6 {
+    mut cur = ps_advance(ps)
+    if ps_check(toks, cur, 24) && t.text.len > 0 &&
+       cm_is_upper(str.byte_at(t.text, 0)) {
+      cur = ps_advance(cur)
+      let fr = ps_fields(caps, toks, cur)
+      cur = fr.ps
+      let er = ps_expect(caps, toks, cur, 25,
+                         "close the struct literal with '}'")
+      cur = er.ps
+      return ps_node(cur, 29, t.text, 1, t, fr.kids)
+    }
+    return ps_node(cur, 21, t.text, 1, t, [])
+  }
+  dg_fatal(caps, "E_PARSE_005", t.file, t.line, t.col, "expression",
+           "write a value, variable, or call here",
+           "expected expression, found " + ps_tok_name(t.kind) + " '" +
+             t.text + "'")
+  return PR { ps: ps, node: -1 }
+}
+
+fn ps_postfix(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let e = ps_primary(caps, toks, ps)
+  mut cur = e.ps
+  mut node = e.node
+  mut more = true
+  while more {
+    let t = ps_cur(toks, cur)
+    if t.kind == 33 {
+      cur = ps_advance(cur)
+      let ne = ps_expect_name(caps, toks, cur,
+                              "write a field or method name after '.'")
+      cur = ne.ps
+      let m = ps_node(cur, 25, ne.tok.text, 1, t, [node])
+      cur = m.ps
+      node = m.node
+    } else {
+      if t.kind == 26 {
+        cur = ps_advance(cur)
+        mut kids = [node]
+        if !ps_check(toks, cur, 27) {
+          let r = ps_expr(caps, toks, cur)
+          cur = r.ps
+          kids = list.push(kids, r.node)
+          mut args = true
+          while args {
+            let m = ps_match(toks, cur, 30)
+            cur = m.ps
+            if m.hit == 1 {
+              let r2 = ps_expr(caps, toks, cur)
+              cur = r2.ps
+              kids = list.push(kids, r2.node)
+            } else {
+              args = false
+            }
+          }
+        }
+        let er = ps_expect(caps, toks, cur, 27,
+                           "close the argument list with ')'")
+        cur = er.ps
+        let call = ps_node(cur, 24, "", 0, t, kids)
+        cur = call.ps
+        node = call.node
+      } else {
+        if t.kind == 28 {
+          cur = ps_advance(cur)
+          let r = ps_expr(caps, toks, cur)
+          cur = r.ps
+          let er = ps_expect(caps, toks, cur, 29,
+                             "close the index with ']'")
+          cur = er.ps
+          let idx = ps_node(cur, 26, "", 0, t, [node, r.node])
+          cur = idx.ps
+          node = idx.node
+        } else {
+          if t.kind == 34 {
+            cur = ps_advance(cur)
+            let tr = ps_node(cur, 27, "", 0, t, [node])
+            cur = tr.ps
+            node = tr.node
+          } else {
+            more = false
+          }
+        }
+      }
+    }
+  }
+  return PR { ps: cur, node: node }
+}
+
+fn ps_unary(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let t = ps_cur(toks, ps)
+  if t.kind == 45 || t.kind == 49 {
+    let r = ps_unary(caps, toks, ps_advance(ps))
+    return ps_node(r.ps, 23, t.text, 1, t, [r.node])
+  }
+  return ps_postfix(caps, toks, ps)
+}
+
+// precedence levels: 0 ||, 1 &&, 2 ==/!=, 3 comparisons, 4 +/-, 5 */%
+fn ps_is_op(level: Int, kind: Int) -> Bool {
+  if level == 0 { return kind == 51 }
+  if level == 1 { return kind == 50 }
+  if level == 2 { return kind == 38 || kind == 39 }
+  if level == 3 {
+    return kind == 40 || kind == 41 || kind == 42 || kind == 43
+  }
+  if level == 4 { return kind == 44 || kind == 45 }
+  return kind == 46 || kind == 47 || kind == 48
+}
+fn ps_binary(caps: Caps, toks: List<Tok>, ps: PS, level: Int) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  mut left: PR = PR { ps: ps, node: -1 }
+  if level < 5 {
+    left = ps_binary(caps, toks, ps, level + 1)
+  } else {
+    left = ps_unary(caps, toks, ps)
+  }
+  mut cur = left.ps
+  mut node = left.node
+  mut more = true
+  while more {
+    let t = ps_cur(toks, cur)
+    if ps_is_op(level, t.kind) {
+      cur = ps_advance(cur)
+      mut right: PR = PR { ps: cur, node: -1 }
+      if level < 5 {
+        right = ps_binary(caps, toks, cur, level + 1)
+      } else {
+        right = ps_unary(caps, toks, cur)
+      }
+      cur = right.ps
+      let n = ps_node(cur, 22, t.text, 1, t, [node, right.node])
+      cur = n.ps
+      node = n.node
+    } else {
+      more = false
+    }
+  }
+  return PR { ps: cur, node: node }
+}
+fn ps_expr(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  return ps_binary(caps, toks, ps, 0)
+}
+
+fn ps_file(caps: Caps, toks: List<Tok>, ps: PS) -> PR
+  effects [io.write, sys]
+  requires true
+{
+  let first = ps_cur(toks, ps)
+  mut cur = ps
+  mut kids: List<Int> = []
+  mut seen_decl = false
+  while !ps_check(toks, cur, 0) {
+    let t = ps_cur(toks, cur)
+    if t.kind == 23 {
+      cur = ps_advance(cur)
+      if seen_decl {
+        dg_fatal(caps, "E_PARSE_006", t.file, t.line, t.col,
+                 "import before other declarations",
+                 "move all import declarations to the top of the file",
+                 "import must come before program/fn/struct declarations")
+      }
+      let er = ps_expect(caps, toks, cur, 4,
+                         "write the module path as a string: import \"lexer.mou\"")
+      cur = er.ps
+      let ms = ps_match(toks, cur, 32)
+      cur = ms.ps
+      let n = ps_node(cur, 30, er.tok.text, 1, t, [])
+      cur = n.ps
+      kids = list.push(kids, n.node)
+    } else {
+      if t.kind == 5 {
+        seen_decl = true
+        let r = ps_program_decl(caps, toks, cur)
+        cur = r.ps
+        kids = list.push(kids, r.node)
+      } else {
+        if t.kind == 8 {
+          seen_decl = true
+          let r = ps_fn(caps, toks, cur)
+          cur = r.ps
+          kids = list.push(kids, r.node)
+        } else {
+          if t.kind == 22 {
+            seen_decl = true
+            let r = ps_struct_decl(caps, toks, cur)
+            cur = r.ps
+            kids = list.push(kids, r.node)
+          } else {
+            dg_fatal(caps, "E_PARSE_006", t.file, t.line, t.col,
+                     "import, program, fn, or struct",
+                     "top level contains only import/program/fn/struct declarations",
+                     "unexpected '" + t.text + "' at top level")
+          }
+        }
+      }
+    }
+  }
+  return ps_node(cur, 0, "<file>", 1, first, kids)
+}
+
+// AST dump (same format as the C compiler's dump)
+fn ps_dump_rec(nodes: List<Node>, node: Int, depth: Int,
+               chunks: List<Str>) -> List<Str> {
+  let n = nodes[node]
+  mut cur = chunks
+  mut indent = ""
+  mut i = 0
+  while i < depth {
+    indent = indent + "  "
+    i = i + 1
+  }
+  mut head = indent + "(" + cm_kind_name(n.kind)
+  if n.has_text == 1 { head = head + " " + n.text }
+  if n.kids.len == 0 {
+    return list.push(cur, head + ")\n")
+  }
+  cur = list.push(cur, head + "\n")
+  mut j = 0
+  while j < n.kids.len {
+    cur = ps_dump_rec(nodes, n.kids[j], depth + 1, cur)
+    j = j + 1
+  }
+  cur = list.push(cur, indent + ")\n")
+  return cur
+}
+fn ps_dump(nodes: List<Node>, root: Int) -> Str {
+  return cm_join(ps_dump_rec(nodes, root, 0, []))
+}

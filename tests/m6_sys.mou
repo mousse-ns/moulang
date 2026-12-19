@@ -1,0 +1,47 @@
+program m6_sys {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    out: io.write("/dev/stdout"),
+    dir_in: io.read_dir("."),
+    dir_out: io.write_dir("."),
+    sys: sys.system(),
+    args: args.system()
+  }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read, sys, args]
+  requires true
+{
+  let argv = caps.args.list()
+  if argv.len > 0 && argv[0] == "exit7" {
+    caps.sys.exit(7)
+  }
+  let cwd = caps.sys.cwd()?
+  if cwd.len == 0 {
+    return err(err.make("E_TEST", "empty cwd"))
+  }
+  let exe = caps.sys.exe_dir()?
+  if exe.len == 0 {
+    return err(err.make("E_TEST", "empty exe_dir"))
+  }
+  let home = option.or(caps.sys.env("MOU_TEST_HOME"), "unset")
+  let missing = option.or(caps.sys.env("MOU_TEST_DEFINITELY_UNSET_XYZ"), "unset")
+  let rp = caps.dir_in.realpath("tests/m6_sys.mou")?
+  if str.find(rp, "m6_sys.mou", 0) < 0 {
+    return err(err.make("E_TEST", "realpath missing file name"))
+  }
+  let kind = caps.dir_in.stat("tests/m6_sys.mou")?
+  let dkind = caps.dir_in.stat("tests")?
+  caps.dir_out.mkdir("build/m6_sys_dir")?
+  caps.dir_out.mkdir("build/m6_sys_dir")?
+  let mkind = caps.dir_in.stat("build/m6_sys_dir")?
+  let okflag = result.is_ok(caps.dir_in.stat("tests/m6_sys.mou"))
+  let badflag = result.is_ok(caps.dir_in.stat("tests/no_such_m6.mou"))
+  if !okflag || badflag {
+    return err(err.make("E_TEST", "result.is_ok mismatch"))
+  }
+  caps.out.write("home=" + home + " missing=" + missing +
+    " kind=" + kind.str + " dkind=" + dkind.str +
+    " mkind=" + mkind.str + " isok=true\n")?
+  return ok(unit)
+}

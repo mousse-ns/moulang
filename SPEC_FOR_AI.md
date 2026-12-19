@@ -1,4 +1,4 @@
-# Moulang 规范（给 agent）v0.6 / M5
+# Moulang 规范（给 agent）v0.7 / M6（自举达成：编译器本体是 Moulang 程序，见 selfhost/；C 版退役为 bootstrap/ 存档）
 
 写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
 `./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 构建 ELF
@@ -65,7 +65,7 @@ program price_watch {
   `net.allow("host")`→`Net`、`io.write("path")`→`IoWrite`、`io.read("path")`→`IoRead`、
   `io.write_dir("dir")`→`IoWriteDir`、`io.read_dir("dir")`→`IoReadDir`（M5 目录作用域，见下）、
   `clock.system()`→`Clock`、`rand.system()`→`Rand`、`proc.allow("cmd")`→`Proc`、
-  `args.system()`→`Args`。
+  `args.system()`→`Args`、`sys.system()`→`Sys`（M6：进程/宿主交互，见下）。
 - 反例：`caps { x: open("f") }`（E_SEMA_013）；`budget { time: 5 }`（E_SEMA_013）。
 
 ## 函数与效应
@@ -82,7 +82,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 ```
 
 - 参数必须标注类型；省略 `-> Type` 表示返回 `Unit`；省略 `effects` 表示无效应（pure）。
-- 效应只有：`pure`、`io.read`、`io.write`、`net`、`clock`、`rand`、`proc`、`args`。
+- 效应只有：`pure`、`io.read`、`io.write`、`net`、`clock`、`rand`、`proc`、`args`、`sys`。
   `pure` 不能与其它效应同列，也不能带 `@limit`。同一效应重复声明时 `@limit`
   必须一致（E_SEMA_009）。`args` 独立于 `proc`：读命令行参数不等于能起进程，
   最小权限分开授权。
@@ -90,7 +90,9 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   （`Net.get` 需 `net`，`IoWrite.write`/`IoWriteDir.write` 需 `io.write`，
   `IoRead.read`/`IoReadDir.read` 需 `io.read`，
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
-  `Args.list` 需 `args`）。违反报 E_SEMA_004 并给出传播链。
+  `Args.list` 需 `args`，`Sys.*` 需 `sys`，
+  `IoReadDir.realpath/stat` 需 `io.read`，`IoWriteDir.mkdir` 需 `io.write`）。
+  违反报 E_SEMA_004 并给出传播链。
 - **`@limit=N` 语义**：该函数**每次调用（激活）期间**，该效应的原始操作
   （能力方法调用，含被调用函数里发生的）至多 N 次；每次新调用重新计数，
   不是全程序累计。嵌套激活各自计数、同时扣费（外层帧也为内层操作扣费）。
@@ -124,7 +126,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 ## 类型
 
 基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
-`Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/Clock/Rand/Proc/Args`、
+`Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Clock/Rand/Proc/Args/Sys`、
 `Caps`（caps 集合，须先在 program 块声明 caps）、`Err`（`.code: Str`、`.message: Str`）、
 `Response`（`.body: Str`、`.status: Int`）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
@@ -194,12 +196,26 @@ total = total + 1  // 只有 mut 可赋值
     读字段 `.code`/`.message`。错误码命名自负其责，别冒充内置码。
   - `option.or(opt, fallback)`→`T`：Some 取值、None 取 fallback（fallback 总是求值）。
     这是取 Option 值的唯一入口（无 match/if-let）；`map.get`/`list.get` 的值靠它取出。
+  - `result.is_ok(r)`→`Bool`（M6）：不传播地检查 Result 是否 Ok，值仍靠 `?` 取
+    （先 `result.is_ok` 分支、再 `r?`）。编译器把 io/proc 失败映射成自己的诊断靠它；
+    与 `option.or` 对称，一种操作一个入口。
   - 相等是深的：`[1,2]==[1,2]`、`some(p)==some(p)`、Map 与插入序无关地相等、
     结构体按字段递归相等（M5 前容器相等是表头字节比较，恒假，属 bug 已修）。
 - 能力方法：`net.get(url: Str)`→`Result<Response, Err>`；
   `out.write(s: Str)`→`Result<Unit, Err>`；`inp.read()`→`Result<Str, Err>`；
   目录作用域：`dir_out.write(rel_path: Str, s: Str)`→`Result<Unit, Err>`、
   `dir_in.read(rel_path: Str)`→`Result<Str, Err>`（作用域规则见运行时行为）；
+  目录元数据（M6）：`dir_in.realpath(rel)`→`Result<Str, Err>`（规范路径，
+  可指向作用域外——只暴露存在性与规范拼写、不暴露内容，编译器靠它诊断
+  import 符号链接逃逸）、`dir_in.stat(rel)`→`Result<Int, Err>`
+  （1 普通文件 / 2 目录 / 3 其它，缺失为 Err E_IO_002）、
+  `dir_out.mkdir(rel)`→`Result<Unit, Err>`（在写作用域内建一层目录，
+  已存在且是目录为 Ok）；
+  `sys.exit(code: Int)`→`Unit`（永不返回，静默以该码退出——CLI 程序打印
+  自己的诊断后以 1/2 退出靠它；返回 Err 会打印 JSON、panic 退 3）、
+  `sys.env(name: Str)`→`Option<Str>`、`sys.cwd()`→`Result<Str, Err>`、
+  `sys.exe_dir()`→`Result<Str, Err>`（可执行文件所在目录，定位随附
+  runtime/ 靠它）、`sys.prog()`→`Str`（argv[0]，usage 信息用）；
   `clock.now()`→`Int`；`rand.int(max: Int)`→`Int`；
   `args.list()`→`List<Str>`（argv 不含程序名，即 argv[1..]；无参数时空列表；
   效应 `args`，一种入口，没有 get）；
@@ -225,7 +241,7 @@ total = total + 1  // 只有 mut 可赋值
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
-内存不计入 budget，分别由 10 秒超时与输出上限约束（见运行时行为）。
+内存不计入 budget，curl 10 秒 / proc.run 120 秒超时（M6 起，自举编译器调 cc 编译自身生成的 C 需要）与输出上限约束（见运行时行为）。
 
 ## 诊断格式
 
@@ -280,7 +296,7 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 | E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3） |
 | E_CONTRACT_001 | 契约违反（结构化 panic，退出码 3，含 function/contract/line/col） |
 | E_STACK_001 | 递归深度超过 8192（结构化 panic，退出码 3） |
-| E_PROC_001 | proc.run 执行失败（无法 exec / 被信号杀 / 10 秒超时 / 输出超 16 MiB） |
+| E_PROC_001 | proc.run 执行失败（无法 exec / 被信号杀 / 120 秒超时 / 输出超 16 MiB） |
 | E_INDEX_001 | 运行时索引越界 / Map 键不存在（结构化 panic，退出码 3） |
 | E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
 | E_MAIN_001 | main 返回非 Err 类型的 Err |
@@ -309,7 +325,7 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
   （同字符集分量、无 `..` 分量）；相对路径（`./echo`）、空白、shell
   元字符一律运行时 `E_CAP_001`，不 fork。参数含 NUL 报 E_PROC_001。
   正常退出（含非零码）返回 Ok(ProcResult)，非零码不是 Err，由调用方查
-  `exit_code`；无法 exec、被信号杀、10 秒超时、stdout/stderr 任一超过
+  `exit_code`；无法 exec、被信号杀、120 秒超时、stdout/stderr 任一超过
   16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
 - 内存不回收（arena 式泄漏），长驻程序等后续里程碑再评估。
@@ -324,10 +340,10 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
   asm 后端有一次堆装箱），所以恰好卡在边界的程序超限时点可能不同。
   cpu/net_bytes/@limit 计量两后端一致。
 
-## M5 边界（还没做）
+## M6 边界（还没做）
 
 无 Int↔Float 转换函数（`str.to_int` 有，`str.to_float` 无——价格类数据用整数分）；
-无 match/if-let（Option 取值靠 `option.or`，Result 检查靠 `?`/相等比较）；
+无 match/if-let（Option 取值靠 `option.or`，Result 检查靠 `result.is_ok` + `?`）；
 无字符串 split/trim/contains（`str.find`+`str.slice` 循环代替）；
 无列目录能力；字段/索引不可赋值（容器更新靠 push/put 返回新表头赋值回去，
 结构体里的 List 字段不能原地追加——AST 类结构用下标/表头线程化设计）；

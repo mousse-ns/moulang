@@ -56,7 +56,41 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 - 显式标注为主，局部变量可推断；函数签名必须全标注（agent 写、人审，都受益）
 - 无泛型用户定义（v0 只内置容器），无 trait/interface
 
-## 编译器架构（C 写）
+## 编译器架构（M6 后：selfhost/ 为本体，bootstrap/main.c 存档）
+
+编译器本体是 Moulang 程序：`selfhost/main.mou` import 平铺合并
+common（诊断/路径/AST dump/常量折叠）、lexer、parser、sema、
+codegen_c、codegen_asm 六个模块。AST 下标式：节点存 `List<Node>`，
+子节点用 Int 下标引用；sema 的 ty/uid/aux 回填走 append-only log
+物化成平行表（字段不可赋值）。默认 `mouc` 由 bootstrap 编译
+selfhost（asm 后端）产出；`make selfhost` 跑完整验收。
+
+## M6 决议与摩擦点
+
+- 新入口（自举证明必要，均一种入口、双后端、SPEC 同步）：
+  `sys` 能力/效应（exit/env/cwd/exe_dir/prog——CLI 程序静默退出、
+  定位 runtime、usage 文案）；io 目录元数据
+  `IoReadDir.realpath/stat`、`IoWriteDir.mkdir`（import 符号链接
+  逃逸诊断、读源码三态、建 build/）；`result.is_ok`
+  （不传播地分支处理 Result，与 option.or 对称）。
+- proc.run 超时 10s→120s：自举编译器调 cc 编译自身生成的 C
+  （约 785KB、-O2 约 14s）装不进 10s。curl 仍 10s。
+- 默认 mouc 用 asm 后端自举构建：as/ld 构建快，两种构建的
+  输出逐字节一致（full 验收含 self-gen-c/asm 三方比对）。
+- 摩擦点：无全局变量/字段不可赋值 → 全部阶段状态显式线程化
+  （Parser PS、Sema SS、codegen CS/AS、Loader LS），struct 重建
+  helper 由脚本生成；作用域 blocks 栈必须真 pop（append-only
+  会把父块挤出活跃窗口）；`effects`/`fn` 不能作字段名/变量引用
+  （上下文字），改名 effs/fnidx；十进制浮点字面量→binary64
+  正确舍入在 Moulang 里用 base-1e9 bignum 实现；诊断的
+  candidates/截断/buffer 上限逐处镜像 C 版 snprintf 语义。
+- 已知差距（记录备查）：CC/AS/LD 环境变量覆盖在 selfhost 版
+  未生效（proc cap 固定 cc/as/ld，任意路径无法用固定 cap 表达；
+  bootstrap 版仍支持）；codegen fatal 时 bootstrap 版留下已截断
+  的 partial 生成文件，selfhost 版先内存生成后写、不创建文件
+  ——诊断一致，文件副作用不同。
+
+## 编译器架构（原 C 版，现 bootstrap/main.c 存档）
 
 ```
 源码 .mou
@@ -152,8 +186,10 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
   验收见文末 M5 决议。原「实际跑一周」未做：基线日志
   ~/workspace/goals/ssd/hidden_files/market-log.md 不存在（目录为空），无现流程产出可比对，
   以真实数据源 live 抓取 + 快照离线验收代替，周报 cron 切换与否待 NineStars 定。
-- **M6 自举**：用 Moulang 重写编译器（lexer/parser/sema/codegen 按模块拆分），
-  按上文 A/B 标准验收；C 版退役为 bootstrap 存档。
+- **M6 自举**（已完成 2026-12-20）：编译器用 Moulang 重写（selfhost/，
+  lexer/parser/sema/双后端 codegen 按模块拆分），按上文 A/B 标准验收通过
+  （`make selfhost`：A 编 B，A/B 对全部用例诊断/AST/生成代码逐字节一致）；
+  C 版退役为 bootstrap/ 存档。决议与摩擦点见下 M6 节。
 
 ### 取舍原则：为自举不牺牲便利
 
@@ -341,3 +377,14 @@ to_float、match。C 版编译器退役标准不变（DESIGN 自举路线节）�
 验收：`make test` 169/169（M4 基线 136 + M5 新增 33），含模块五类
 诊断、io 目录越界拦截（词法 + 符号链接）、标准库每项、SSD 离线
 双后端一致、多文件 asm 确定性、ASan/UBSan 与 -Wall -Wextra 无警告。
+
+## 安全边界补充（2026-12-20 外部审查）
+
+- `net.get` 只允许 http/https 协议（运行时校验 + curl `--proto` 双重限制），
+  authority 含 `@`（userinfo）显式拒绝；curl 参数以 `--` 分隔防选项注入，`-q` 禁用户配置。
+- 私网/回环：scope 是显式声明的单一 host，声明 `127.0.0.1` 即有意允许本地服务
+  （本地测试依赖此行为）；未声明的私网 host 一律拦截。
+- DNS rebinding 边界：scope 按 host 名校验，解析结果不复查——恶意 DNS 把已授权
+  host 解析到私网地址时运行时不拦截。此为已知边界，后续可用 curl `--resolve`
+  固定解析或解析后校验 IP 段收紧，排入 M8 改善候选。
+- 许可证已定：MIT（Copyright (c) 2026 mousse-ns），见 LICENSE。

@@ -1,0 +1,9 @@
+program net_userinfo {
+  caps { net: net.allow("api.example.com") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [net]
+  requires true
+{
+  let resp = caps.net.get("https://user@api.example.com/x")?
+  return ok(unit)
+}

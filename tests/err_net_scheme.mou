@@ -1,0 +1,9 @@
+program net_scheme {
+  caps { net: net.allow("api.example.com") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [net]
+  requires true
+{
+  let resp = caps.net.get("file://api.example.com/etc/passwd")?
+  return ok(unit)
+}

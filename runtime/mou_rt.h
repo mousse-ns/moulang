@@ -118,6 +118,7 @@ MouMap mou_map_put(MouMap m, MouStr key, MouVal v);
 MouList mou_map_keys(MouMap m); /* sorted ascending: deterministic */
 MouErr mou_err_make(MouStr code, MouStr message);
 MouVal mou_option_or(MouOption o, MouVal fallback);
+int mou_result_is_ok(MouResult r);
 MouVal mou_map_get_val(MouMap m, MouStr key);
 MouOption mou_map_get(MouMap m, MouStr key);
 
@@ -140,6 +141,22 @@ MouResult mou_cap_io_read(MouCap cap);
    relative path that must stay inside it (runtime re-checked) */
 MouResult mou_cap_io_read_dir(MouCap cap, MouStr path);
 MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text);
+/* M6 directory metadata (self-hosting): realpath/stat are read-only
+   metadata relative to an io.read_dir scope (the canonical path may
+   point outside it -- that is what lets a compiler diagnose symlink
+   escapes); mkdir creates one directory inside an io.write_dir scope. */
+MouResult mou_cap_io_read_dir_realpath(MouCap cap, MouStr path);
+MouResult mou_cap_io_read_dir_stat(MouCap cap, MouStr path);
+MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path);
+/* M6 sys capability (sys.system()): process/host interaction a CLI
+   program needs -- exit code, environment, cwd, executable directory.
+   One capability, one effect (sys), audited in the program block like
+   clock.system/rand.system/args.system. */
+int mou_cap_sys_exit(MouCap cap, int64_t code);
+MouOption mou_cap_sys_env(MouCap cap, MouStr name);
+MouResult mou_cap_sys_cwd(MouCap cap);
+MouResult mou_cap_sys_exe_dir(MouCap cap);
+MouStr mou_cap_sys_prog(MouCap cap); /* argv[0], for usage messages */
 int64_t mou_cap_clock_now(MouCap cap);
 int64_t mou_cap_rand_int(MouCap cap, int64_t max);
 MouList mou_cap_args_list(MouCap cap);
@@ -216,8 +233,17 @@ void mou_asm_map_put(MouVal *out, MouVal *m, MouVal *key, MouVal *v);
 void mou_asm_map_keys(MouVal *out, MouVal *m);
 void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message);
 void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback);
+void mou_asm_result_is_ok(MouVal *out, MouVal *r);
 void mou_asm_cap_io_read_dir(MouVal *out, MouVal *cap, MouVal *path);
 void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
                               MouVal *text);
+void mou_asm_cap_io_read_dir_realpath(MouVal *out, MouVal *cap, MouVal *path);
+void mou_asm_cap_io_read_dir_stat(MouVal *out, MouVal *cap, MouVal *path);
+void mou_asm_cap_io_write_dir_mkdir(MouVal *out, MouVal *cap, MouVal *path);
+void mou_asm_cap_sys_exit(MouVal *out, MouVal *cap, MouVal *code);
+void mou_asm_cap_sys_env(MouVal *out, MouVal *cap, MouVal *name);
+void mou_asm_cap_sys_cwd(MouVal *out, MouVal *cap);
+void mou_asm_cap_sys_exe_dir(MouVal *out, MouVal *cap);
+void mou_asm_cap_sys_prog(MouVal *out, MouVal *cap);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

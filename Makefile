@@ -1,10 +1,18 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -O2
+CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 
 all: mouc runtime/mou_rt.o
 
-mouc: compiler/main.c
+# M6 self-hosting: bootstrap/main.c is the archived C compiler. It
+# builds bootstrap/mouc, which compiles the Moulang compiler in
+# selfhost/ (asm backend: as/ld only, fast) into the default ./mouc.
+bootstrap/mouc: bootstrap/main.c
 	$(CC) $(CFLAGS) -o $@ $<
+
+mouc: bootstrap/mouc runtime/mou_rt.o selfhost/main.mou selfhost/common.mou \
+      selfhost/lexer.mou selfhost/parser.mou selfhost/sema.mou \
+      selfhost/codegen_c.mou selfhost/codegen_asm.mou
+	./bootstrap/mouc build --backend=asm selfhost/main.mou -o $@
 
 # Prebuilt runtime object for the asm backend (bootstrap archive):
 # cc compiles the runtime once here; `mouc build --backend=asm` itself
@@ -12,12 +20,12 @@ mouc: compiler/main.c
 runtime: runtime/mou_rt.o
 
 runtime/mou_rt.o: runtime/mou_rt.c runtime/mou_rt.h
-	$(CC) -std=gnu11 -Wall -Wextra -O2 -fPIC -c $< -o $@
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -c $< -o $@
 
-mouc_asan: compiler/main.c
-	$(CC) -std=c11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -o $@ $<
+mouc_asan: bootstrap/main.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -o $@ $<
 
-test: mouc mouc_asan runtime/mou_rt.o
+test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	@fail=0; \
 	TMP=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP"' EXIT; \
@@ -26,7 +34,7 @@ test: mouc mouc_asan runtime/mou_rt.o
 	         tests/ok_effects.mou tests/ok_return_path.mou tests/ok_shadow.mou \
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
-	         tests/m5_mod/main.mou apps/ssd_watch.mou; do \
+	         tests/m5_mod/main.mou tests/m6_sys.mou apps/ssd_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
 	done; \
@@ -87,6 +95,11 @@ test: mouc mouc_asan runtime/mou_rt.o
 	if ./mouc build tests/err_cap_scope.mou -o build/cap_scope 2>"$$TMP/err" && \
 	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err"; then \
 	  echo "PASS runtime cap-scope intercept"; else echo "FAIL runtime cap-scope intercept"; cat "$$TMP/err"; fail=1; fi; \
+	for ns in scheme userinfo; do \
+	  if ./mouc build tests/err_net_$$ns.mou -o build/net_$$ns 2>"$$TMP/err" && \
+	     ! ./build/net_$$ns 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err"; then \
+	    echo "PASS runtime net-$$ns intercept"; else echo "FAIL runtime net-$$ns intercept"; cat "$$TMP/err"; fail=1; fi; \
+	done; \
 	if sh tests/run_price_watch_local.sh > "$$TMP/err" 2>&1; then echo "PASS build+run price_watch_local"; else echo "FAIL build+run price_watch_local"; cat "$$TMP/err"; fail=1; fi; \
 	run_m3() { \
 	  m3_name=$$1; m3_exit=$$2; m3_pat=$$3; shift 3; \
@@ -114,14 +127,29 @@ test: mouc mouc_asan runtime/mou_rt.o
 	if sh tests/run_m3_net_bytes.sh > "$$TMP/err" 2>&1; then echo "PASS m3 net_bytes (exit 1)"; else echo "FAIL m3 net_bytes"; cat "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_asm_parity.sh > "$$TMP/asm_parity.log" 2>&1; then cat "$$TMP/asm_parity.log"; else cat "$$TMP/asm_parity.log"; echo "FAIL asm parity suite"; fail=1; fi; \
 	if sh tests/run_m5.sh > "$$TMP/m5.log" 2>&1; then cat "$$TMP/m5.log"; else cat "$$TMP/m5.log"; echo "FAIL m5 suite"; fail=1; fi; \
-	if cc -std=gnu11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
+	if ./mouc build tests/m6_sys.mou -o build/m6_sys 2>"$$TMP/err" && \
+	   MOU_TEST_HOME=hello-home ./build/m6_sys > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'home=hello-home missing=unset kind=1 dkind=2 mkind=2 isok=true' "$$TMP/out" && \
+	   ./build/m6_sys exit7; [ $$? -eq 7 ] && \
+	   ./mouc build --backend=asm tests/m6_sys.mou -o build/m6_sys_asm 2>"$$TMP/err" && \
+	   MOU_TEST_HOME=hello-home ./build/m6_sys_asm > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'home=hello-home missing=unset kind=1 dkind=2 mkind=2 isok=true' "$$TMP/out" && \
+	   ./build/m6_sys_asm exit7; [ $$? -eq 7 ]; then \
+	  echo "PASS m6 sys/io-metadata/result.is_ok (both backends, exit 7)"; \
+	else echo "FAIL m6 sys"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
+	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q hello-proc "$$TMP/out" && ! grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
 	  echo "PASS m3 proc asan-runtime"; else echo "FAIL m3 proc asan-runtime"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	exit $$fail
 
+# Full M6 acceptance: A/B byte-identical parity on every file.
+selfhost: bootstrap/mouc runtime/mou_rt.o
+	sh tests/run_selfhost.sh full
+
 clean:
-	rm -f mouc mouc_asan runtime/mou_rt.o
+	rm -f mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	rm -rf build
 
-.PHONY: all runtime test clean
+.PHONY: all runtime test selfhost clean

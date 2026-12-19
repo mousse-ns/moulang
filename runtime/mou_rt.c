@@ -1,4 +1,4 @@
-/* Moulang runtime implementation (M5). See mou_rt.h.
+/* Moulang runtime implementation (M6). See mou_rt.h.
    Network goes through the system curl binary (fork/exec, no shell),
    after the capability scope (host allowlist) has been checked.
    proc.run fork/execvp's the single command named by its capability. */
@@ -17,9 +17,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <limits.h>
 
 MouBudget mou_budget;
+static int mou_argc;
+static char **mou_argv;
 
 static int64_t now_ms(void) { /* wall clock, for timeouts */
   struct timespec ts;
@@ -529,6 +533,10 @@ MouErr mou_err_make(MouStr code, MouStr message) {
 MouVal mou_option_or(MouOption o, MouVal fallback) {
   return o.has ? o.val : fallback;
 }
+/* M6: branch on a Result without propagating it (the compiler must
+   map io/proc failures to its own diagnostics). Symmetric to
+   option.or; the value itself is still taken with ? after the test. */
+int mou_result_is_ok(MouResult r) { return r.ok; }
 
 /* ---------- Option / Result ---------- */
 /* memset first: padding bytes are part of the boxed copy and take part
@@ -740,6 +748,135 @@ MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text) {
                           "path escapes the io.write_dir directory scope");
   return io_write_path(joined, text);
 }
+/* M6: metadata relative to a directory scope. Unlike read/write, the
+   relative path may contain ".." and the canonical result may lie
+   outside the scope: realpath/stat expose existence and canonical
+   spelling only, never file contents, and a compiler needs exactly
+   that to diagnose import escapes itself (E_IMPORT_003). Absolute
+   paths and NUL bytes are still rejected. */
+static char *io_dir_meta_join(const char *dir, MouStr path) {
+  if (path.len == 0 || path.data[0] == '/' ||
+      memchr(path.data, '\0', (size_t)path.len))
+    return NULL;
+  size_t need = strlen(dir) + (size_t)path.len + 2;
+  char *joined = mou_alloc(need);
+  strcpy(joined, dir);
+  size_t dlen = strlen(joined);
+  if (dlen == 0 || joined[dlen - 1] != '/') strcat(joined, "/");
+  strncat(joined, path.data, (size_t)path.len);
+  return joined;
+}
+MouResult mou_cap_io_read_dir_realpath(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return mou_err_result("E_CAP_001", "capability is not io.read_dir");
+  char *joined = io_dir_meta_join(cap.scope, path);
+  if (!joined)
+    return mou_err_result("E_CAP_001",
+                          "path escapes the io.read_dir directory scope");
+  char canon[PATH_MAX];
+  if (!realpath(joined, canon)) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot resolve '%s'", joined);
+    return mou_err_result("E_IO_002", msg);
+  }
+  MouStr s = str_from_buf(canon);
+  return mou_result_ok(mou_box_str(s));
+}
+/* stat kind codes: 1 regular file, 2 directory, 3 other; missing or
+   unstatable paths are Err E_IO_002. */
+MouResult mou_cap_io_read_dir_stat(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return mou_err_result("E_CAP_001", "capability is not io.read_dir");
+  char *joined = io_dir_meta_join(cap.scope, path);
+  if (!joined)
+    return mou_err_result("E_CAP_001",
+                          "path escapes the io.read_dir directory scope");
+  struct stat st;
+  if (stat(joined, &st) != 0) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot stat '%s'", joined);
+    return mou_err_result("E_IO_002", msg);
+  }
+  int64_t kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 3;
+  return mou_result_ok(mou_box_int(kind));
+}
+/* mkdir one directory inside the write scope (containment re-checked
+   like write); an existing directory is Ok (ensure-dir semantics). */
+MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return mou_err_result("E_CAP_001", "capability is not io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined)
+    return mou_err_result("E_CAP_001",
+                          "path escapes the io.write_dir directory scope");
+  if (mkdir(joined, 0777) == 0)
+    return mou_result_ok(mou_box_unit(0));
+  struct stat st;
+  if (errno == EEXIST && stat(joined, &st) == 0 && S_ISDIR(st.st_mode))
+    return mou_result_ok(mou_box_unit(0));
+  char msg[512];
+  snprintf(msg, sizeof msg, "cannot create directory '%s'", joined);
+  return mou_err_result("E_IO_002", msg);
+}
+
+/* M6 sys capability: exit/env/cwd/exe_dir under one declared cap and
+   the sys effect. exit never returns (a CLI tool must be able to exit
+   1/2 silently after printing its own diagnostics; returning Err
+   prints JSON and panics exit 3, neither fits). */
+static void sys_cap_check(MouCap cap) {
+  effect_charge_or_panic("sys");
+  if (!cap_kind_ok(cap, "sys")) mou_panic("E_CAP_001", "capability is not sys");
+}
+int mou_cap_sys_exit(MouCap cap, int64_t code) {
+  sys_cap_check(cap);
+  exit((int)code);
+}
+MouOption mou_cap_sys_env(MouCap cap, MouStr name) {
+  sys_cap_check(cap);
+  char *buf = mou_alloc((size_t)name.len + 1);
+  memcpy(buf, name.data, (size_t)name.len);
+  const char *v = getenv(buf);
+  if (!v) return mou_none();
+  return mou_some(mou_box_str(str_from_buf(v)));
+}
+MouResult mou_cap_sys_cwd(MouCap cap) {
+  const char *lim = effect_charge("sys");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "sys"))
+    return mou_err_result("E_CAP_001", "capability is not sys");
+  char buf[PATH_MAX];
+  if (!getcwd(buf, sizeof buf))
+    return mou_err_result("E_IO_002", "cannot determine working directory");
+  return mou_result_ok(mou_box_str(str_from_buf(buf)));
+}
+MouResult mou_cap_sys_exe_dir(MouCap cap) {
+  const char *lim = effect_charge("sys");
+  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (!cap_kind_ok(cap, "sys"))
+    return mou_err_result("E_CAP_001", "capability is not sys");
+  char buf[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+  if (n <= 0)
+    return mou_err_result("E_IO_002", "cannot determine executable path");
+  buf[n] = 0;
+  char *slash = strrchr(buf, '/');
+  if (!slash) return mou_result_ok(mou_box_str(str_from_buf(".")));
+  if (slash == buf) slash[1] = 0;
+  else *slash = 0;
+  return mou_result_ok(mou_box_str(str_from_buf(buf)));
+}
+MouStr mou_cap_sys_prog(MouCap cap) {
+  sys_cap_check(cap);
+  if (mou_argc > 0 && mou_argv && mou_argv[0])
+    return str_from_buf(mou_argv[0]);
+  return str_from_buf("");
+}
 int64_t mou_cap_clock_now(MouCap cap) {
   effect_charge_or_panic("clock");
   if (!cap_kind_ok(cap, "clock")) mou_panic("E_CAP_001", "capability is not clock");
@@ -761,9 +898,16 @@ static int url_host_allowed(const char *scope, MouStr url) {
   memcpy(buf, url.data, (size_t)url.len); buf[url.len] = 0;
   const char *p = strstr(buf, "://");
   if (!p) return 0;
+  /* scheme allowlist: http/https only (file:// etc. must never reach curl) */
+  size_t slen = (size_t)(p - buf);
+  if (!((slen == 4 && !strncmp(buf, "http", 4)) ||
+        (slen == 5 && !strncmp(buf, "https", 5)))) return 0;
   p += 3;
   const char *end = p;
-  while (*end && *end != '/' && *end != ':' && *end != '?' && *end != '#') end++;
+  while (*end && *end != '/' && *end != ':' && *end != '?' && *end != '#') {
+    if (*end == '@') return 0; /* userinfo in authority: reject explicitly */
+    end++;
+  }
   size_t hlen = (size_t)(end - p);
   return strlen(scope) == hlen && !strncmp(scope, p, hlen);
 }
@@ -788,8 +932,9 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
     int devnull = open("/dev/null", O_WRONLY);
     if (devnull >= 0) dup2(devnull, STDERR_FILENO);
     close(pipefd[0]); close(pipefd[1]);
-    execlp("curl", "curl", "-sS", "--max-time", "10",
-           "-w", "\n%{http_code}", urlbuf, (char *)NULL);
+    execlp("curl", "curl", "-q", "-sS", "--max-time", "10",
+           "--proto", "=http,https", "--proto-redir", "=http,https",
+           "-w", "\n%{http_code}", "--", urlbuf, (char *)NULL);
     _exit(127);
   }
   close(pipefd[1]);
@@ -862,8 +1007,6 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
 }
 
 /* ---------- args capability ---------- */
-static int mou_argc;
-static char **mou_argv;
 void mou_args_init(int argc, char **argv) {
   mou_argc = argc;
   mou_argv = argv;
@@ -912,7 +1055,8 @@ static int proc_scope_ok(const char *scope) {
   }
 }
 
-#define MOU_PROC_TIMEOUT_MS 10000
+#define MOU_PROC_TIMEOUT_MS 120000 /* M6: a self-hosted compiler
+   invoking cc on its own generated C needs more than 10 s */
 #define MOU_PROC_OUTPUT_LIMIT (16 * 1024 * 1024)
 
 typedef struct { char *buf; size_t len, cap; } OutBuf;
@@ -991,7 +1135,7 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
     int64_t remain = deadline - now_ms();
     if (remain <= 0 && !failure) {
       failure = 1;
-      failure_msg = "proc timed out after 10000 ms";
+      failure_msg = "proc timed out after 120000 ms";
       kill(pid, SIGKILL);
     }
     struct pollfd pf[3];
@@ -1331,6 +1475,48 @@ void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
   MouCap c = cap->cap;
   MouStr p = path->s, t = text->s;
   *out = mou_box_result(mou_cap_io_write_dir(c, p, t));
+}
+void mou_asm_cap_io_read_dir_realpath(MouVal *out, MouVal *cap, MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir_realpath(c, p));
+}
+void mou_asm_cap_io_read_dir_stat(MouVal *out, MouVal *cap, MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir_stat(c, p));
+}
+void mou_asm_cap_io_write_dir_mkdir(MouVal *out, MouVal *cap, MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_mkdir(c, p));
+}
+void mou_asm_cap_sys_exit(MouVal *out, MouVal *cap, MouVal *code) {
+  MouCap c = cap->cap;
+  int64_t v = code->i;
+  mou_cap_sys_exit(c, v);
+  *out = mou_box_unit(0);
+}
+void mou_asm_cap_sys_env(MouVal *out, MouVal *cap, MouVal *name) {
+  MouCap c = cap->cap;
+  MouStr n = name->s;
+  *out = mou_box_option(mou_cap_sys_env(c, n));
+}
+void mou_asm_cap_sys_cwd(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_sys_cwd(c));
+}
+void mou_asm_cap_sys_exe_dir(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_sys_exe_dir(c));
+}
+void mou_asm_cap_sys_prog(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_str(mou_cap_sys_prog(c));
+}
+void mou_asm_result_is_ok(MouVal *out, MouVal *r) {
+  MouResult v = *(MouResult *)r->ptr;
+  *out = mou_box_bool(mou_result_is_ok(v));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

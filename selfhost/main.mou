@@ -1,0 +1,548 @@
+import "common.mou"
+import "lexer.mou"
+import "parser.mou"
+import "sema.mou"
+import "codegen_c.mou"
+import "codegen_asm.mou"
+
+// Moulang compiler in Moulang (M6 self-hosting). Same CLI, diagnostics,
+// AST output and generated code (C and asm) as the C bootstrap
+// compiler, byte for byte. Capabilities are the minimum a compiler
+// needs: read sources anywhere the invoker points it (io.read_dir
+// "/"), write generated code under ./build, stdout/stderr, argv,
+// sys (exit/env/cwd/exe_dir/prog), and proc for cc/as/ld only.
+
+program mouc {
+  budget { cpu_ms: 600000, mem_mb: 262144, net_bytes: 0 }
+  caps {
+    stdout: io.write("/dev/stdout"),
+    stderr: io.write("/dev/stderr"),
+    in_root: io.read_dir("/"),
+    out_dir: io.write_dir("."),
+    args: args.system(),
+    sys: sys.system(),
+    cc: proc.allow("cc"),
+    as: proc.allow("as"),
+    ld: proc.allow("ld")
+  }
+}
+
+struct ModF { canon: Str, display: Str, state: Int }
+struct LS { nodes: List<Node>, merged: List<Int>, files: List<ModF>,
+            stack: List<Str>, depth: Int, main_dir_norm: Str,
+            main_dir_canon: Str, main_display: Str, cur_file: Str }
+struct LP { nodes: List<Node>, root: Int, main_display: Str,
+            cur_file: Str }
+
+// Absolute spelling of a display path (for io through the root cap);
+// the display spelling itself is kept for diagnostics.
+fn mn_abs(caps: Caps, path: Str) -> Result<Str, Err>
+  effects [sys]
+  requires true
+{
+  if path.len > 0 && str.byte_at(path, 0) == 47 { return ok(path) }
+  let cwd = caps.sys.cwd()?
+  return ok(cwd + "/" + path)
+}
+fn mn_rel_of_abs(abs: Str) -> Str {
+  // strip the leading '/' for the io.read_dir("/") scope; "/" itself
+  // becomes "." (the scope directory)
+  if abs == "/" { return "." }
+  return str.slice(abs, 1, abs.len)
+}
+fn mn_stat(caps: Caps, path: Str) -> Result<Int, Err>
+  effects [sys, io.read]
+  requires true
+{
+  let abs = mn_abs(caps, path)?
+  return caps.in_root.stat(mn_rel_of_abs(abs))
+}
+fn mn_realpath(caps: Caps, path: Str) -> Result<Str, Err>
+  effects [sys, io.read]
+  requires true
+{
+  let abs = mn_abs(caps, path)?
+  return caps.in_root.realpath(mn_rel_of_abs(abs))
+}
+
+// read_file mirror: E_IO_001 / E_LEX_004 diagnostics, fatal
+fn mn_read_source(caps: Caps, display: Str, cur_file: Str)
+  -> Result<Str, Err>
+  effects [io.write, sys, io.read]
+  requires true
+{
+  let st = mn_stat(caps, display)
+  if !result.is_ok(st) {
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "readable file",
+             "check the path", "cannot open '" + display + "'")
+  }
+  let kind = st?
+  if kind != 1 {
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "regular file",
+             "pass a .mou source file",
+             "'" + display + "' is not a regular file")
+  }
+  let abs = mn_abs(caps, display)?
+  let rd = caps.in_root.read(mn_rel_of_abs(abs))
+  if !result.is_ok(rd) {
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "readable file",
+             "check the path", "cannot open '" + display + "'")
+  }
+  let src = rd?
+  mut i = 0
+  while i < src.len {
+    if str.byte_at(src, i) == 0 {
+      dg_fatal(caps, "E_LEX_004", cur_file, 0, 0,
+               "UTF-8 source without NUL bytes",
+               "remove NUL bytes from the source file",
+               "source '" + display + "' contains a NUL byte")
+    }
+    i = i + 1
+  }
+  return ok(src)
+}
+
+fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
+                  is_main: Int, import_node: Int) -> Result<LS, Err>
+  effects [io.write, sys, io.read]
+  requires true
+{
+  // already loaded (diamond) or on the load stack (cycle)?
+  mut found = -1
+  mut i = ls.files.len - 1
+  while i >= 0 {
+    if ls.files[i].canon == canon && found < 0 { found = i }
+    i = i - 1
+  }
+  if found >= 0 {
+    if ls.files[found].state == 2 { return ok(ls) }
+    mut chain = ""
+    mut j = ls.stack.len - ls.depth
+    while j < ls.stack.len {
+      if chain.len > 0 { chain = chain + " -> " }
+      chain = chain + ls.stack[j]
+      j = j + 1
+    }
+    chain = chain + " -> " + display
+    mut dfile = display
+    mut dline = 0
+    mut dcol = 0
+    if import_node >= 0 {
+      dfile = ls.nodes[import_node].file
+      dline = ls.nodes[import_node].line
+      dcol = ls.nodes[import_node].col
+    }
+    dg_fatal(caps, "E_IMPORT_002", dfile, dline, dcol, "acyclic imports",
+             "break the cycle: move shared declarations into a third file that both sides import",
+             "import cycle: " + chain)
+  }
+  mut cur = LS { nodes: ls.nodes, merged: ls.merged,
+    files: list.push(ls.files,
+      ModF { canon: canon, display: display, state: 1 }),
+    stack: list.push(ls.stack, display), depth: ls.depth + 1,
+    main_dir_norm: ls.main_dir_norm, main_dir_canon: ls.main_dir_canon,
+    main_display: ls.main_display, cur_file: display }
+  let src = mn_read_source(caps, display, display)?
+  let toks = lx_lex(caps, src, display)
+  let parsed = ps_file(caps, toks, PS { pos: 0, nodes: cur.nodes })
+  cur = LS { nodes: parsed.ps.nodes, merged: cur.merged,
+    files: cur.files, stack: cur.stack, depth: cur.depth,
+    main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
+    main_display: cur.main_display, cur_file: cur.cur_file }
+  let root = cur.nodes[parsed.node]
+  if is_main == 0 {
+    mut q = 0
+    while q < root.kids.len {
+      let kid = cur.nodes[root.kids[q]]
+      if kid.kind == 0 {
+        dg_fatal(caps, "E_IMPORT_004", display, kid.line, kid.col,
+                 "program block only in the main file",
+                 "move program/budget/caps to the main file; imported files contain only fn/struct (and their own imports)",
+                 "program block in imported file '" + display + "'")
+      }
+      q = q + 1
+    }
+  }
+  mut merged = cur.merged
+  mut q = 0
+  while q < root.kids.len {
+    if cur.nodes[root.kids[q]].kind != 30 {
+      merged = list.push(merged, root.kids[q])
+    }
+    q = q + 1
+  }
+  cur = LS { nodes: cur.nodes, merged: merged, files: cur.files,
+    stack: cur.stack, depth: cur.depth,
+    main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
+    main_display: cur.main_display, cur_file: cur.cur_file }
+  mut r = 0
+  while r < root.kids.len {
+    let imp = cur.nodes[root.kids[r]]
+    if imp.kind == 30 {
+      let rel = imp.text
+      cur = LS { nodes: cur.nodes, merged: cur.merged, files: cur.files,
+        stack: cur.stack, depth: cur.depth,
+        main_dir_norm: cur.main_dir_norm,
+        main_dir_canon: cur.main_dir_canon,
+        main_display: cur.main_display, cur_file: imp.file }
+      if rel.len < 5 || !cm_ends(rel, ".mou") ||
+         (rel.len > 0 && str.byte_at(rel, 0) == 47) ||
+         str.find(rel, "\\", 0) >= 0 {
+        dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
+                 "relative .mou path inside the main file's directory tree",
+                 "import paths look like import \"lexer.mou\" or import \"sub/parser.mou\"",
+                 "invalid import path '" + rel + "'")
+      }
+      let joined = cm_dir_of(display) + "/" + rel
+      let disp2 = cm_normalize(joined)
+      if !cm_within(cur.main_dir_norm, disp2) {
+        dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
+                 "import inside the main file's directory tree",
+                 "imports cannot escape the main file's directory with ../; move the file inside or make the main file the tree root",
+                 "import '" + rel + "' escapes the program directory")
+      }
+      let rp = mn_realpath(caps, disp2)
+      if !result.is_ok(rp) {
+        dg_fatal(caps, "E_IMPORT_001", imp.file, imp.line, imp.col,
+                 "readable module file",
+                 "check the path; imports are relative to the importing file",
+                 "cannot open imported file '" + disp2 + "'")
+      }
+      let canon2 = rp?
+      if !cm_within(cur.main_dir_canon, canon2) {
+        dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
+                 "import inside the main file's directory tree",
+                 "the import resolves (via symlink) outside the program directory; imports cannot escape it",
+                 "import '" + rel +
+                   "' resolves outside the program directory")
+      }
+      cur = mn_load_module(caps, cur, disp2, canon2, 0, root.kids[r])?
+    }
+    r = r + 1
+  }
+  cur = LS { nodes: cur.nodes, merged: cur.merged,
+    files: list.push(cur.files,
+      ModF { canon: canon, display: display, state: 2 }),
+    stack: cur.stack, depth: cur.depth - 1,
+    main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
+    main_display: cur.main_display, cur_file: cur.cur_file }
+  return ok(cur)
+}
+
+fn mn_load_program(caps: Caps, srcpath: Str) -> Result<LP, Err>
+  effects [io.write, sys, io.read]
+  requires true
+{
+  let main_display = cm_normalize(srcpath)
+  let main_dir_norm = cm_dir_of(main_display)
+  let rpdir = mn_realpath(caps, main_dir_norm)
+  mut main_dir_canon = main_dir_norm
+  if result.is_ok(rpdir) { main_dir_canon = rpdir? }
+  let rp = mn_realpath(caps, main_display)
+  mut canon = ""
+  if result.is_ok(rp) {
+    canon = rp?
+  } else {
+    // diagnoses E_IO_001 / E_LEX_004 like the C read_file fallback
+    let probe = mn_read_source(caps, main_display, main_display)?
+    if probe.len >= 0 { canon = mn_abs(caps, main_display)? }
+  }
+  let ls = LS { nodes: [], merged: [], files: [], stack: [], depth: 0,
+    main_dir_norm: main_dir_norm, main_dir_canon: main_dir_canon,
+    main_display: main_display, cur_file: main_display }
+  let loaded = mn_load_module(caps, ls, main_display, canon, 1, -1)?
+  let rootnode = Node { kind: 0, text: "<file>", has_text: 1, line: 0,
+                        col: 0, file: main_display, kids: loaded.merged }
+  let nodes = list.push(loaded.nodes, rootnode)
+  return ok(LP { nodes: nodes, root: nodes.len - 1,
+                 main_display: main_display,
+                 cur_file: loaded.cur_file })
+}
+
+fn mn_stem(srcpath: Str) -> Str {
+  mut stem = cm_trunc(cm_basename(srcpath), 255)
+  mut dot = -1
+  mut i = 0
+  while i < stem.len {
+    if str.byte_at(stem, i) == 46 { dot = i }
+    i = i + 1
+  }
+  if dot >= 0 { stem = str.slice(stem, 0, dot) }
+  mut out = ""
+  i = 0
+  while i < stem.len {
+    let c = str.byte_at(stem, i)
+    if cm_is_alnum(c) || c == 95 || c == 45 {
+      out = out + str.slice(stem, i, i + 1)
+    } else {
+      out = out + "_"
+    }
+    i = i + 1
+  }
+  return out
+}
+
+fn mn_forward(caps: Caps, pr: ProcResult) effects [io.write]
+  requires true
+{
+  if pr.stdout.len > 0 {
+    let r = caps.stdout.write(pr.stdout)
+    if r == ok(unit) { return unit }
+  }
+  if pr.stderr.len > 0 {
+    let r = caps.stderr.write(pr.stderr)
+    if r == ok(unit) { return unit }
+  }
+  return unit
+}
+
+fn mn_locate_runtime(caps: Caps, file: Str) -> Result<Str, Err>
+  effects [sys, io.read]
+  requires true
+{
+  let exe = caps.sys.exe_dir()
+  if result.is_ok(exe) {
+    let dir = exe? + "/runtime"
+    let st = mn_stat(caps, dir + "/" + file)
+    if result.is_ok(st) { return ok(dir) }
+  }
+  let st2 = mn_stat(caps, "runtime/" + file)
+  if result.is_ok(st2) { return ok("runtime") }
+  return ok("")
+}
+
+fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
+            backend_asm: Int, cur_file: Str) -> Result<Unit, Err>
+  effects [io.write, io.read, sys, proc]
+  requires true
+{
+  let stem = mn_stem(srcpath)
+  mut ext = "c"
+  if backend_asm == 1 { ext = "s" }
+  let genpath = cm_trunc("build/" + stem + "." + ext, 511)
+  vm_validate(caps, ctx, srcpath, cur_file)
+  mut gen = ""
+  if backend_asm == 1 {
+    gen = ag_codegen(caps, ctx, srcpath, cur_file)
+  } else {
+    gen = cg_codegen(caps, ctx, srcpath, cur_file)
+  }
+  let mk = caps.out_dir.mkdir("build")
+  if result.is_ok(mk) { gen = gen }
+  let wr = caps.out_dir.write(genpath, gen)
+  if !result.is_ok(wr) {
+    dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0,
+             "writable build/ directory",
+             "run from a writable directory",
+             "cannot write '" + genpath + "'")
+  }
+  if backend_asm == 0 {
+    let rt_dir = mn_locate_runtime(caps, "mou_rt.c")?
+    if rt_dir.len == 0 {
+      dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "runtime/mou_rt.c",
+               "run mouc from the repository root or keep runtime/ next to mouc",
+               "runtime not found (looked for runtime/mou_rt.c)")
+    }
+    let run = caps.cc.run(["-std=gnu11", "-Wall", "-Wextra", "-O2",
+      "-I" + rt_dir, genpath, rt_dir + "/mou_rt.c", "-o", outpath])
+    if !result.is_ok(run) {
+      dg_fatal(caps, "E_BUILD_002", cur_file, 0, 0, "cc success",
+               "inspect the generated C file named in the message",
+               "C compiler failed for '" + srcpath + "' (generated " +
+                 genpath + ")")
+    }
+    let pr = run?
+    mn_forward(caps, pr)
+    if pr.exit_code != 0 {
+      dg_fatal(caps, "E_BUILD_002", cur_file, 0, 0, "cc success",
+               "inspect the generated C file named in the message",
+               "C compiler failed for '" + srcpath + "' (generated " +
+                 genpath + ")")
+    }
+    return ok(unit)
+  }
+  let rt_dir = mn_locate_runtime(caps, "mou_rt.o")?
+  if rt_dir.len == 0 {
+    dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "runtime/mou_rt.o",
+             "build the runtime object once with `make runtime` (cc compiles the runtime bootstrap archive; mouc build --backend=asm itself only runs as/ld)",
+             "prebuilt runtime object not found (looked for runtime/mou_rt.o)")
+  }
+  let libdirs = ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+                 "/usr/lib64", "/lib64", "/usr/lib", "/lib"]
+  mut crt1 = ""
+  mut crti = ""
+  mut crtn = ""
+  mut ci = 0
+  while ci < 3 {
+    mut name = "crt1.o"
+    if ci == 1 { name = "crti.o" }
+    if ci == 2 { name = "crtn.o" }
+    mut found = ""
+    mut j = 0
+    while j < libdirs.len && found.len == 0 {
+      let cand = libdirs[j] + "/" + name
+      let st = mn_stat(caps, cand)
+      if result.is_ok(st) { found = cand }
+      j = j + 1
+    }
+    if ci == 0 { crt1 = found }
+    if ci == 1 { crti = found }
+    if ci == 2 { crtn = found }
+    ci = ci + 1
+  }
+  let dynlinkers = ["/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-x86-64.so.2"]
+  mut dynlinker = ""
+  mut j = 0
+  while j < dynlinkers.len && dynlinker.len == 0 {
+    let st = mn_stat(caps, dynlinkers[j])
+    if result.is_ok(st) { dynlinker = dynlinkers[j] }
+    j = j + 1
+  }
+  if crt1.len == 0 || crti.len == 0 || crtn.len == 0 ||
+     dynlinker.len == 0 {
+    dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0,
+             "system crt objects and dynamic linker",
+             "install the glibc development files (crt1.o/crti.o/crtn.o) for x86-64 Linux",
+             "could not locate crt1.o/crti.o/crtn.o/ld-linux-x86-64.so.2")
+  }
+  let objpath = cm_trunc("build/" + stem + ".o", 511)
+  let run_as = caps.as.run(["-o", objpath, genpath])
+  if !result.is_ok(run_as) {
+    dg_fatal(caps, "E_BUILD_003", cur_file, 0, 0, "as success",
+             "inspect the generated assembly file named in the message",
+             "assembler failed for '" + srcpath + "' (generated " +
+               genpath + ")")
+  }
+  let pra = run_as?
+  mn_forward(caps, pra)
+  if pra.exit_code != 0 {
+    dg_fatal(caps, "E_BUILD_003", cur_file, 0, 0, "as success",
+             "inspect the generated assembly file named in the message",
+             "assembler failed for '" + srcpath + "' (generated " +
+               genpath + ")")
+  }
+  let run_ld = caps.ld.run(["-no-pie", "-o", outpath,
+    "--dynamic-linker", dynlinker, crt1, crti, objpath,
+    rt_dir + "/mou_rt.o", "-lc", crtn])
+  if !result.is_ok(run_ld) {
+    dg_fatal(caps, "E_BUILD_003", cur_file, 0, 0, "ld success",
+             "inspect the generated assembly file named in the message",
+             "linker failed for '" + srcpath + "' (generated " +
+               genpath + ")")
+  }
+  let prl = run_ld?
+  mn_forward(caps, prl)
+  if prl.exit_code != 0 {
+    dg_fatal(caps, "E_BUILD_003", cur_file, 0, 0, "ld success",
+             "inspect the generated assembly file named in the message",
+             "linker failed for '" + srcpath + "' (generated " +
+               genpath + ")")
+  }
+  return ok(unit)
+}
+
+fn mn_usage(caps: Caps, build: Int) effects [io.write, sys]
+  requires true
+{
+  let prog = caps.sys.prog()
+  mut msg = ""
+  if build == 1 {
+    msg = "usage: " + prog +
+      " build [--backend=c|asm] <file.mou> [-o prog]\n"
+  } else {
+    msg = "usage: " + prog + " <file.mou> | " + prog +
+      " build [--backend=c|asm] <file.mou> [-o prog]\n"
+  }
+  let r = caps.stderr.write(msg)
+  if r == ok(unit) { caps.sys.exit(2) }
+  caps.sys.exit(2)
+  return unit
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write, io.read, args, sys, proc]
+  requires true
+{
+  let argv = caps.args.list()
+  mut srcpath = ""
+  mut has_src = 0
+  mut outpath = ""
+  mut has_out = 0
+  mut build = 0
+  mut backend_asm = 0
+  if argv.len >= 1 && argv[0] == "build" {
+    build = 1
+    mut i = 1
+    while i < argv.len {
+      let a = argv[i]
+      if a == "-o" && i + 1 < argv.len {
+        outpath = argv[i + 1]
+        has_out = 1
+        i = i + 2
+      } else {
+        if a == "--asm" {
+          backend_asm = 1
+          i = i + 1
+        } else {
+          if cm_starts(a, "--backend=") {
+            let b = str.slice(a, 10, a.len)
+            if b == "asm" {
+              backend_asm = 1
+            } else {
+              if b == "c" {
+                backend_asm = 0
+              } else {
+                mn_usage(caps, 1)
+              }
+            }
+            i = i + 1
+          } else {
+            if has_src == 0 {
+              srcpath = a
+              has_src = 1
+              i = i + 1
+            } else {
+              mn_usage(caps, 1)
+              i = i + 1
+            }
+          }
+        }
+      }
+    }
+    if has_src == 0 { mn_usage(caps, 1) }
+  } else {
+    if argv.len == 1 {
+      srcpath = argv[0]
+    } else {
+      mn_usage(caps, 0)
+    }
+  }
+  let loaded = mn_load_program(caps, srcpath)?
+  let checked = sm_sema(caps, loaded.nodes, loaded.root)
+  if checked.errors > 0 { caps.sys.exit(1) }
+  let ctx = checked.ctx
+  if build == 0 {
+    let dump = ps_dump(ctx.nodes, ctx.root)
+    let r = caps.stdout.write(dump)
+    if !result.is_ok(r) { caps.sys.exit(1) }
+    return ok(unit)
+  }
+  mut out = outpath
+  if has_out == 0 {
+    mut stem = cm_trunc(cm_basename(loaded.main_display), 255)
+    mut dot = -1
+    mut i = 0
+    while i < stem.len {
+      if str.byte_at(stem, i) == 46 { dot = i }
+      i = i + 1
+    }
+    if dot >= 0 { stem = str.slice(stem, 0, dot) }
+    out = cm_trunc("build/" + stem, 511)
+  }
+  mn_build(caps, ctx, loaded.main_display, out, backend_asm,
+           loaded.cur_file)?
+  return ok(unit)
+}

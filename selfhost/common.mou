@@ -1,0 +1,667 @@
+// Moulang compiler in Moulang (M6 self-hosting): shared data types,
+// diagnostics, path handling, number formatting, deferred-ensure
+// collection. AST nodes live in one flat List<Node> and reference
+// children by index (fields are immutable, so nodes are created
+// bottom-up once their kids are known). Types likewise: List<Ty>
+// with index references (-1 = none). Sema backfill (ty/uid/aux per
+// node) is recorded in append-only logs and materialized into
+// parallel lists for codegen.
+
+struct Tok { kind: Int, text: Str, line: Int, col: Int, file: Str }
+struct Node { kind: Int, text: Str, has_text: Int, line: Int, col: Int,
+              file: Str, kids: List<Int> }
+struct Ty { kind: Int, name: Str, a: Int, b: Int }
+struct FnI { name: Str, node: Int, pnames: List<Str>, ptypes: List<Int>,
+             ret: Int, effs: List<Str>, limits: List<Int>,
+             has_contract: Int }
+struct StructI { name: Str, node: Int, fnames: List<Str>, ftypes: List<Int> }
+struct CapI { name: Str, ty: Int, effect: Str, kind: Str, scope: Str }
+struct VarI { name: Str, ty: Int, is_mut: Int, uid: Int, block: Int }
+struct Site { node: Int, fnidx: Int, index: Int }
+struct Pair { a: Int, b: Int }
+struct Ctx { nodes: List<Node>, types: List<Ty>, fns: List<FnI>,
+             structs: List<StructI>, capstab: List<CapI>,
+             ty_of: List<Int>, uid_of: List<Int>, aux_of: List<Int>,
+             budget_cpu: Int, budget_mem: Int, budget_net: Int,
+             root: Int }
+
+// Node kinds (same numbering as the C bootstrap compiler).
+// 0 program_decl 1 budget 2 caps 3 fn 4 struct 5 param 6 effect
+// 7 field 8 type 9 let 10 return 11 require 12 ensure 13 if 14 while
+// 15 assign 16 expr_stmt 17 int 18 float 19 str 20 bool 21 ident
+// 22 binary 23 unary 24 call 25 member 26 index 27 try 28 list
+// 29 struct_lit 30 import
+fn cm_kind_name(k: Int) -> Str {
+  let names = ["program_decl", "budget", "caps", "fn", "struct", "param",
+    "effect", "field", "type", "let", "return", "require", "ensure", "if",
+    "while", "assign", "expr_stmt", "int", "float", "str", "bool", "ident",
+    "binary", "unary", "call", "member", "index", "try", "list",
+    "struct_lit", "import"]
+  return names[k]
+}
+
+// Token kinds: 0 EOF 1 IDENT 2 INT 3 FLOAT 4 STR 5 PROGRAM 6 BUDGET
+// 7 CAPS 8 FN 9 LET 10 MUT 11 RETURN 12 REQUIRE 13 ENSURE 14 REQUIRES
+// 15 ENSURES 16 EFFECTS 17 IF 18 ELSE 19 WHILE 20 TRUE 21 FALSE
+// 22 STRUCT 23 IMPORT 24 { 25 } 26 ( 27 ) 28 [ 29 ] 30 , 31 : 32 ;
+// 33 . 34 ? 35 -> 36 @ 37 = 38 == 39 != 40 < 41 <= 42 > 43 >=
+// 44 + 45 - 46 * 47 / 48 % 49 ! 50 && 51 ||
+// Type kinds: 0 unknown 1 Int 2 Float 3 Bool 4 Str 5 Bytes 6 Unit
+// 7 List 8 Map 9 Option 10 Result 11 named
+
+fn cm_is_alpha(c: Int) -> Bool {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+fn cm_is_digit(c: Int) -> Bool { return c >= 48 && c <= 57 }
+fn cm_is_alnum(c: Int) -> Bool { return cm_is_alpha(c) || cm_is_digit(c) }
+fn cm_is_upper(c: Int) -> Bool { return c >= 65 && c <= 90 }
+fn cm_is_space(c: Int) -> Bool {
+  return c == 32 || c == 9 || c == 11 || c == 12 || c == 13
+}
+fn cm_trunc(s: Str, n: Int) -> Str {
+  if s.len <= n { return s }
+  return str.slice(s, 0, n)
+}
+fn cm_starts(s: Str, pre: Str) -> Bool {
+  return str.slice(s, 0, pre.len) == pre
+}
+fn cm_ends(s: Str, suf: Str) -> Bool {
+  if s.len < suf.len { return false }
+  return str.slice(s, s.len - suf.len, s.len) == suf
+}
+fn cm_join(chunks: List<Str>) -> Str {
+  mut cur = chunks
+  if cur.len == 0 { return "" }
+  while cur.len > 1 {
+    mut next: List<Str> = []
+    mut i = 0
+    while i < cur.len {
+      if i + 1 < cur.len {
+        next = list.push(next, cur[i] + cur[i + 1])
+      } else {
+        next = list.push(next, cur[i])
+      }
+      i = i + 2
+    }
+    cur = next
+  }
+  return cur[0]
+}
+fn cm_contains_int(xs: List<Int>, v: Int) -> Bool {
+  mut i = 0
+  while i < xs.len {
+    if xs[i] == v { return true }
+    i = i + 1
+  }
+  return false
+}
+
+// ---------- diagnostics (byte-identical to the C compiler) ----------
+fn dg_escape(s: Str) -> Str {
+  mut chunks: List<Str> = []
+  mut i = 0
+  while i < s.len {
+    let c = str.byte_at(s, i)
+    if c == 34 {
+      chunks = list.push(chunks, "\\\"")
+    } else {
+      if c == 92 {
+        chunks = list.push(chunks, "\\\\")
+      } else {
+        if c == 10 {
+          chunks = list.push(chunks, "\\n")
+        } else {
+          if c < 32 {
+            chunks = list.push(chunks, "\\u00" + cm_hex2(c))
+          } else {
+            chunks = list.push(chunks, str.slice(s, i, i + 1))
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  return cm_join(chunks)
+}
+fn cm_hex_digit(d: Int) -> Str {
+  return str.slice("0123456789abcdef", d, d + 1)
+}
+fn cm_hex2(v: Int) -> Str {
+  return cm_hex_digit(v / 16) + cm_hex_digit(v % 16)
+}
+fn dg_emit(caps: Caps, level: Str, code: Str, file: Str, line: Int,
+           col: Int, msg: Str, expected: Str, fix: Str, candidates: Str,
+           chain: Str, has_chain: Int) effects [io.write]
+  requires true
+{
+  mut s = "{\"code\":\"" + code + "\",\"level\":\"" + level +
+    "\",\"file\":\"" + dg_escape(file) + "\",\"line\":" + line.str +
+    ",\"col\":" + col.str + ",\"message\":\"" +
+    dg_escape(cm_trunc(msg, 511)) + "\",\"expected\":\"" +
+    dg_escape(expected) + "\",\"fix_hint\":\"" + dg_escape(fix) +
+    "\",\"candidates\":" + candidates
+  if has_chain == 1 {
+    s = s + ",\"chain\":\"" + dg_escape(chain) + "\""
+  }
+  s = s + ",\"retry\":false}\n"
+  let r = caps.stderr.write(s)
+  if r == ok(unit) { return unit }
+  return unit
+}
+fn dg_fatal(caps: Caps, code: Str, file: Str, line: Int, col: Int,
+            expected: Str, fix: Str, msg: Str) effects [io.write, sys]
+  requires true
+{
+  dg_emit(caps, "error", code, file, line, col, msg, expected, fix, "[]",
+          "", 0)
+  caps.sys.exit(1)
+  return unit
+}
+
+// ---------- paths (mirror normalize_path/dir_of/path_within) ----------
+fn cm_normalize(path: Str) -> Str {
+  let absolute = path.len > 0 && str.byte_at(path, 0) == 47
+  mut comps: List<Str> = []
+  mut i = 0
+  while i <= path.len {
+    mut j = str.find(path, "/", i)
+    if j < 0 { j = path.len }
+    let tok = str.slice(path, i, j)
+    if tok.len > 0 && tok != "." {
+      if tok == ".." {
+        if comps.len > 0 && comps[comps.len - 1] != ".." {
+          mut kept: List<Str> = []
+          mut q = 0
+          while q < comps.len - 1 {
+            kept = list.push(kept, comps[q])
+            q = q + 1
+          }
+          comps = kept
+        } else {
+          if absolute {
+            // ".." at the root is dropped
+          } else {
+            if comps.len < 512 { comps = list.push(comps, "..") }
+          }
+        }
+      } else {
+        if comps.len < 512 { comps = list.push(comps, tok) }
+      }
+    }
+    if j >= path.len { i = path.len + 1 } else { i = j + 1 }
+  }
+  mut out = ""
+  if absolute { out = "/" }
+  mut q = 0
+  while q < comps.len {
+    if q > 0 { out = out + "/" }
+    out = out + comps[q]
+    q = q + 1
+  }
+  if out.len == 0 { return "." }
+  return out
+}
+fn cm_dir_of(path: Str) -> Str {
+  mut slash = -1
+  mut i = 0
+  while i < path.len {
+    if str.byte_at(path, i) == 47 { slash = i }
+    i = i + 1
+  }
+  if slash < 0 { return "." }
+  if slash == 0 { return "/" }
+  return str.slice(path, 0, slash)
+}
+fn cm_within(root: Str, path: Str) -> Bool {
+  if root == "." {
+    return !(path.len > 0 && str.byte_at(path, 0) == 47) &&
+      path != ".." && !cm_starts(path, "../")
+  }
+  if root == "/" {
+    return path.len > 0 && str.byte_at(path, 0) == 47
+  }
+  if path == root { return true }
+  return cm_starts(path, root + "/")
+}
+fn cm_basename(path: Str) -> Str {
+  mut slash = -1
+  mut i = 0
+  while i < path.len {
+    if str.byte_at(path, i) == 47 { slash = i }
+    i = i + 1
+  }
+  if slash < 0 { return path }
+  return str.slice(path, slash + 1, path.len)
+}
+
+// ---------- integer literals ----------
+fn cm_hex_min(hi: Int, lo: Int) -> Str {
+  if hi == 0 {
+    if lo == 0 { return "0" }
+    mut s = ""
+    mut v = lo
+    while v > 0 {
+      s = cm_hex_digit(v % 16) + s
+      v = v / 16
+    }
+    return s
+  }
+  mut s = ""
+  mut v = hi
+  while v > 0 {
+    s = cm_hex_digit(v % 16) + s
+    v = v / 16
+  }
+  mut t = ""
+  mut w = lo
+  mut n = 0
+  while n < 8 {
+    t = cm_hex_digit(w % 16) + t
+    w = w / 16
+    n = n + 1
+  }
+  return s + t
+}
+// asm backend: integer literal wraps modulo 2^64, printed %llx
+fn cm_int_lit_hex(text: Str) -> Str {
+  mut hi = 0
+  mut lo = 0
+  mut i = 0
+  while i < text.len {
+    let c = str.byte_at(text, i)
+    if cm_is_digit(c) {
+      lo = lo * 10 + (c - 48)
+      let carry = lo / 4294967296
+      lo = lo % 4294967296
+      hi = (hi * 10 + carry) % 4294967296
+    }
+    i = i + 1
+  }
+  return cm_hex_min(hi, lo)
+}
+// strtoll(text, 10) for budget/@limit values: digits until the first
+// non-digit (underscores stop the parse); Pair(value, overflow)
+fn cm_parse_strtoll(text: Str) -> Pair {
+  mut val = 0
+  mut ovf = 0
+  mut i = 0
+  mut done = false
+  while i < text.len && !done {
+    let c = str.byte_at(text, i)
+    if cm_is_digit(c) {
+      let d = c - 48
+      if ovf == 0 {
+        if val > (9223372036854775807 - d) / 10 {
+          ovf = 1
+          val = 9223372036854775807
+        } else {
+          val = val * 10 + d
+        }
+      }
+      i = i + 1
+    } else {
+      done = true
+    }
+  }
+  return Pair { a: val, b: ovf }
+}
+
+// ---------- float literal -> IEEE-754 bits (correctly rounded) ----------
+// Bignums are little-endian base-1e9 limb lists; empty list is zero.
+fn bn_norm(a: List<Int>) -> List<Int> {
+  mut n = a.len
+  while n > 0 && a[n - 1] == 0 { n = n - 1 }
+  mut out: List<Int> = []
+  mut i = 0
+  while i < n {
+    out = list.push(out, a[i])
+    i = i + 1
+  }
+  return out
+}
+fn bn_from_digits(digits: Str) -> List<Int> {
+  mut out: List<Int> = []
+  mut end = digits.len
+  while end > 0 {
+    mut start = end - 9
+    if start < 0 { start = 0 }
+    let chunk = str.slice(digits, start, end)
+    mut val = 0
+    mut i = 0
+    while i < chunk.len {
+      val = val * 10 + (str.byte_at(chunk, i) - 48)
+      i = i + 1
+    }
+    out = list.push(out, val)
+    end = start
+  }
+  return bn_norm(out)
+}
+fn bn_pow10(k: Int) -> List<Int> {
+  mut out: List<Int> = []
+  mut zeros = k / 9
+  while zeros > 0 {
+    out = list.push(out, 0)
+    zeros = zeros - 1
+  }
+  mut v = 1
+  mut r = k % 9
+  while r > 0 {
+    v = v * 10
+    r = r - 1
+  }
+  out = list.push(out, v)
+  return out
+}
+fn bn_cmp(a: List<Int>, b: List<Int>) -> Int {
+  if a.len != b.len {
+    if a.len < b.len { return -1 }
+    return 1
+  }
+  mut i = a.len - 1
+  while i >= 0 {
+    if a[i] != b[i] {
+      if a[i] < b[i] { return -1 }
+      return 1
+    }
+    i = i - 1
+  }
+  return 0
+}
+fn bn_sub(a: List<Int>, b: List<Int>) -> List<Int> {
+  mut out: List<Int> = []
+  mut borrow = 0
+  mut i = 0
+  while i < a.len {
+    mut bv = 0
+    if i < b.len { bv = b[i] }
+    mut v = a[i] - bv - borrow
+    if v < 0 {
+      v = v + 1000000000
+      borrow = 1
+    } else {
+      borrow = 0
+    }
+    out = list.push(out, v)
+    i = i + 1
+  }
+  return bn_norm(out)
+}
+fn bn_mul_small(a: List<Int>, m: Int) -> List<Int> {
+  if a.len == 0 || m == 0 { return [] }
+  mut out: List<Int> = []
+  mut carry = 0
+  mut i = 0
+  while i < a.len {
+    let v = a[i] * m + carry
+    out = list.push(out, v % 1000000000)
+    carry = v / 1000000000
+    i = i + 1
+  }
+  while carry > 0 {
+    out = list.push(out, carry % 1000000000)
+    carry = carry / 1000000000
+  }
+  return out
+}
+fn bn_shl_bits(a: List<Int>, n: Int) -> List<Int> {
+  mut cur = a
+  mut left = n
+  while left >= 30 {
+    cur = bn_mul_small(cur, 1073741824)
+    left = left - 30
+  }
+  if left > 0 {
+    mut m = 1
+    while left > 0 {
+      m = m * 2
+      left = left - 1
+    }
+    cur = bn_mul_small(cur, m)
+  }
+  return cur
+}
+fn bn_digits10(a: List<Int>) -> Int {
+  if a.len == 0 { return 1 }
+  mut top = a[a.len - 1]
+  mut d = 0
+  while top > 0 {
+    d = d + 1
+    top = top / 10
+  }
+  return (a.len - 1) * 9 + d
+}
+// compare n against m * 2^e
+fn bn_cmp_pow2(n: List<Int>, m: List<Int>, e: Int) -> Int {
+  if e >= 0 { return bn_cmp(n, bn_shl_bits(m, e)) }
+  return bn_cmp(bn_shl_bits(n, 0 - e), m)
+}
+fn cm_pow2_int(n: Int) -> Int {
+  mut v = 1
+  mut i = 0
+  while i < n {
+    v = v * 2
+    i = i + 1
+  }
+  return v
+}
+fn cm_float_bits_hex(text: Str) -> Str {
+  mut intpart = ""
+  mut fracpart = ""
+  let dot = str.find(text, ".", 0)
+  if dot < 0 {
+    intpart = text
+  } else {
+    intpart = str.slice(text, 0, dot)
+    fracpart = str.slice(text, dot + 1, text.len)
+  }
+  mut digits = ""
+  mut i = 0
+  while i < intpart.len {
+    let c = str.byte_at(intpart, i)
+    if cm_is_digit(c) { digits = digits + str.slice(intpart, i, i + 1) }
+    i = i + 1
+  }
+  digits = digits + fracpart
+  mut k = fracpart.len
+  mut start = 0
+  while start < digits.len && str.byte_at(digits, start) == 48 {
+    start = start + 1
+  }
+  digits = str.slice(digits, start, digits.len)
+  if digits.len == 0 { return "0" }
+  while k > 0 && digits.len > 1 &&
+        str.byte_at(digits, digits.len - 1) == 48 {
+    digits = str.slice(digits, 0, digits.len - 1)
+    k = k - 1
+  }
+  let n = bn_from_digits(digits)
+  let m = bn_pow10(k)
+  let d = bn_digits10(n) - bn_digits10(m)
+  mut e = (d * 3321928) / 1000000
+  if d < 0 { e = e - 1 }
+  while bn_cmp_pow2(n, m, e) < 0 { e = e - 1 }
+  while bn_cmp_pow2(n, m, e + 1) >= 0 { e = e + 1 }
+  if e > 1023 { return "7ff0000000000000" }
+  mut s = 0
+  mut expfield = 0
+  if e >= -1022 {
+    s = 52 - e
+    expfield = e + 1023
+  } else {
+    s = 1074
+    expfield = 0
+  }
+  mut a: List<Int> = []
+  mut b: List<Int> = []
+  if s >= 0 {
+    a = bn_shl_bits(n, s)
+    b = m
+  } else {
+    a = n
+    b = bn_shl_bits(m, 0 - s)
+  }
+  mut q = 0
+  mut bit = 53
+  while bit >= 0 {
+    let bs = bn_shl_bits(b, bit)
+    if bn_cmp(a, bs) >= 0 {
+      a = bn_sub(a, bs)
+      q = q + cm_pow2_int(bit)
+    }
+    bit = bit - 1
+  }
+  let twice = bn_cmp(bn_shl_bits(a, 1), b)
+  if twice > 0 || (twice == 0 && q % 2 == 1) { q = q + 1 }
+  if expfield > 0 {
+    if q == cm_pow2_int(53) {
+      q = cm_pow2_int(52)
+      expfield = expfield + 1
+      if expfield >= 2047 { return "7ff0000000000000" }
+    }
+    let mant = q - cm_pow2_int(52)
+    let hi = expfield * 1048576 + mant / 4294967296
+    let lo = mant % 4294967296
+    return cm_hex_min(hi, lo)
+  }
+  return cm_hex_min(q / 4294967296, q % 4294967296)
+}
+
+// ---------- deferred body ensures ----------
+fn df_mentions(ctx: Ctx, node: Int, uid: Int) -> Bool {
+  let n = ctx.nodes[node]
+  if n.kind == 21 && ctx.uid_of[node] == uid { return true }
+  mut i = 0
+  while i < n.kids.len {
+    if df_mentions(ctx, n.kids[i], uid) { return true }
+    i = i + 1
+  }
+  return false
+}
+fn df_captures_rec(ctx: Ctx, node: Int, result_uid: Int,
+                   caps: List<Int>) -> List<Int> {
+  let n = ctx.nodes[node]
+  if n.kind == 21 && ctx.uid_of[node] != 0 &&
+     ctx.uid_of[node] != result_uid && n.text != "unit" {
+    mut i = 0
+    while i < caps.len {
+      if ctx.uid_of[caps[i]] == ctx.uid_of[node] { return caps }
+      i = i + 1
+    }
+    if caps.len < 64 { return list.push(caps, node) }
+    return caps
+  }
+  mut cur = caps
+  mut i = 0
+  while i < n.kids.len {
+    cur = df_captures_rec(ctx, n.kids[i], result_uid, cur)
+    i = i + 1
+  }
+  return cur
+}
+fn df_captures(ctx: Ctx, node: Int, result_uid: Int) -> List<Int> {
+  return df_captures_rec(ctx, node, result_uid, [])
+}
+struct DFR { sites: List<Site>, counter: Int }
+fn df_collect_rec(ctx: Ctx, node: Int, fnidx: Int, st: DFR) -> DFR {
+  let n = ctx.nodes[node]
+  mut cur = st
+  if n.kind == 12 && ctx.aux_of[node] != 0 &&
+     df_mentions(ctx, n.kids[0], ctx.aux_of[node]) {
+    cur = DFR { sites: list.push(cur.sites,
+                Site { node: node, fnidx: fnidx, index: cur.counter }),
+                counter: cur.counter + 1 }
+  }
+  mut i = 0
+  while i < n.kids.len {
+    cur = df_collect_rec(ctx, n.kids[i], fnidx, cur)
+    i = i + 1
+  }
+  return cur
+}
+fn df_collect(caps: Caps, ctx: Ctx, cur_file: Str) -> List<Site>
+  effects [io.write, sys]
+  requires true
+{
+  mut sites: List<Site> = []
+  mut i = 0
+  while i < ctx.fns.len {
+    let f = ctx.fns[i]
+    let fnnode = ctx.nodes[f.node]
+    mut st = DFR { sites: sites, counter: 0 }
+    mut j = 0
+    while j < fnnode.kids.len {
+      if ctx.nodes[fnnode.kids[j]].kind == 16 {
+        st = df_collect_rec(ctx, fnnode.kids[j], i, st)
+      }
+      j = j + 1
+    }
+    sites = st.sites
+    i = i + 1
+  }
+  mut q = 0
+  while q < sites.len {
+    let site = sites[q]
+    let caps_list = df_captures(ctx, ctx.nodes[site.node].kids[0],
+                                ctx.aux_of[site.node])
+    if caps_list.len >= 64 {
+      dg_fatal(caps, "E_SEMA_010", cur_file, ctx.nodes[site.node].line,
+               ctx.nodes[site.node].col, "fewer captured variables",
+               "split the ensure clause; at most 63 variables can be captured",
+               "ensure captures too many variables")
+    }
+    q = q + 1
+  }
+  return sites
+}
+fn df_find(sites: List<Site>, node: Int) -> Int {
+  mut i = 0
+  while i < sites.len {
+    if sites[i].node == node { return i }
+    i = i + 1
+  }
+  return -1
+}
+fn cx_find_fn(ctx: Ctx, name: Str) -> Int {
+  mut i = 0
+  while i < ctx.fns.len {
+    if ctx.fns[i].name == name { return i }
+    i = i + 1
+  }
+  return -1
+}
+fn cx_find_struct(ctx: Ctx, name: Str) -> Int {
+  mut i = 0
+  while i < ctx.structs.len {
+    if ctx.structs[i].name == name { return i }
+    i = i + 1
+  }
+  return -1
+}
+fn vm_validate(caps: Caps, ctx: Ctx, srcpath: Str, cur_file: Str) -> Int
+  effects [io.write, sys]
+  requires true
+{
+  let idx = cx_find_fn(ctx, "main")
+  if idx < 0 {
+    dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "fn main",
+             "define fn main(caps: Caps) -> Result<Unit, Err>",
+             "no main function in '" + srcpath + "'")
+    return -1
+  }
+  let f = ctx.fns[idx]
+  mut bad = false
+  if f.pnames.len > 1 { bad = true }
+  if f.pnames.len == 1 {
+    let pt = ctx.types[f.ptypes[0]]
+    if !(pt.kind == 11 && pt.name == "Caps") { bad = true }
+  }
+  if bad {
+    dg_fatal(caps, "E_BUILD_001", cur_file, ctx.nodes[f.node].line,
+             ctx.nodes[f.node].col, "main() or main(caps: Caps)",
+             "main takes no parameter or one Caps parameter",
+             "invalid main signature")
+    return -1
+  }
+  return idx
+}

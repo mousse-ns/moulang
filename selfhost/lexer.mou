@@ -1,0 +1,237 @@
+// Lexer: single pass over bytes, mirroring the C bootstrap lexer
+// token for token (kinds, texts, line/col, diagnostics).
+
+fn lx_keyword(word: Str) -> Int {
+  if word == "program" { return 5 }
+  if word == "budget" { return 6 }
+  if word == "caps" { return 7 }
+  if word == "fn" { return 8 }
+  if word == "let" { return 9 }
+  if word == "mut" { return 10 }
+  if word == "return" { return 11 }
+  if word == "require" { return 12 }
+  if word == "ensure" { return 13 }
+  if word == "requires" { return 14 }
+  if word == "ensures" { return 15 }
+  if word == "effects" { return 16 }
+  if word == "if" { return 17 }
+  if word == "else" { return 18 }
+  if word == "while" { return 19 }
+  if word == "true" { return 20 }
+  if word == "false" { return 21 }
+  if word == "struct" { return 22 }
+  if word == "import" { return 23 }
+  return 1
+}
+
+fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
+  effects [io.write, sys]
+  requires true
+{
+  mut toks: List<Tok> = []
+  mut line = 1
+  mut col = 1
+  mut i = 0
+  let n = src.len
+  while i < n {
+    let c = str.byte_at(src, i)
+    if c == 10 {
+      line = line + 1
+      col = 1
+      i = i + 1
+    } else {
+      if cm_is_space(c) {
+        col = col + 1
+        i = i + 1
+      } else {
+        if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 47 {
+          while i < n && str.byte_at(src, i) != 10 {
+            i = i + 1
+            col = col + 1
+          }
+        } else {
+          let scol = col
+          if cm_is_alpha(c) || c == 95 {
+            let start = i
+            mut scanning = true
+            while scanning && i < n {
+              let d = str.byte_at(src, i)
+              if cm_is_alnum(d) || d == 95 {
+                i = i + 1
+                col = col + 1
+              } else {
+                scanning = false
+              }
+            }
+            let word = str.slice(src, start, i)
+            toks = list.push(toks, Tok { kind: lx_keyword(word),
+              text: word, line: line, col: scol, file: file })
+          } else {
+            if cm_is_digit(c) {
+              let start = i
+              mut scanning = true
+              while scanning && i < n {
+                let d = str.byte_at(src, i)
+                if cm_is_digit(d) || d == 95 {
+                  i = i + 1
+                  col = col + 1
+                } else {
+                  scanning = false
+                }
+              }
+              mut isfloat = 0
+              if i < n && str.byte_at(src, i) == 46 && i + 1 < n &&
+                 cm_is_digit(str.byte_at(src, i + 1)) {
+                isfloat = 1
+                i = i + 1
+                col = col + 1
+                scanning = true
+                while scanning && i < n {
+                  let d = str.byte_at(src, i)
+                  if cm_is_digit(d) {
+                    i = i + 1
+                    col = col + 1
+                  } else {
+                    scanning = false
+                  }
+                }
+              }
+              mut kind = 2
+              if isfloat == 1 { kind = 3 }
+              toks = list.push(toks, Tok { kind: kind,
+                text: str.slice(src, start, i), line: line, col: scol,
+                file: file })
+            } else {
+              if c == 34 {
+                i = i + 1
+                col = col + 1
+                mut chunks: List<Str> = []
+                mut closed = false
+                while !closed {
+                  if i >= n {
+                    dg_fatal(caps, "E_LEX_002", file, line, scol,
+                             "closing quote",
+                             "add a closing double quote",
+                             "unterminated string literal")
+                  }
+                  let d = str.byte_at(src, i)
+                  if d == 34 {
+                    closed = true
+                    i = i + 1
+                    col = col + 1
+                  } else {
+                    if d == 10 {
+                      dg_fatal(caps, "E_LEX_002", file, line, scol,
+                               "closing quote on same line",
+                               "escape the newline as \\n",
+                               "unterminated string literal")
+                    }
+                    if d == 92 {
+                      i = i + 1
+                      col = col + 1
+                      mut e = -1
+                      if i < n { e = str.byte_at(src, i) }
+                      if e == 110 {
+                        chunks = list.push(chunks, "\n")
+                      } else {
+                        if e == 116 {
+                          chunks = list.push(chunks, "\t")
+                        } else {
+                          if e == 114 {
+                            chunks = list.push(chunks, "\r")
+                          } else {
+                            if e == 34 {
+                              chunks = list.push(chunks, "\"")
+                            } else {
+                              if e == 92 {
+                                chunks = list.push(chunks, "\\")
+                              } else {
+                                if e == 48 {
+                                  dg_fatal(caps, "E_LEX_004", file, line,
+                                    col, "no embedded NUL in Str",
+                                    "Str cannot contain NUL bytes; use Bytes or split the string",
+                                    "\\0 escape is not supported in Str literals")
+                                } else {
+                                  mut ech = "?"
+                                  if e >= 0 {
+                                    ech = str.slice(src, i, i + 1)
+                                  }
+                                  dg_fatal(caps, "E_LEX_003", file, line,
+                                    col, "one of \\n \\t \\r \\\" \\\\",
+                                    "use a supported escape sequence",
+                                    "unknown escape '\\" + ech + "'")
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      i = i + 1
+                      col = col + 1
+                    } else {
+                      chunks = list.push(chunks, str.slice(src, i, i + 1))
+                      i = i + 1
+                      col = col + 1
+                    }
+                  }
+                }
+                toks = list.push(toks, Tok { kind: 4,
+                  text: cm_join(chunks), line: line, col: scol,
+                  file: file })
+              } else {
+                let two = str.slice(src, i, i + 2)
+                mut kind = -1
+                mut plen = 1
+                if two == "->" { kind = 35 plen = 2 }
+                if two == "==" { kind = 38 plen = 2 }
+                if two == "!=" { kind = 39 plen = 2 }
+                if two == "<=" { kind = 41 plen = 2 }
+                if two == ">=" { kind = 43 plen = 2 }
+                if two == "&&" { kind = 50 plen = 2 }
+                if two == "||" { kind = 51 plen = 2 }
+                if kind < 0 {
+                  if c == 123 { kind = 24 }
+                  if c == 125 { kind = 25 }
+                  if c == 40 { kind = 26 }
+                  if c == 41 { kind = 27 }
+                  if c == 91 { kind = 28 }
+                  if c == 93 { kind = 29 }
+                  if c == 44 { kind = 30 }
+                  if c == 58 { kind = 31 }
+                  if c == 59 { kind = 32 }
+                  if c == 46 { kind = 33 }
+                  if c == 63 { kind = 34 }
+                  if c == 64 { kind = 36 }
+                  if c == 61 { kind = 37 }
+                  if c == 60 { kind = 40 }
+                  if c == 62 { kind = 42 }
+                  if c == 43 { kind = 44 }
+                  if c == 45 { kind = 45 }
+                  if c == 42 { kind = 46 }
+                  if c == 47 { kind = 47 }
+                  if c == 37 { kind = 48 }
+                  if c == 33 { kind = 49 }
+                }
+                if kind < 0 {
+                  dg_fatal(caps, "E_LEX_001", file, line, scol,
+                           "valid token",
+                           "remove or replace this character",
+                           "unexpected character '" +
+                             str.slice(src, i, i + 1) + "'")
+                }
+                toks = list.push(toks, Tok { kind: kind,
+                  text: str.slice(src, i, i + plen), line: line,
+                  col: scol, file: file })
+                i = i + plen
+                col = col + plen
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  toks = list.push(toks, Tok { kind: 0, text: "", line: line, col: col,
+    file: file })
+  return toks
+}

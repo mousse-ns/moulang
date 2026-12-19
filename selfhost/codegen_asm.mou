@@ -1,0 +1,1480 @@
+// x86-64 assembly code generation: mirrors the C bootstrap asm
+// backend byte for byte (deterministic labels, interned constants
+// in first-use order, same frame layout and temp-slot discipline).
+
+struct Slot { uid: Int, off: Int }
+struct AS { chunks: List<Str>, label: Int, strs: List<Str>, floats: List<Str>, slots: List<Slot>, result_off: Int, epi_label: Int, temp_cursor: Int, temp_top: Int, temp_max: Int, gen_fn: Int, sites: List<Site> }
+struct AR { a: AS, id: Int }
+
+fn ag_with_chunks(a: AS, v: List<Str>) -> AS {
+  return AS { chunks: v, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_label(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: v, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_strs(a: AS, v: List<Str>) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: v, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_floats(a: AS, v: List<Str>) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: v, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_slots(a: AS, v: List<Slot>) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: v, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_result_off(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: v, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_epi_label(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: v, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_temp_cursor(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: v, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_temp_top(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: v, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_temp_max(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: v, gen_fn: a.gen_fn, sites: a.sites }
+}
+fn ag_with_gen_fn(a: AS, v: Int) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: v, sites: a.sites }
+}
+fn ag_with_sites(a: AS, v: List<Site>) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: v }
+}
+fn ag_emit(a: AS, s: Str) -> AS {
+  return ag_with_chunks(a, list.push(a.chunks, s))
+}
+fn ag_new_label(a: AS) -> AR {
+  return AR { a: ag_with_label(a, a.label + 1), id: a.label }
+}
+fn ag_intern_str(a: AS, s: Str) -> AR {
+  mut i = 0
+  while i < a.strs.len {
+    if a.strs[i] == s { return AR { a: a, id: i } }
+    i = i + 1
+  }
+  let strs = list.push(a.strs, s)
+  return AR { a: ag_with_strs(a, strs), id: strs.len - 1 }
+}
+fn ag_intern_float(a: AS, hex: Str) -> AR {
+  mut i = 0
+  while i < a.floats.len {
+    if a.floats[i] == hex { return AR { a: a, id: i } }
+    i = i + 1
+  }
+  let floats = list.push(a.floats, hex)
+  return AR { a: ag_with_floats(a, floats), id: floats.len - 1 }
+}
+fn ag_slot_off(a: AS, uid: Int) -> Int {
+  mut i = a.slots.len - 1
+  while i >= 0 {
+    if a.slots[i].uid == uid { return a.slots[i].off }
+    i = i - 1
+  }
+  return 0
+}
+fn ag_temp_claim(a: AS, n: Int) -> AR {
+  let base = a.temp_top
+  mut cur = ag_with_temp_top(a, base + n)
+  if cur.temp_top > cur.temp_max {
+    cur = ag_with_temp_max(cur, cur.temp_top)
+  }
+  return AR { a: cur, id: base }
+}
+fn ag_temp_release(a: AS, n: Int) -> AS {
+  return ag_with_temp_top(a, a.temp_top - n)
+}
+fn ag_temp_off(a: AS, idx: Int) -> Int {
+  return a.temp_cursor + (idx + 1) * 128
+}
+fn ag_disp(off: Int, f: Int) -> Int { return 0 - (off - f) }
+fn ag_zero_slot(a: AS, off: Int) -> AS {
+  mut cur = ag_emit(a, "    leaq " + (0 - off).str + "(%rbp), %rdi\n")
+  cur = ag_emit(cur, "    xorl %eax, %eax\n")
+  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  return ag_emit(cur, "    rep stosq\n")
+}
+fn ag_copy_slot(a: AS, dst: Int, src: Int) -> AS {
+  if dst == src { return a }
+  mut cur = ag_emit(a, "    leaq " + (0 - src).str + "(%rbp), %rsi\n")
+  cur = ag_emit(cur, "    leaq " + (0 - dst).str + "(%rbp), %rdi\n")
+  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  return ag_emit(cur, "    rep movsq\n")
+}
+fn ag_store_int(a: AS, dest: Int, tag: Int) -> AS {
+  mut cur = ag_zero_slot(a, dest)
+  cur = ag_emit(cur, "    movl $" + tag.str + ", " +
+                ag_disp(dest, 0).str + "(%rbp)\n")
+  return ag_emit(cur, "    movq %r10, " + ag_disp(dest, 8).str +
+                 "(%rbp)\n")
+}
+fn ag_store_str(a: AS, dest: Int) -> AS {
+  mut cur = ag_zero_slot(a, dest)
+  cur = ag_emit(cur, "    movl $4, " + ag_disp(dest, 0).str +
+                "(%rbp)\n")
+  cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 24).str +
+                "(%rbp)\n")
+  return ag_emit(cur, "    movq %r11, " + ag_disp(dest, 32).str +
+                 "(%rbp)\n")
+}
+fn ag_call(a: AS, sym: Str) -> AS {
+  return ag_emit(a, "    call " + sym + "\n")
+}
+fn ag_lea_slot(a: AS, reg: Str, off: Int) -> AS {
+  return ag_emit(a, "    leaq " + (0 - off).str + "(%rbp), " + reg +
+                 "\n")
+}
+
+fn ag_contract_panic(ctx: Ctx, a: AS, kind: Str, node: Int) -> AS {
+  let n = ctx.nodes[node]
+  let r1 = ag_intern_str(a, ctx.fns[a.gen_fn].name)
+  mut cur = ag_emit(r1.a, "    leaq .Lstr" + r1.id.str +
+                    "(%rip), %rdi\n")
+  let r2 = ag_intern_str(cur, kind)
+  cur = ag_emit(r2.a, "    leaq .Lstr" + r2.id.str + "(%rip), %rsi\n")
+  cur = ag_emit(cur, "    movl $" + n.line.str + ", %edx\n")
+  cur = ag_emit(cur, "    movl $" + n.col.str + ", %ecx\n")
+  let r3 = ag_intern_str(cur, n.file)
+  cur = ag_emit(r3.a, "    leaq .Lstr" + r3.id.str + "(%rip), %r8\n")
+  return ag_call(cur, "mou_contract_panic")
+}
+
+fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
+  let n = ctx.nodes[node]
+  let callee = n.kids[0]
+  let nargs = n.kids.len - 1
+  if ctx.nodes[callee].kind == 25 {
+    let base = ctx.nodes[callee].kids[0]
+    let m = ctx.nodes[callee].text
+    if ctx.nodes[base].kind == 21 && ctx.uid_of[base] == 0 &&
+       sm_is_module(ctx.nodes[base].text) {
+      let mod = ctx.nodes[base].text
+      if mod == "map" && m == "empty" {
+        mut cur = ag_lea_slot(a, "%rdi", dest)
+        return ag_call(cur, "mou_asm_map_new")
+      }
+      let tr = ag_temp_claim(a, nargs)
+      mut cur = tr.a
+      mut i = 0
+      while i < nargs {
+        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                          ag_temp_off(cur, tr.id + i))
+        i = i + 1
+      }
+      let regs = ["%rsi", "%rdx", "%rcx"]
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      i = 0
+      while i < nargs && i < 3 {
+        cur = ag_lea_slot(cur, regs[i], ag_temp_off(cur, tr.id + i))
+        i = i + 1
+      }
+      cur = ag_emit(cur, "    call mou_asm_" + mod + "_" + m + "\n")
+      return ag_temp_release(cur, nargs)
+    }
+    let bt = ctx.ty_of[base]
+    let bkind = ctx.types[bt].kind
+    let bname = ctx.types[bt].name
+    mut helper = ""
+    mut helper_args = 0
+    if bkind == 11 && bname == "Net" {
+      helper = "mou_asm_cap_net_get" helper_args = 1
+    }
+    if bkind == 11 && bname == "IoWrite" {
+      helper = "mou_asm_cap_io_write" helper_args = 1
+    }
+    if bkind == 11 && bname == "IoRead" {
+      helper = "mou_asm_cap_io_read" helper_args = 0
+    }
+    if bkind == 11 && bname == "Proc" {
+      helper = "mou_asm_cap_proc_run" helper_args = 1
+    }
+    if bkind == 11 && bname == "Args" {
+      helper = "mou_asm_cap_args_list" helper_args = 0
+    }
+    if bkind == 11 && bname == "IoReadDir" {
+      if m == "read" { helper = "mou_asm_cap_io_read_dir" }
+      if m == "realpath" {
+        helper = "mou_asm_cap_io_read_dir_realpath"
+      }
+      if m == "stat" { helper = "mou_asm_cap_io_read_dir_stat" }
+      helper_args = 1
+    }
+    if bkind == 11 && bname == "IoWriteDir" {
+      if m == "mkdir" {
+        helper = "mou_asm_cap_io_write_dir_mkdir" helper_args = 1
+      } else {
+        helper = "mou_asm_cap_io_write_dir" helper_args = 2
+      }
+    }
+    if bkind == 11 && bname == "Sys" {
+      helper = "mou_asm_cap_sys_" + m
+      if m == "exit" || m == "env" { helper_args = 1 }
+    }
+    if bkind == 8 {
+      helper = "mou_asm_map_get" helper_args = 1
+    }
+    if helper.len > 0 {
+      let tr = ag_temp_claim(a, 1 + helper_args)
+      mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
+      mut i = 0
+      while i < helper_args {
+        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                          ag_temp_off(cur, tr.id + 1 + i))
+        i = i + 1
+      }
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id))
+      if helper_args > 0 {
+        cur = ag_lea_slot(cur, "%rdx", ag_temp_off(cur, tr.id + 1))
+      }
+      if helper_args > 1 {
+        cur = ag_lea_slot(cur, "%rcx", ag_temp_off(cur, tr.id + 2))
+      }
+      cur = ag_call(cur, helper)
+      return ag_temp_release(cur, 1 + helper_args)
+    }
+    if bkind == 7 {
+      let tr = ag_temp_claim(a, 2)
+      mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
+      cur = ag_gen_expr(ctx, cur, n.kids[1],
+                        ag_temp_off(cur, tr.id + 1))
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id))
+      cur = ag_emit(cur, "    movq " +
+        ag_disp(ag_temp_off(cur, tr.id + 1), 8).str + "(%rbp), %rdx\n")
+      cur = ag_call(cur, "mou_asm_list_get")
+      return ag_temp_release(cur, 2)
+    }
+    if bkind == 11 && (bname == "Clock" || bname == "Rand") {
+      mut is_rand = 0
+      if bname == "Rand" { is_rand = 1 }
+      let tr = ag_temp_claim(a, 1 + is_rand)
+      mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
+      if is_rand == 1 {
+        cur = ag_gen_expr(ctx, cur, n.kids[1],
+                          ag_temp_off(cur, tr.id + 1))
+      }
+      cur = ag_emit(cur, "    movq " +
+        ag_disp(ag_temp_off(cur, tr.id), 96).str + "(%rbp), %rdi\n")
+      cur = ag_emit(cur, "    movq " +
+        ag_disp(ag_temp_off(cur, tr.id), 104).str + "(%rbp), %rsi\n")
+      if is_rand == 1 {
+        cur = ag_emit(cur, "    movq " +
+          ag_disp(ag_temp_off(cur, tr.id + 1), 8).str +
+          "(%rbp), %rdx\n")
+      }
+      if is_rand == 1 {
+        cur = ag_call(cur, "mou_cap_rand_int")
+      } else {
+        cur = ag_call(cur, "mou_cap_clock_now")
+      }
+      cur = ag_emit(cur, "    movq %rax, %r10\n")
+      cur = ag_store_int(cur, dest, 1)
+      return ag_temp_release(cur, 1 + is_rand)
+    }
+    let tr = ag_temp_claim(a, 1 + nargs)
+    mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
+    mut i = 0
+    while i < nargs {
+      cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                        ag_temp_off(cur, tr.id + 1 + i))
+      i = i + 1
+    }
+    cur = ag_zero_slot(cur, dest)
+    return ag_temp_release(cur, 1 + nargs)
+  }
+  if ctx.nodes[callee].kind == 21 {
+    let name = ctx.nodes[callee].text
+    mut helper = ""
+    if name == "ok" { helper = "mou_asm_result_ok" }
+    if name == "err" { helper = "mou_asm_result_err" }
+    if name == "some" { helper = "mou_asm_some" }
+    if helper.len > 0 {
+      let tr = ag_temp_claim(a, 1)
+      mut cur = ag_gen_expr(ctx, tr.a, n.kids[1],
+                            ag_temp_off(tr.a, tr.id))
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id))
+      cur = ag_call(cur, helper)
+      return ag_temp_release(cur, 1)
+    }
+    if name == "none" {
+      mut cur = ag_lea_slot(a, "%rdi", dest)
+      return ag_call(cur, "mou_asm_none")
+    }
+    if cx_find_fn(ctx, name) >= 0 {
+      let tr = ag_temp_claim(a, nargs)
+      mut cur = tr.a
+      mut i = 0
+      while i < nargs {
+        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                          ag_temp_off(cur, tr.id + i))
+        i = i + 1
+      }
+      mut nstack = 0
+      if nargs > 5 { nstack = nargs - 5 }
+      let pad = nstack % 2
+      if pad == 1 { cur = ag_emit(cur, "    pushq $0\n") }
+      i = nargs - 1
+      while i >= 5 {
+        cur = ag_lea_slot(cur, "%rax", ag_temp_off(cur, tr.id + i))
+        cur = ag_emit(cur, "    pushq %rax\n")
+        i = i - 1
+      }
+      let argregs = ["%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      i = 0
+      while i < nargs && i < 5 {
+        cur = ag_lea_slot(cur, argregs[i], ag_temp_off(cur, tr.id + i))
+        i = i + 1
+      }
+      if name == "main" {
+        cur = ag_call(cur, "mou_user_main")
+      } else {
+        cur = ag_emit(cur, "    call mou_fn_" + name + "\n")
+      }
+      if nstack + pad > 0 {
+        cur = ag_emit(cur, "    addq $" + (8 * (nstack + pad)).str +
+                      ", %rsp\n")
+      }
+      return ag_temp_release(cur, nargs)
+    }
+    let tr = ag_temp_claim(a, nargs)
+    mut cur = tr.a
+    mut i = 0
+    while i < nargs {
+      cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                        ag_temp_off(cur, tr.id + i))
+      i = i + 1
+    }
+    cur = ag_zero_slot(cur, dest)
+    return ag_temp_release(cur, nargs)
+  }
+  let tr = ag_temp_claim(a, 1 + nargs)
+  mut cur = ag_gen_expr(ctx, tr.a, callee, ag_temp_off(tr.a, tr.id))
+  mut i = 0
+  while i < nargs {
+    cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
+                      ag_temp_off(cur, tr.id + 1 + i))
+    i = i + 1
+  }
+  cur = ag_zero_slot(cur, dest)
+  return ag_temp_release(cur, 1 + nargs)
+}
+
+fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
+  let n = ctx.nodes[node]
+  let base = n.kids[0]
+  let bt = ctx.ty_of[base]
+  let bkind = ctx.types[bt].kind
+  let bname = ctx.types[bt].name
+  let tr = ag_temp_claim(a, 1)
+  let boff = ag_temp_off(tr.a, tr.id)
+  mut cur = ag_gen_expr(ctx, tr.a, base, boff)
+  if bkind == 11 && bname == "Caps" {
+    mut idx = -1
+    mut i = 0
+    while i < ctx.capstab.len {
+      if ctx.capstab[i].name == n.text { idx = i }
+      i = i + 1
+    }
+    cur = ag_emit(cur, "    movq " + ag_disp(boff, 112).str +
+                  "(%rbp), %rax\n")
+    cur = ag_emit(cur, "    movq " + (idx * 16).str +
+                  "(%rax), %r10\n")
+    cur = ag_emit(cur, "    movq " + (idx * 16 + 8).str +
+                  "(%rax), %r11\n")
+    cur = ag_zero_slot(cur, dest)
+    cur = ag_emit(cur, "    movl $7, " + ag_disp(dest, 0).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 96).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq %r11, " + ag_disp(dest, 104).str +
+                  "(%rbp)\n")
+  } else {
+    if n.text == "len" && (bkind == 4 || bkind == 5) {
+      cur = ag_emit(cur, "    movq " + ag_disp(boff, 32).str +
+                    "(%rbp), %r10\n")
+      cur = ag_store_int(cur, dest, 1)
+    } else {
+      if n.text == "len" && (bkind == 7 || bkind == 8) {
+        cur = ag_emit(cur, "    movq " + ag_disp(boff, 112).str +
+                      "(%rbp), %rax\n")
+        mut foff = 16
+        if bkind == 7 { foff = 8 }
+        cur = ag_emit(cur, "    movq " + foff.str +
+                      "(%rax), %r10\n")
+        cur = ag_store_int(cur, dest, 1)
+      } else {
+        if n.text == "str" {
+          if bkind == 2 {
+            cur = ag_emit(cur, "    movsd " + ag_disp(boff, 16).str +
+                          "(%rbp), %xmm0\n")
+            cur = ag_call(cur, "mou_float_str")
+          } else {
+            cur = ag_emit(cur, "    movq " + ag_disp(boff, 8).str +
+                          "(%rbp), %rdi\n")
+            if bkind == 3 {
+              cur = ag_call(cur, "mou_bool_str")
+            } else {
+              cur = ag_call(cur, "mou_int_str")
+            }
+          }
+          cur = ag_emit(cur, "    movq %rax, %r10\n")
+          cur = ag_emit(cur, "    movq %rdx, %r11\n")
+          cur = ag_store_str(cur, dest)
+        } else {
+          if bkind == 11 && bname == "Response" {
+            if n.text == "status" {
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 88).str +
+                            "(%rbp), %r10\n")
+              cur = ag_store_int(cur, dest, 1)
+            } else {
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 72).str +
+                            "(%rbp), %r10\n")
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 80).str +
+                            "(%rbp), %r11\n")
+              cur = ag_store_str(cur, dest)
+            }
+          } else {
+            if bkind == 11 && bname == "Err" {
+              mut foff = 56
+              if n.text == "code" { foff = 40 }
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, foff).str +
+                            "(%rbp), %r10\n")
+              cur = ag_emit(cur, "    movq " +
+                ag_disp(boff, foff + 8).str + "(%rbp), %r11\n")
+              cur = ag_store_str(cur, dest)
+            } else {
+              if bkind == 11 && bname == "ProcResult" {
+                cur = ag_emit(cur, "    movq " +
+                  ag_disp(boff, 112).str + "(%rbp), %rax\n")
+                if n.text == "exit_code" {
+                  cur = ag_emit(cur, "    movq 0(%rax), %r10\n")
+                  cur = ag_store_int(cur, dest, 1)
+                } else {
+                  mut foff = 24
+                  if n.text == "stdout" { foff = 8 }
+                  cur = ag_emit(cur, "    movq " + foff.str +
+                                "(%rax), %r10\n")
+                  cur = ag_emit(cur, "    movq " + (foff + 8).str +
+                                "(%rax), %r11\n")
+                  cur = ag_store_str(cur, dest)
+                }
+              } else {
+                if bkind == 11 &&
+                   cx_find_struct(ctx, bname) >= 0 {
+                  let s = ctx.structs[cx_find_struct(ctx, bname)]
+                  mut idx = -1
+                  mut i = 0
+                  while i < s.fnames.len {
+                    if s.fnames[i] == n.text { idx = i }
+                    i = i + 1
+                  }
+                  cur = ag_emit(cur, "    movq " +
+                    ag_disp(boff, 112).str + "(%rbp), %rax\n")
+                  cur = ag_emit(cur, "    leaq " + (idx * 128).str +
+                                "(%rax), %rsi\n")
+                  cur = ag_lea_slot(cur, "%rdi", dest)
+                  cur = ag_emit(cur, "    movl $16, %ecx\n")
+                  cur = ag_emit(cur, "    rep movsq\n")
+                } else {
+                  cur = ag_zero_slot(cur, dest)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return ag_temp_release(cur, 1)
+}
+
+fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
+  let n = ctx.nodes[node]
+  let op = n.text
+  let lt = ctx.ty_of[n.kids[0]]
+  let lkind = ctx.types[lt].kind
+  if op == "&&" || op == "||" {
+    mut is_and = 0
+    if op == "&&" { is_and = 1 }
+    let lr1 = ag_new_label(a)
+    let lr2 = ag_new_label(lr1.a)
+    let lfalse = lr1.id
+    let ldone = lr2.id
+    let tr = ag_temp_claim(lr2.a, 1)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                          ag_temp_off(tr.a, tr.id))
+    cur = ag_emit(cur, "    cmpq $0, " +
+      ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
+    if is_and == 1 {
+      cur = ag_emit(cur, "    je .L" + lfalse.str + "\n")
+    } else {
+      cur = ag_emit(cur, "    jne .L" + lfalse.str + "\n")
+    }
+    cur = ag_gen_expr(ctx, cur, n.kids[1], ag_temp_off(cur, tr.id))
+    cur = ag_emit(cur, "    cmpq $0, " +
+      ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
+    if is_and == 1 {
+      cur = ag_emit(cur, "    je .L" + lfalse.str + "\n")
+      cur = ag_emit(cur, "    movl $1, %r10d\n")
+    } else {
+      cur = ag_emit(cur, "    jne .L" + lfalse.str + "\n")
+      cur = ag_emit(cur, "    movl $0, %r10d\n")
+    }
+    cur = ag_emit(cur, "    jmp .L" + ldone.str + "\n")
+    cur = ag_emit(cur, ".L" + lfalse.str + ":\n")
+    if is_and == 1 {
+      cur = ag_emit(cur, "    movl $0, %r10d\n")
+    } else {
+      cur = ag_emit(cur, "    movl $1, %r10d\n")
+    }
+    cur = ag_emit(cur, ".L" + ldone.str + ":\n")
+    cur = ag_store_int(cur, dest, 3)
+    return ag_temp_release(cur, 1)
+  }
+  let tr = ag_temp_claim(a, 2)
+  let loff = ag_temp_off(tr.a, tr.id)
+  let roff = ag_temp_off(tr.a, tr.id + 1)
+  mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], loff)
+  cur = ag_gen_expr(ctx, cur, n.kids[1], roff)
+  if op == "==" || op == "!=" {
+    cur = ag_lea_slot(cur, "%rdi", loff)
+    cur = ag_lea_slot(cur, "%rsi", roff)
+    if lkind == 11 && cx_find_struct(ctx, ctx.types[lt].name) >= 0 {
+      cur = ag_emit(cur, "    call mou_asm_eq_" + ctx.types[lt].name +
+                    "\n")
+    } else {
+      cur = ag_call(cur, "mou_asm_val_eq_i")
+    }
+    if op == "!=" {
+      cur = ag_emit(cur, "    xorl $1, %eax\n")
+    }
+    cur = ag_emit(cur, "    movl %eax, %r10d\n")
+    cur = ag_store_int(cur, dest, 3)
+  } else {
+    if op == "+" && lkind == 4 {
+      cur = ag_lea_slot(cur, "%rdi", dest)
+      cur = ag_lea_slot(cur, "%rsi", loff)
+      cur = ag_lea_slot(cur, "%rdx", roff)
+      cur = ag_call(cur, "mou_asm_str_concat")
+    } else {
+      if lkind == 4 {
+        cur = ag_emit(cur, "    movq " + ag_disp(loff, 24).str +
+                      "(%rbp), %rdi\n")
+        cur = ag_emit(cur, "    movq " + ag_disp(loff, 32).str +
+                      "(%rbp), %rsi\n")
+        cur = ag_emit(cur, "    movq " + ag_disp(roff, 24).str +
+                      "(%rbp), %rdx\n")
+        cur = ag_emit(cur, "    movq " + ag_disp(roff, 32).str +
+                      "(%rbp), %rcx\n")
+        cur = ag_call(cur, "mou_str_cmp")
+        cur = ag_emit(cur, "    cmpl $0, %eax\n")
+        mut cc = "setge"
+        if op == "<" { cc = "setl" }
+        if op == "<=" { cc = "setle" }
+        if op == ">" { cc = "setg" }
+        cur = ag_emit(cur, "    " + cc + " %al\n")
+        cur = ag_emit(cur, "    movzbl %al, %r10d\n")
+        cur = ag_store_int(cur, dest, 3)
+      } else {
+        if lkind == 2 {
+          cur = ag_emit(cur, "    movsd " + ag_disp(loff, 16).str +
+                        "(%rbp), %xmm0\n")
+          cur = ag_emit(cur, "    movsd " + ag_disp(roff, 16).str +
+                        "(%rbp), %xmm1\n")
+          if op == "+" || op == "-" || op == "*" || op == "/" {
+            mut ins = "divsd"
+            if op == "+" { ins = "addsd" }
+            if op == "-" { ins = "subsd" }
+            if op == "*" { ins = "mulsd" }
+            cur = ag_emit(cur, "    " + ins + " %xmm1, %xmm0\n")
+            cur = ag_zero_slot(cur, dest)
+            cur = ag_emit(cur, "    movl $2, " +
+                          ag_disp(dest, 0).str + "(%rbp)\n")
+            cur = ag_emit(cur, "    movsd %xmm0, " +
+                          ag_disp(dest, 16).str + "(%rbp)\n")
+          } else {
+            let lr1 = ag_new_label(cur)
+            let lr2 = ag_new_label(lr1.a)
+            cur = lr2.a
+            cur = ag_emit(cur, "    ucomisd %xmm1, %xmm0\n")
+            if op == "<" {
+              cur = ag_emit(cur, "    jp .L" + lr1.id.str + "\n")
+              cur = ag_emit(cur, "    jnc .L" + lr1.id.str + "\n")
+            }
+            if op == "<=" {
+              cur = ag_emit(cur, "    jp .L" + lr1.id.str + "\n")
+              cur = ag_emit(cur, "    ja .L" + lr1.id.str + "\n")
+            }
+            if op == ">" {
+              cur = ag_emit(cur, "    jbe .L" + lr1.id.str + "\n")
+            }
+            if op == ">=" {
+              cur = ag_emit(cur, "    jb .L" + lr1.id.str + "\n")
+            }
+            cur = ag_emit(cur, "    movl $1, %r10d\n")
+            cur = ag_emit(cur, "    jmp .L" + lr2.id.str + "\n")
+            cur = ag_emit(cur, ".L" + lr1.id.str + ":\n")
+            cur = ag_emit(cur, "    xorl %r10d, %r10d\n")
+            cur = ag_emit(cur, ".L" + lr2.id.str + ":\n")
+            cur = ag_store_int(cur, dest, 3)
+          }
+        } else {
+          if op == "/" || op == "%" {
+            cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
+                          "(%rbp), %rdi\n")
+            cur = ag_emit(cur, "    movq " + ag_disp(roff, 8).str +
+                          "(%rbp), %rsi\n")
+            if op == "/" {
+              cur = ag_call(cur, "mou_idiv")
+            } else {
+              cur = ag_call(cur, "mou_imod")
+            }
+            cur = ag_emit(cur, "    movq %rax, %r10\n")
+            cur = ag_store_int(cur, dest, 1)
+          } else {
+            if op == "+" || op == "-" || op == "*" {
+              cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
+                            "(%rbp), %rax\n")
+              mut ins = "imulq"
+              if op == "+" { ins = "addq" }
+              if op == "-" { ins = "subq" }
+              cur = ag_emit(cur, "    " + ins + " " +
+                            ag_disp(roff, 8).str + "(%rbp), %rax\n")
+              cur = ag_emit(cur, "    movq %rax, %r10\n")
+              cur = ag_store_int(cur, dest, 1)
+            } else {
+              cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
+                            "(%rbp), %rax\n")
+              cur = ag_emit(cur, "    cmpq " + ag_disp(roff, 8).str +
+                            "(%rbp), %rax\n")
+              mut cc = "setge"
+              if op == "<" { cc = "setl" }
+              if op == "<=" { cc = "setle" }
+              if op == ">" { cc = "setg" }
+              cur = ag_emit(cur, "    " + cc + " %al\n")
+              cur = ag_emit(cur, "    movzbl %al, %r10d\n")
+              cur = ag_store_int(cur, dest, 3)
+            }
+          }
+        }
+      }
+    }
+  }
+  return ag_temp_release(cur, 2)
+}
+
+fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
+  let n = ctx.nodes[node]
+  if n.kind == 17 {
+    mut cur = ag_emit(a, "    movabsq $0x" + cm_int_lit_hex(n.text) +
+                      ", %r10\n")
+    return ag_store_int(cur, dest, 1)
+  }
+  if n.kind == 18 {
+    let fr = ag_intern_float(a, cm_float_bits_hex(n.text))
+    mut cur = ag_emit(fr.a, "    movsd .Lf" + fr.id.str +
+                      "(%rip), %xmm0\n")
+    cur = ag_zero_slot(cur, dest)
+    cur = ag_emit(cur, "    movl $2, " + ag_disp(dest, 0).str +
+                  "(%rbp)\n")
+    return ag_emit(cur, "    movsd %xmm0, " + ag_disp(dest, 16).str +
+                   "(%rbp)\n")
+  }
+  if n.kind == 19 {
+    let sr = ag_intern_str(a, n.text)
+    mut cur = ag_zero_slot(sr.a, dest)
+    cur = ag_emit(cur, "    movl $4, " + ag_disp(dest, 0).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    leaq .Lstr" + sr.id.str +
+                  "(%rip), %rax\n")
+    cur = ag_emit(cur, "    movq %rax, " + ag_disp(dest, 24).str +
+                  "(%rbp)\n")
+    return ag_emit(cur, "    movq $" + n.text.len.str + ", " +
+                   ag_disp(dest, 32).str + "(%rbp)\n")
+  }
+  if n.kind == 20 {
+    mut v = 0
+    if n.text == "true" { v = 1 }
+    mut cur = ag_emit(a, "    movl $" + v.str + ", %r10d\n")
+    return ag_store_int(cur, dest, 3)
+  }
+  if n.kind == 21 {
+    if n.text == "unit" { return ag_zero_slot(a, dest) }
+    return ag_copy_slot(a, dest, ag_slot_off(a, ctx.uid_of[node]))
+  }
+  if n.kind == 28 {
+    if n.kids.len == 0 {
+      mut cur = ag_lea_slot(a, "%rdi", dest)
+      return ag_call(cur, "mou_asm_list_new")
+    }
+    let tr = ag_temp_claim(a, 2 * n.kids.len)
+    mut cur = tr.a
+    mut i = 0
+    while i < n.kids.len {
+      cur = ag_gen_expr(ctx, cur, n.kids[i],
+                        ag_temp_off(cur, tr.id + i))
+      i = i + 1
+    }
+    i = 0
+    while i < n.kids.len {
+      cur = ag_copy_slot(cur,
+        ag_temp_off(cur, tr.id + n.kids.len + (n.kids.len - 1 - i)),
+        ag_temp_off(cur, tr.id + i))
+      i = i + 1
+    }
+    cur = ag_lea_slot(cur, "%rdi", dest)
+    cur = ag_lea_slot(cur, "%rsi",
+                      ag_temp_off(cur, tr.id + 2 * n.kids.len - 1))
+    cur = ag_emit(cur, "    movq $" + n.kids.len.str + ", %rdx\n")
+    cur = ag_call(cur, "mou_asm_list_of")
+    return ag_temp_release(cur, 2 * n.kids.len)
+  }
+  if n.kind == 29 {
+    let si = cx_find_struct(ctx, n.text)
+    mut nfields = 0
+    if si >= 0 { nfields = ctx.structs[si].fnames.len }
+    let tr = ag_temp_claim(a, nfields)
+    mut cur = tr.a
+    if si >= 0 {
+      let s = ctx.structs[si]
+      mut j = 0
+      while j < nfields {
+        mut i = 0
+        while i < n.kids.len {
+          if ctx.nodes[n.kids[i]].text == s.fnames[j] {
+            cur = ag_gen_expr(ctx, cur, ctx.nodes[n.kids[i]].kids[0],
+                              ag_temp_off(cur, tr.id + j))
+          }
+          i = i + 1
+        }
+        j = j + 1
+      }
+    }
+    mut size = 4
+    if nfields > 0 { size = nfields * 128 }
+    cur = ag_emit(cur, "    movq $" + size.str + ", %rdi\n")
+    cur = ag_call(cur, "mou_alloc")
+    cur = ag_emit(cur, "    movq %rax, %r10\n")
+    mut j = 0
+    while j < nfields {
+      cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id + j))
+      cur = ag_emit(cur, "    leaq " + (j * 128).str +
+                    "(%r10), %rdi\n")
+      cur = ag_emit(cur, "    movl $16, %ecx\n")
+      cur = ag_emit(cur, "    rep movsq\n")
+      j = j + 1
+    }
+    cur = ag_zero_slot(cur, dest)
+    cur = ag_emit(cur, "    movl $13, " + ag_disp(dest, 0).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 112).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq $" + size.str + ", " +
+                  ag_disp(dest, 120).str + "(%rbp)\n")
+    return ag_temp_release(cur, nfields)
+  }
+  if n.kind == 25 { return ag_gen_member(ctx, a, node, dest) }
+  if n.kind == 24 { return ag_gen_call(ctx, a, node, dest) }
+  if n.kind == 26 {
+    let bt = ctx.ty_of[n.kids[0]]
+    let tr = ag_temp_claim(a, 2)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                          ag_temp_off(tr.a, tr.id))
+    cur = ag_gen_expr(ctx, cur, n.kids[1],
+                      ag_temp_off(cur, tr.id + 1))
+    cur = ag_lea_slot(cur, "%rdi", dest)
+    cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id))
+    if ctx.types[bt].kind == 8 {
+      cur = ag_lea_slot(cur, "%rdx", ag_temp_off(cur, tr.id + 1))
+      cur = ag_call(cur, "mou_asm_map_get_val")
+    } else {
+      cur = ag_emit(cur, "    movq " +
+        ag_disp(ag_temp_off(cur, tr.id + 1), 8).str + "(%rbp), %rdx\n")
+      cur = ag_call(cur, "mou_asm_list_get_val")
+    }
+    return ag_temp_release(cur, 2)
+  }
+  if n.kind == 27 {
+    let tr = ag_temp_claim(a, 1)
+    let toff = ag_temp_off(tr.a, tr.id)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
+    let lr = ag_new_label(cur)
+    cur = lr.a
+    cur = ag_emit(cur, "    movq " + ag_disp(toff, 112).str +
+                  "(%rbp), %rax\n")
+    cur = ag_emit(cur, "    cmpl $0, 0(%rax)\n")
+    cur = ag_emit(cur, "    jne .L" + lr.id.str + "\n")
+    cur = ag_copy_slot(cur, cur.result_off, toff)
+    cur = ag_emit(cur, "    jmp .L" + cur.epi_label.str + "\n")
+    cur = ag_emit(cur, ".L" + lr.id.str + ":\n")
+    cur = ag_emit(cur, "    leaq 8(%rax), %rsi\n")
+    cur = ag_lea_slot(cur, "%rdi", dest)
+    cur = ag_emit(cur, "    movl $16, %ecx\n")
+    cur = ag_emit(cur, "    rep movsq\n")
+    return ag_temp_release(cur, 1)
+  }
+  if n.kind == 23 {
+    let tr = ag_temp_claim(a, 1)
+    let toff = ag_temp_off(tr.a, tr.id)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
+    if n.text == "!" {
+      cur = ag_emit(cur, "    cmpq $0, " + ag_disp(toff, 8).str +
+                    "(%rbp)\n")
+      cur = ag_emit(cur, "    sete %al\n")
+      cur = ag_emit(cur, "    movzbl %al, %r10d\n")
+      cur = ag_store_int(cur, dest, 3)
+    } else {
+      if ctx.types[ctx.ty_of[n.kids[0]]].kind == 2 {
+        cur = ag_emit(cur, "    movsd " + ag_disp(toff, 16).str +
+                      "(%rbp), %xmm0\n")
+        let fr = ag_intern_float(cur, "8000000000000000")
+        cur = ag_emit(fr.a, "    xorpd .Lf" + fr.id.str +
+                      "(%rip), %xmm0\n")
+        cur = ag_zero_slot(cur, dest)
+        cur = ag_emit(cur, "    movl $2, " + ag_disp(dest, 0).str +
+                      "(%rbp)\n")
+        cur = ag_emit(cur, "    movsd %xmm0, " +
+                      ag_disp(dest, 16).str + "(%rbp)\n")
+      } else {
+        cur = ag_emit(cur, "    movq " + ag_disp(toff, 8).str +
+                      "(%rbp), %rax\n")
+        cur = ag_emit(cur, "    negq %rax\n")
+        cur = ag_emit(cur, "    movq %rax, %r10\n")
+        cur = ag_store_int(cur, dest, 1)
+      }
+    }
+    return ag_temp_release(cur, 1)
+  }
+  if n.kind == 22 { return ag_gen_binary(ctx, a, node, dest) }
+  return ag_zero_slot(a, dest)
+}
+
+fn ag_contract_check(ctx: Ctx, a: AS, node: Int, kind: Str) -> AS {
+  let n = ctx.nodes[node]
+  let tr = ag_temp_claim(a, 1)
+  mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                        ag_temp_off(tr.a, tr.id))
+  let lr = ag_new_label(cur)
+  cur = lr.a
+  cur = ag_emit(cur, "    cmpq $0, " +
+    ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
+  cur = ag_emit(cur, "    jne .L" + lr.id.str + "\n")
+  cur = ag_contract_panic(ctx, cur, kind, node)
+  cur = ag_emit(cur, ".L" + lr.id.str + ":\n")
+  return ag_temp_release(cur, 1)
+}
+
+fn ag_collect_locals(ctx: Ctx, node: Int, uids: List<Int>)
+  -> List<Int> {
+  let n = ctx.nodes[node]
+  mut cur = uids
+  if n.kind == 9 {
+    cur = list.push(cur, ctx.uid_of[node])
+  }
+  mut i = 0
+  while i < n.kids.len {
+    cur = ag_collect_locals(ctx, n.kids[i], cur)
+    i = i + 1
+  }
+  return cur
+}
+fn ag_collect_aux(ctx: Ctx, a: AS, node: Int) -> AS {
+  let n = ctx.nodes[node]
+  mut cur = a
+  if n.kind == 12 && ctx.aux_of[node] != 0 {
+    cur = ag_with_slots(cur, list.push(cur.slots,
+      Slot { uid: ctx.aux_of[node], off: cur.result_off }))
+  }
+  mut i = 0
+  while i < n.kids.len {
+    cur = ag_collect_aux(ctx, cur, n.kids[i])
+    i = i + 1
+  }
+  return cur
+}
+
+fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
+  let n = ctx.nodes[node]
+  if n.kind == 9 {
+    mut idx = 0
+    if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 21 &&
+       ctx.nodes[n.kids[idx]].has_text == 1 &&
+       ctx.nodes[n.kids[idx]].text == "mut" {
+      idx = idx + 1
+    }
+    if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 8 {
+      idx = idx + 1
+    }
+    return ag_gen_expr(ctx, a, n.kids[idx],
+                       ag_slot_off(a, ctx.uid_of[node]))
+  }
+  if n.kind == 10 {
+    mut cur = a
+    if n.kids.len > 0 {
+      cur = ag_gen_expr(ctx, cur, n.kids[0], cur.result_off)
+    } else {
+      cur = ag_zero_slot(cur, cur.result_off)
+    }
+    return ag_emit(cur, "    jmp .L" + cur.epi_label.str + "\n")
+  }
+  if n.kind == 11 || n.kind == 12 {
+    mut site_idx = -1
+    if n.kind == 12 { site_idx = df_find(a.sites, node) }
+    if site_idx >= 0 {
+      let site = a.sites[site_idx]
+      let caps_list = df_captures(ctx, n.kids[0], ctx.aux_of[node])
+      mut nc = caps_list.len
+      if nc == 0 { nc = 1 }
+      mut cur = ag_emit(a, "    movq $" + (nc * 128).str +
+                        ", %rdi\n")
+      cur = ag_call(cur, "mou_alloc")
+      cur = ag_emit(cur, "    movq %rax, %r10\n")
+      mut j = 0
+      while j < caps_list.len {
+        cur = ag_lea_slot(cur, "%rsi",
+                          ag_slot_off(cur, ctx.uid_of[caps_list[j]]))
+        cur = ag_emit(cur, "    leaq " + (j * 128).str +
+                      "(%r10), %rdi\n")
+        cur = ag_emit(cur, "    movl $16, %ecx\n")
+        cur = ag_emit(cur, "    rep movsq\n")
+        j = j + 1
+      }
+      cur = ag_emit(cur, "    leaq mou_asm_deferred_" +
+        ctx.fns[site.fnidx].name + "_" + site.index.str +
+        "(%rip), %rdi\n")
+      cur = ag_emit(cur, "    movq %r10, %rsi\n")
+      let r1 = ag_intern_str(cur, ctx.fns[cur.gen_fn].name)
+      cur = ag_emit(r1.a, "    leaq .Lstr" + r1.id.str +
+                    "(%rip), %rdx\n")
+      let r2 = ag_intern_str(cur, "ensure")
+      cur = ag_emit(r2.a, "    leaq .Lstr" + r2.id.str +
+                    "(%rip), %rcx\n")
+      cur = ag_emit(cur, "    movl $" + n.line.str + ", %r8d\n")
+      cur = ag_emit(cur, "    movl $" + n.col.str + ", %r9d\n")
+      cur = ag_emit(cur, "    pushq $0\n")
+      let r3 = ag_intern_str(cur, n.file)
+      cur = ag_emit(r3.a, "    leaq .Lstr" + r3.id.str +
+                    "(%rip), %rax\n")
+      cur = ag_emit(cur, "    pushq %rax\n")
+      cur = ag_call(cur, "mou_deferred_push")
+      return ag_emit(cur, "    addq $16, %rsp\n")
+    }
+    mut kind = "ensure"
+    if n.kind == 11 { kind = "require" }
+    return ag_contract_check(ctx, a, node, kind)
+  }
+  if n.kind == 13 {
+    let lr1 = ag_new_label(a)
+    let lr2 = ag_new_label(lr1.a)
+    let tr = ag_temp_claim(lr2.a, 1)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                          ag_temp_off(tr.a, tr.id))
+    cur = ag_emit(cur, "    cmpq $0, " +
+      ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
+    cur = ag_temp_release(cur, 1)
+    cur = ag_emit(cur, "    je .L" + lr1.id.str + "\n")
+    let thennode = ctx.nodes[n.kids[1]]
+    mut i = 0
+    while i < thennode.kids.len {
+      cur = ag_gen_stmt(ctx, cur, thennode.kids[i])
+      i = i + 1
+    }
+    cur = ag_emit(cur, "    jmp .L" + lr2.id.str + "\n")
+    cur = ag_emit(cur, ".L" + lr1.id.str + ":\n")
+    if n.kids.len > 2 {
+      let elsenode = ctx.nodes[n.kids[2]]
+      i = 0
+      while i < elsenode.kids.len {
+        cur = ag_gen_stmt(ctx, cur, elsenode.kids[i])
+        i = i + 1
+      }
+    }
+    return ag_emit(cur, ".L" + lr2.id.str + ":\n")
+  }
+  if n.kind == 14 {
+    let lr1 = ag_new_label(a)
+    let lr2 = ag_new_label(lr1.a)
+    mut cur = ag_emit(lr2.a, ".L" + lr1.id.str + ":\n")
+    let tr = ag_temp_claim(cur, 1)
+    cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                      ag_temp_off(tr.a, tr.id))
+    cur = ag_emit(cur, "    cmpq $0, " +
+      ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
+    cur = ag_temp_release(cur, 1)
+    cur = ag_emit(cur, "    je .L" + lr2.id.str + "\n")
+    cur = ag_call(cur, "mou_budget_checkpoint")
+    let bodynode = ctx.nodes[n.kids[1]]
+    mut i = 0
+    while i < bodynode.kids.len {
+      cur = ag_gen_stmt(ctx, cur, bodynode.kids[i])
+      i = i + 1
+    }
+    cur = ag_emit(cur, "    jmp .L" + lr1.id.str + "\n")
+    return ag_emit(cur, ".L" + lr2.id.str + ":\n")
+  }
+  if n.kind == 15 {
+    return ag_gen_expr(ctx, a, n.kids[1],
+                       ag_slot_off(a, ctx.uid_of[n.kids[0]]))
+  }
+  if n.kind == 16 {
+    if n.has_text == 1 && n.text == "block" {
+      mut cur = a
+      mut i = 0
+      while i < n.kids.len {
+        cur = ag_gen_stmt(ctx, cur, n.kids[i])
+        i = i + 1
+      }
+      return cur
+    }
+    let tr = ag_temp_claim(a, 1)
+    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
+                          ag_temp_off(tr.a, tr.id))
+    return ag_temp_release(cur, 1)
+  }
+  return a
+}
+
+fn ag_align16(x: Int) -> Int {
+  mut r = x % 16
+  if r == 0 { return x }
+  return x + (16 - r)
+}
+
+fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
+  let f = ctx.fns[fnidx]
+  let puids = cg_param_uids(ctx, fnidx)
+  mut cur = ag_with_gen_fn(a, fnidx)
+  cur = ag_with_slots(cur, [])
+  cur = ag_with_temp_top(cur, 0)
+  cur = ag_with_temp_max(cur, 0)
+  let lr = ag_new_label(cur)
+  cur = ag_with_epi_label(lr.a, lr.id)
+  mut cursor = 8
+  let out_off = cursor
+  mut argptr_off: List<Int> = []
+  mut j = 0
+  while j < f.pnames.len {
+    cursor = cursor + 8
+    argptr_off = list.push(argptr_off, cursor)
+    j = j + 1
+  }
+  cursor = cursor + 8
+  let mark_off = cursor
+  cursor = ag_align16(cursor)
+  cursor = cursor + 128
+  cur = ag_with_result_off(cur, cursor)
+  mut param_off: List<Int> = []
+  j = 0
+  while j < f.pnames.len {
+    cursor = cursor + 128
+    param_off = list.push(param_off, cursor)
+    cur = ag_with_slots(cur, list.push(cur.slots,
+      Slot { uid: puids[j], off: cursor }))
+    j = j + 1
+  }
+  let fnnode = ctx.nodes[f.node]
+  mut body = -1
+  j = 0
+  while j < fnnode.kids.len {
+    if ctx.nodes[fnnode.kids[j]].kind == 16 {
+      body = fnnode.kids[j]
+    }
+    j = j + 1
+  }
+  mut local_uids: List<Int> = []
+  if body >= 0 { local_uids = ag_collect_locals(ctx, body, []) }
+  j = 0
+  while j < local_uids.len {
+    cursor = cursor + 128
+    cur = ag_with_slots(cur, list.push(cur.slots,
+      Slot { uid: local_uids[j], off: cursor }))
+    j = j + 1
+  }
+  j = 0
+  while j < fnnode.kids.len {
+    let k = ctx.nodes[fnnode.kids[j]]
+    if k.kind == 12 && ctx.aux_of[fnnode.kids[j]] != 0 {
+      cur = ag_with_slots(cur, list.push(cur.slots,
+        Slot { uid: ctx.aux_of[fnnode.kids[j]],
+               off: cur.result_off }))
+    }
+    j = j + 1
+  }
+  if body >= 0 { cur = ag_collect_aux(ctx, cur, body) }
+  cursor = ag_align16(cursor)
+  cur = ag_with_temp_cursor(cur, cursor)
+  // body into a fresh chunk list first (frame size needs temp_max)
+  let saved = cur.chunks
+  cur = ag_with_chunks(cur, [])
+  let r1 = ag_intern_str(cur, f.name)
+  cur = ag_emit(r1.a, "    leaq .Lstr" + r1.id.str +
+                "(%rip), %rdi\n")
+  cur = ag_call(cur, "mou_depth_enter")
+  mut nlimits = 0
+  j = 0
+  while j < f.effs.len {
+    if f.limits[j] >= 0 {
+      nlimits = nlimits + 1
+      let ra = ag_intern_str(cur, f.name)
+      cur = ag_emit(ra.a, "    leaq .Lstr" + ra.id.str +
+                    "(%rip), %rdi\n")
+      let rb = ag_intern_str(cur, f.effs[j])
+      cur = ag_emit(rb.a, "    leaq .Lstr" + rb.id.str +
+                    "(%rip), %rsi\n")
+      cur = ag_emit(cur, "    movabsq $" + f.limits[j].str +
+                    ", %rdx\n")
+      cur = ag_call(cur, "mou_limit_push")
+    }
+    j = j + 1
+  }
+  cur = ag_call(cur, "mou_deferred_mark")
+  cur = ag_emit(cur, "    movl %eax, " + (0 - mark_off).str +
+                "(%rbp)\n")
+  j = 0
+  while j < fnnode.kids.len {
+    if ctx.nodes[fnnode.kids[j]].kind == 11 {
+      cur = ag_contract_check(ctx, cur, fnnode.kids[j], "requires")
+    }
+    j = j + 1
+  }
+  if body >= 0 {
+    let bodynode = ctx.nodes[body]
+    j = 0
+    while j < bodynode.kids.len {
+      cur = ag_gen_stmt(ctx, cur, bodynode.kids[j])
+      j = j + 1
+    }
+  }
+  cur = ag_emit(cur, "    jmp .L" + cur.epi_label.str + "\n")
+  cur = ag_emit(cur, ".L" + cur.epi_label.str + ":\n")
+  cur = ag_emit(cur, "    movl " + (0 - mark_off).str +
+                "(%rbp), %edi\n")
+  cur = ag_lea_slot(cur, "%rsi", cur.result_off)
+  cur = ag_call(cur, "mou_asm_deferred_run")
+  j = 0
+  while j < fnnode.kids.len {
+    if ctx.nodes[fnnode.kids[j]].kind == 12 {
+      cur = ag_contract_check(ctx, cur, fnnode.kids[j], "ensures")
+    }
+    j = j + 1
+  }
+  if nlimits > 0 {
+    cur = ag_emit(cur, "    movl $" + nlimits.str + ", %edi\n")
+    cur = ag_call(cur, "mou_limit_pop")
+  }
+  cur = ag_call(cur, "mou_depth_exit")
+  cur = ag_lea_slot(cur, "%rsi", cur.result_off)
+  cur = ag_emit(cur, "    movq " + (0 - out_off).str +
+                "(%rbp), %rdi\n")
+  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    rep movsq\n")
+  let body_chunks = cur.chunks
+  cur = ag_with_chunks(cur, saved)
+  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 128)
+  mut sym = "mou_fn_" + f.name
+  if f.name == "main" { sym = "mou_user_main" }
+  cur = ag_emit(cur, "    .globl " + sym + "\n")
+  cur = ag_emit(cur, "    .type " + sym + ", @function\n")
+  cur = ag_emit(cur, sym + ":\n")
+  cur = ag_emit(cur, "    pushq %rbp\n")
+  cur = ag_emit(cur, "    movq %rsp, %rbp\n")
+  if frame > 0 {
+    cur = ag_emit(cur, "    subq $" + frame.str + ", %rsp\n")
+  }
+  cur = ag_emit(cur, "    movq %rdi, " + (0 - out_off).str +
+                "(%rbp)\n")
+  let argregs = ["%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+  j = 0
+  while j < f.pnames.len && j < 5 {
+    cur = ag_emit(cur, "    movq " + argregs[j] + ", " +
+                  (0 - argptr_off[j]).str + "(%rbp)\n")
+    j = j + 1
+  }
+  j = 5
+  while j < f.pnames.len {
+    cur = ag_emit(cur, "    movq " + (16 + (j - 5) * 8).str +
+                  "(%rbp), %rax\n")
+    cur = ag_emit(cur, "    movq %rax, " + (0 - argptr_off[j]).str +
+                  "(%rbp)\n")
+    j = j + 1
+  }
+  j = 0
+  while j < f.pnames.len {
+    cur = ag_emit(cur, "    movq " + (0 - argptr_off[j]).str +
+                  "(%rbp), %rsi\n")
+    cur = ag_lea_slot(cur, "%rdi", param_off[j])
+    cur = ag_emit(cur, "    movl $16, %ecx\n")
+    cur = ag_emit(cur, "    rep movsq\n")
+    j = j + 1
+  }
+  cur = ag_zero_slot(cur, cur.result_off)
+  j = 0
+  while j < body_chunks.len {
+    cur = ag_emit(cur, body_chunks[j])
+    j = j + 1
+  }
+  cur = ag_emit(cur, "    leave\n")
+  cur = ag_emit(cur, "    ret\n")
+  cur = ag_emit(cur, "    .size " + sym + ", .-" + sym + "\n\n")
+  return ag_with_gen_fn(cur, -1)
+}
+
+fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
+  let site = a.sites[site_idx]
+  let n = ctx.nodes[site.node]
+  let caps_list = df_captures(ctx, n.kids[0], ctx.aux_of[site.node])
+  mut cur = ag_with_gen_fn(a, site.fnidx)
+  cur = ag_with_slots(cur, [])
+  cur = ag_with_temp_top(cur, 0)
+  cur = ag_with_temp_max(cur, 0)
+  cur = ag_with_epi_label(cur, -1)
+  mut cursor = 8
+  let caps_off = cursor
+  cursor = ag_align16(cursor)
+  cursor = cursor + 128
+  cur = ag_with_result_off(cur, cursor)
+  cur = ag_with_slots(cur, list.push(cur.slots,
+    Slot { uid: ctx.aux_of[site.node], off: cursor }))
+  mut cap_off: List<Int> = []
+  mut j = 0
+  while j < caps_list.len {
+    cursor = cursor + 128
+    cap_off = list.push(cap_off, cursor)
+    cur = ag_with_slots(cur, list.push(cur.slots,
+      Slot { uid: ctx.uid_of[caps_list[j]], off: cursor }))
+    j = j + 1
+  }
+  cursor = ag_align16(cursor)
+  cur = ag_with_temp_cursor(cur, cursor)
+  let saved = cur.chunks
+  cur = ag_with_chunks(cur, [])
+  let tr = ag_temp_claim(cur, 1)
+  cur = ag_gen_expr(ctx, tr.a, n.kids[0], ag_temp_off(tr.a, tr.id))
+  cur = ag_emit(cur, "    movq " +
+    ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp), %rax\n")
+  cur = ag_temp_release(cur, 1)
+  let body_chunks = cur.chunks
+  cur = ag_with_chunks(cur, saved)
+  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 128)
+  let sym = "mou_asm_deferred_" + ctx.fns[site.fnidx].name + "_" +
+    site.index.str
+  cur = ag_emit(cur, "    .type " + sym + ", @function\n")
+  cur = ag_emit(cur, sym + ":\n")
+  cur = ag_emit(cur, "    pushq %rbp\n")
+  cur = ag_emit(cur, "    movq %rsp, %rbp\n")
+  if frame > 0 {
+    cur = ag_emit(cur, "    subq $" + frame.str + ", %rsp\n")
+  }
+  cur = ag_emit(cur, "    movq %rdi, " + (0 - caps_off).str +
+                "(%rbp)\n")
+  cur = ag_emit(cur, "    leaq 16(%rbp), %rsi\n")
+  cur = ag_lea_slot(cur, "%rdi", cur.result_off)
+  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    rep movsq\n")
+  j = 0
+  while j < caps_list.len {
+    cur = ag_emit(cur, "    movq " + (0 - caps_off).str +
+                  "(%rbp), %rax\n")
+    cur = ag_emit(cur, "    leaq " + (j * 128).str +
+                  "(%rax), %rsi\n")
+    cur = ag_lea_slot(cur, "%rdi", cap_off[j])
+    cur = ag_emit(cur, "    movl $16, %ecx\n")
+    cur = ag_emit(cur, "    rep movsq\n")
+    j = j + 1
+  }
+  j = 0
+  while j < body_chunks.len {
+    cur = ag_emit(cur, body_chunks[j])
+    j = j + 1
+  }
+  cur = ag_emit(cur, "    leave\n")
+  cur = ag_emit(cur, "    ret\n")
+  cur = ag_emit(cur, "    .size " + sym + ", .-" + sym + "\n\n")
+  return ag_with_gen_fn(cur, -1)
+}
+
+fn ag_gen_struct_eq(ctx: Ctx, a: AS, sidx: Int) -> AS {
+  let s = ctx.structs[sidx]
+  let lr = ag_new_label(a)
+  mut cur = lr.a
+  cur = ag_emit(cur, "    .type mou_asm_eq_" + s.name +
+                ", @function\n")
+  cur = ag_emit(cur, "mou_asm_eq_" + s.name + ":\n")
+  cur = ag_emit(cur, "    pushq %rbp\n")
+  cur = ag_emit(cur, "    movq %rsp, %rbp\n")
+  cur = ag_emit(cur, "    subq $16, %rsp\n")
+  cur = ag_emit(cur, "    movq 112(%rdi), %rax\n")
+  cur = ag_emit(cur, "    movq %rax, -8(%rbp)\n")
+  cur = ag_emit(cur, "    movq 112(%rsi), %rax\n")
+  cur = ag_emit(cur, "    movq %rax, -16(%rbp)\n")
+  mut j = 0
+  while j < s.fnames.len {
+    let ft = ctx.types[s.ftypes[j]]
+    let foff = j * 128
+    if ft.kind == 4 || ft.kind == 5 {
+      cur = ag_emit(cur, "    movq -8(%rbp), %rax\n")
+      cur = ag_emit(cur, "    movq " + (foff + 24).str +
+                    "(%rax), %rdi\n")
+      cur = ag_emit(cur, "    movq " + (foff + 32).str +
+                    "(%rax), %rsi\n")
+      cur = ag_emit(cur, "    movq -16(%rbp), %rax\n")
+      cur = ag_emit(cur, "    movq " + (foff + 24).str +
+                    "(%rax), %rdx\n")
+      cur = ag_emit(cur, "    movq " + (foff + 32).str +
+                    "(%rax), %rcx\n")
+      cur = ag_call(cur, "mou_str_eq")
+    } else {
+      cur = ag_emit(cur, "    movq -8(%rbp), %rax\n")
+      cur = ag_emit(cur, "    leaq " + foff.str + "(%rax), %rdi\n")
+      cur = ag_emit(cur, "    movq -16(%rbp), %rax\n")
+      cur = ag_emit(cur, "    leaq " + foff.str + "(%rax), %rsi\n")
+      if ft.kind == 11 && cx_find_struct(ctx, ft.name) >= 0 {
+        cur = ag_emit(cur, "    call mou_asm_eq_" + ft.name + "\n")
+      } else {
+        cur = ag_call(cur, "mou_asm_val_eq_i")
+      }
+    }
+    cur = ag_emit(cur, "    testl %eax, %eax\n")
+    cur = ag_emit(cur, "    je .L" + lr.id.str + "\n")
+    j = j + 1
+  }
+  cur = ag_emit(cur, "    movl $1, %eax\n")
+  cur = ag_emit(cur, "    leave\n")
+  cur = ag_emit(cur, "    ret\n")
+  cur = ag_emit(cur, ".L" + lr.id.str + ":\n")
+  cur = ag_emit(cur, "    xorl %eax, %eax\n")
+  cur = ag_emit(cur, "    leave\n")
+  cur = ag_emit(cur, "    ret\n")
+  return ag_emit(cur, "    .size mou_asm_eq_" + s.name +
+                 ", .-mou_asm_eq_" + s.name + "\n\n")
+}
+
+fn ag_gen_entry(ctx: Ctx, a: AS, main_idx: Int) -> AS {
+  mut cur = ag_emit(a, "    .globl main\n")
+  cur = ag_emit(cur, "    .type main, @function\n")
+  cur = ag_emit(cur, "main:\n")
+  cur = ag_emit(cur, "    pushq %rbp\n")
+  cur = ag_emit(cur, "    movq %rsp, %rbp\n")
+  cur = ag_emit(cur, "    subq $288, %rsp\n")
+  cur = ag_emit(cur, "    movl %edi, -264(%rbp)\n")
+  cur = ag_emit(cur, "    movq %rsi, -272(%rbp)\n")
+  cur = ag_emit(cur, "    movabsq $" + ctx.budget_cpu.str +
+                ", %rdi\n")
+  cur = ag_emit(cur, "    movabsq $" + ctx.budget_mem.str +
+                ", %rsi\n")
+  cur = ag_emit(cur, "    movabsq $" + ctx.budget_net.str +
+                ", %rdx\n")
+  cur = ag_call(cur, "mou_budget_init")
+  cur = ag_emit(cur, "    movl -264(%rbp), %edi\n")
+  cur = ag_emit(cur, "    movq -272(%rbp), %rsi\n")
+  cur = ag_call(cur, "mou_args_init")
+  if ctx.fns[main_idx].pnames.len == 1 {
+    mut size = 4
+    if ctx.capstab.len > 0 { size = ctx.capstab.len * 16 }
+    cur = ag_emit(cur, "    movq $" + size.str + ", %rdi\n")
+    cur = ag_call(cur, "mou_alloc")
+    cur = ag_emit(cur, "    movq %rax, %r10\n")
+    mut i = 0
+    while i < ctx.capstab.len {
+      let r1 = ag_intern_str(cur, ctx.capstab[i].kind)
+      cur = ag_emit(r1.a, "    leaq .Lstr" + r1.id.str +
+                    "(%rip), %rax\n")
+      cur = ag_emit(cur, "    movq %rax, " + (i * 16).str +
+                    "(%r10)\n")
+      let r2 = ag_intern_str(cur, ctx.capstab[i].scope)
+      cur = ag_emit(r2.a, "    leaq .Lstr" + r2.id.str +
+                    "(%rip), %rax\n")
+      cur = ag_emit(cur, "    movq %rax, " + (i * 16 + 8).str +
+                    "(%r10)\n")
+      i = i + 1
+    }
+    cur = ag_zero_slot(cur, 256)
+    cur = ag_emit(cur, "    movl $14, " + ag_disp(256, 0).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(256, 112).str +
+                  "(%rbp)\n")
+    cur = ag_emit(cur, "    movq $" + size.str + ", " +
+                  ag_disp(256, 120).str + "(%rbp)\n")
+  }
+  cur = ag_lea_slot(cur, "%rdi", 128)
+  if ctx.fns[main_idx].pnames.len == 1 {
+    cur = ag_lea_slot(cur, "%rsi", 256)
+  }
+  cur = ag_call(cur, "mou_user_main")
+  if ctx.types[ctx.fns[main_idx].ret].kind == 10 {
+    cur = ag_lea_slot(cur, "%rdi", 128)
+    cur = ag_call(cur, "mou_asm_main_result")
+  } else {
+    cur = ag_emit(cur, "    xorl %eax, %eax\n")
+  }
+  cur = ag_emit(cur, "    leave\n")
+  cur = ag_emit(cur, "    ret\n")
+  return ag_emit(cur, "    .size main, .-main\n\n")
+}
+
+fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
+              cur_file: Str) -> Str
+  effects [io.write, sys]
+  requires true
+{
+  let main_idx = vm_validate(caps, ctx, srcpath, cur_file)
+  mut cur = AS { chunks: [], label: 0, strs: [], floats: [],
+                 slots: [], result_off: 0, epi_label: 0,
+                 temp_cursor: 0, temp_top: 0, temp_max: 0,
+                 gen_fn: -1, sites: df_collect(caps, ctx, cur_file) }
+  cur = ag_emit(cur,
+    "# generated by mouc (x86-64 asm backend); do not edit\n")
+  cur = ag_emit(cur, "    .text\n")
+  mut i = 0
+  while i < ctx.fns.len {
+    cur = ag_gen_fn(ctx, cur, i)
+    i = i + 1
+  }
+  i = 0
+  while i < cur.sites.len {
+    cur = ag_gen_deferred(ctx, cur, i)
+    i = i + 1
+  }
+  i = 0
+  while i < ctx.structs.len {
+    cur = ag_gen_struct_eq(ctx, cur, i)
+    i = i + 1
+  }
+  cur = ag_gen_entry(ctx, cur, main_idx)
+  cur = ag_emit(cur, "    .section .rodata\n")
+  i = 0
+  while i < cur.strs.len {
+    cur = ag_emit(cur, ".Lstr" + i.str + ":\n")
+    let s = cur.strs[i]
+    let len = s.len
+    mut j = 0
+    while j <= len {
+      mut line = "    .byte "
+      mut k = j
+      while k < j + 16 && k <= len {
+        if k > j { line = line + "," }
+        mut byte = 0
+        if k < len { byte = str.byte_at(s, k) }
+        line = line + byte.str
+        k = k + 1
+      }
+      cur = ag_emit(cur, line + "\n")
+      j = j + 16
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < cur.floats.len {
+    cur = ag_emit(cur, "    .align 16\n")
+    cur = ag_emit(cur, ".Lf" + i.str + ":\n")
+    cur = ag_emit(cur, "    .quad 0x" + cur.floats[i] + "\n")
+    i = i + 1
+  }
+  cur = ag_emit(cur,
+    "    .section .note.GNU-stack,\"\",@progbits\n")
+  return cm_join(cur.chunks)
+}
