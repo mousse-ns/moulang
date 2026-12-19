@@ -1,0 +1,8 @@
+fn f(x: Int) -> Int {
+  mut total: Int = x
+  if total > 0 {
+    let total = 10
+    return total
+  }
+  return total
+}

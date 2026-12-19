@@ -1,10 +1,16 @@
-/* Moulang compiler M0: lexer + recursive-descent parser + AST dump.
+/* Moulang compiler: lexer + parser + sema + C codegen (M2).
+   Modes: mouc file.mou (AST dump) | mouc build file.mou [-o prog].
    Diagnostics are single-line JSON on stderr with stable codes. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <limits.h>
 
 /* ---------- diagnostics ---------- */
 static void json_escape(const char *s) {
@@ -25,11 +31,11 @@ static _Noreturn void diag(const char *code, int line, int col,
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
-  fprintf(stderr, "\",\"line\":%d,\"col\":%d,\"message\":\"", line, col);
+  fprintf(stderr, "\",\"level\":\"error\",\"line\":%d,\"col\":%d,\"message\":\"", line, col);
   json_escape(msg);
   fputs("\",\"expected\":\"", stderr); json_escape(expected ? expected : "");
   fputs("\",\"fix_hint\":\"", stderr); json_escape(fix ? fix : "");
-  fputs("\",\"retry\":false}\n", stderr);
+  fputs("\",\"candidates\":[],\"retry\":false}\n", stderr);
   exit(1);
 }
 
@@ -113,7 +119,9 @@ static void lex(const char *src) {
     }
     if (c == '"') {
       p++; col++;
-      char buf[4096]; int n = 0;
+      size_t bufcap = 256; int n = 0;
+      char *buf = malloc(bufcap);
+      if (!buf) exit(2);
       while (*p && *p != '"') {
         if (*p == '\n')
           diag("E_LEX_002", line, scol, "closing quote on same line",
@@ -127,13 +135,21 @@ static void lex(const char *src) {
             case 'r': ch = '\r'; break;
             case '"': ch = '"'; break;
             case '\\': ch = '\\'; break;
-            case '0': ch = '\0'; break;
+            case '0':
+              diag("E_LEX_004", line, col, "no embedded NUL in Str",
+                   "Str cannot contain NUL bytes; use Bytes or split the string",
+                   "\\0 escape is not supported in Str literals");
             default:
-              diag("E_LEX_003", line, col, "one of \\n \\t \\r \\\" \\\\ \\0",
+              diag("E_LEX_003", line, col, "one of \\n \\t \\r \\\" \\\\",
                    "use a supported escape sequence", "unknown escape '\\%c'", *p ? *p : '?');
           }
         }
-        if (n < (int)sizeof buf - 1) buf[n++] = ch;
+        if ((size_t)n + 2 > bufcap) {
+          bufcap *= 2;
+          buf = realloc(buf, bufcap);
+          if (!buf) exit(2);
+        }
+        buf[n++] = ch;
         p++; col++;
       }
       if (!*p)
@@ -142,6 +158,7 @@ static void lex(const char *src) {
       p++; col++;
       buf[n] = 0;
       push_token(T_STR, arena_strndup(buf, n), line, scol);
+      free(buf);
       continue;
     }
     /* punctuation, longest match first */
@@ -180,11 +197,14 @@ typedef enum {
 } NodeKind;
 
 typedef struct Node Node;
+typedef struct Type Type;
 struct Node {
   NodeKind kind;
   char *text;          /* name / literal / operator */
   int line, col;
   Node **kids; int nkids, capkids;
+  Type *ty;            /* sema backfill: expression type (M2 codegen) */
+  int uid;             /* sema backfill: unique variable id for codegen */
 };
 static Node *node(NodeKind k, const char *text, Token *tok) {
   Node *n = arena_alloc(sizeof(Node));
@@ -241,7 +261,6 @@ static Token *expect_name(const char *fix) {
 
 static Node *parse_expr(void);
 static Node *parse_block(void);
-static int no_struct_lit; /* set while parsing signature contracts */
 
 static Node *parse_type(void) {
   Token *name = expect(T_IDENT, "write a type name like Int, Str, Result<Int, Err>");
@@ -297,6 +316,10 @@ static Node *parse_program_decl(void) {
 static Node *parse_struct_decl(void) {
   Token *kw = advance(); /* struct */
   Token *name = expect(T_IDENT, "name the struct");
+  if (!isupper((unsigned char)name->text[0]))
+    diag("E_PARSE_001", name->line, name->col, "capitalized struct name",
+         "struct names start with an uppercase letter, e.g. Point",
+         "struct name '%s' must start with an uppercase letter", name->text);
   Node *n = node(N_STRUCT, name->text, kw);
   expect(T_LBRACE, "open the struct body with '{'");
   if (!check(T_RBRACE)) {
@@ -362,9 +385,7 @@ static Node *parse_fn(void) {
   while (check(T_REQUIRES) || check(T_ENSURES)) {
     Token *ct = advance();
     Node *c = node(ct->kind == T_REQUIRES ? N_REQUIRE : N_ENSURE, "sig", ct);
-    no_struct_lit = 1;
     add(c, parse_expr());
-    no_struct_lit = 0;
     add(n, c);
   }
   add(n, parse_block());
@@ -462,7 +483,9 @@ static Node *parse_primary(void) {
   }
   if (check(T_IDENT) || check(T_CAPS) || check(T_BUDGET)) {
     advance();
-    if (check(T_LBRACE) && !no_struct_lit) { /* struct literal Name { field: value, ... } */
+    if (check(T_LBRACE) && isupper((unsigned char)t->text[0])) {
+      /* struct literal Name { field: value, ... }; capitalized names only,
+         so `if x { }` / `ensures ok { }` stay unambiguous */
       advance();
       Node *n = node(N_STRUCT_LIT, t->text, t);
       parse_fields(n);
@@ -648,7 +671,6 @@ static const char *intern(const char *s) {
 /* types */
 typedef enum { TY_UNKNOWN, TY_INT, TY_FLOAT, TY_BOOL, TY_STR, TY_BYTES,
                TY_UNIT, TY_LIST, TY_MAP, TY_OPTION, TY_RESULT, TY_NAMED } TyKind;
-typedef struct Type Type;
 struct Type { TyKind kind; const char *name; Type *a, *b; };
 static Type ty_unknown = {TY_UNKNOWN, "?", NULL, NULL};
 static Type ty_int = {TY_INT, "Int", NULL, NULL};
@@ -686,16 +708,17 @@ static int is_numeric(Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT
 /* declaration tables */
 typedef struct {
   const char *name; Node *node;
-  const char **pnames; Type **ptypes; int nparams;
+  const char **pnames; Type **ptypes; int *puids; int nparams;
   Type *ret;
-  const char *effects[16]; int neffects;
+  const char **effects; int neffects, capeffects;
   int has_contract;
 } FnInfo;
 typedef struct {
   const char *name; Node *node;
   const char **fnames; Type **ftypes; int nfields;
 } StructInfo;
-typedef struct { const char *name; Type *type; const char *effect; } CapInfo;
+typedef struct { const char *name; Type *type; const char *effect; const char *scope; } CapInfo;
+static long long budget_cpu_ms, budget_mem_mb, budget_net_bytes;
 
 static FnInfo *fns; static int nfns, capfns;
 static StructInfo *structs; static int nstructs, capstructs;
@@ -755,15 +778,18 @@ static void candidates_json(const char *name, const char **pool, int npool,
 }
 
 /* scopes */
-typedef struct { const char *name; Type *type; int mut; } Var;
+typedef struct { const char *name; Type *type; int mut; int uid; } Var;
+static int next_uid = 1;
 static Var *vars; static int nvars, capvars;
-static void var_push(const char *name, Type *type, int mut) {
+static int var_push(const char *name, Type *type, int mut) {
   if (nvars == capvars) {
     capvars = capvars ? capvars * 2 : 64;
     vars = realloc(vars, capvars * sizeof(Var));
     if (!vars) exit(2);
   }
-  vars[nvars++] = (Var){name, type, mut};
+  int uid = next_uid++;
+  vars[nvars++] = (Var){name, type, mut, uid};
+  return uid;
 }
 static Var *var_lookup(const char *name) {
   for (int i = nvars - 1; i >= 0; i--)
@@ -772,7 +798,6 @@ static Var *var_lookup(const char *name) {
 }
 
 static FnInfo *cur_fn;
-static int return_seen;
 
 static const char *KNOWN_EFFECTS[] = {
   "pure", "io.read", "io.write", "net", "clock", "rand", "proc", NULL
@@ -1081,7 +1106,7 @@ static Type *check_call(Node *n) {
   return &ty_unknown;
 }
 
-static Type *check_expr(Node *n) {
+static Type *check_expr_inner(Node *n) {
   switch (n->kind) {
     case N_INT: return &ty_int;
     case N_FLOAT: return &ty_float;
@@ -1091,7 +1116,7 @@ static Type *check_expr(Node *n) {
       const char *name = intern(n->text);
       if (!strcmp(name, "unit")) return &ty_unit;
       Var *v = var_lookup(name);
-      if (v) return v->type;
+      if (v) { n->uid = v->uid; return v->type; }
       if (find_fn(name)) {
         sema_diag("error", "E_SEMA_010", n, "call",
           "functions are not values; call it", NULL, NULL,
@@ -1121,7 +1146,7 @@ static Type *check_expr(Node *n) {
         for (int i = 0; i < n->nkids; i++) check_expr(n->kids[i]->kids[0]);
         return &ty_unknown;
       }
-      int seen[64] = {0};
+      int *seen = arena_alloc(sizeof(int) * (s->nfields ? s->nfields : 1));
       for (int i = 0; i < n->nkids; i++) {
         Node *f = n->kids[i];
         const char *fname = intern(f->text);
@@ -1145,7 +1170,7 @@ static Type *check_expr(Node *n) {
           expect_type(f, s->ftypes[idx], got, what);
         }
       }
-      for (int j = 0; j < s->nfields && j < 64; j++)
+      for (int j = 0; j < s->nfields; j++)
         if (!seen[j])
           sema_diag("error", "E_SEMA_006", n, "all struct fields",
             "provide every declared field; there are no defaults",
@@ -1261,9 +1286,26 @@ static Type *check_expr(Node *n) {
   }
 }
 
+static Type *check_expr(Node *n) {
+  Type *t = check_expr_inner(n);
+  n->ty = t;
+  return t;
+}
+
+static int *block_marks; static int nblock_marks, capblock_marks;
+static void block_mark_push(int mark) {
+  if (nblock_marks == capblock_marks) {
+    capblock_marks = capblock_marks ? capblock_marks * 2 : 32;
+    block_marks = realloc(block_marks, capblock_marks * sizeof(int));
+    if (!block_marks) exit(2);
+  }
+  block_marks[nblock_marks++] = mark;
+}
 static void check_block(Node *n) {
   int mark = nvars;
+  block_mark_push(mark);
   for (int i = 0; i < n->nkids; i++) check_stmt(n->kids[i]);
+  nblock_marks--;
   nvars = mark;
 }
 
@@ -1279,12 +1321,17 @@ static void check_stmt(Node *n) {
       Type *got = check_expr(n->kids[idx]);
       if (annot) expect_type(n, annot, got, "initializer");
       const char *name = intern(n->text);
-      /* same-scope redeclaration is an error; inner shadowing is fine */
-      var_push(name, annot ? annot : got, ismut);
+      int scope_start = nblock_marks ? block_marks[nblock_marks - 1] : 0;
+      for (int i = scope_start; i < nvars; i++)
+        if (vars[i].name == name)
+          sema_diag("error", "E_SEMA_008", n, "unique name in this scope",
+            "rename one of them; shadowing is only allowed in a nested block",
+            NULL, NULL, "redeclaration of '%s' in the same scope", name);
+      n->uid = var_push(name, annot ? annot : got, ismut);
+      n->ty = annot ? annot : got;
       return;
     }
     case N_RETURN: {
-      return_seen = 1;
       if (n->nkids == 0) {
         if (cur_fn) expect_type(n, cur_fn->ret, &ty_unit, "return value");
       } else {
@@ -1295,7 +1342,11 @@ static void check_stmt(Node *n) {
     }
     case N_REQUIRE: case N_ENSURE: {
       if (cur_fn) cur_fn->has_contract = 1;
+      int mark = nvars;
+      if (n->kind == N_ENSURE && cur_fn)
+        var_push(intern("result"), cur_fn->ret, 0);
       Type *t = check_expr(n->kids[0]);
+      nvars = mark;
       if (t->kind != TY_BOOL && t->kind != TY_UNKNOWN)
         sema_diag("error", "E_SEMA_011", n, "Bool",
           "contracts are Bool expressions", NULL, NULL,
@@ -1327,6 +1378,7 @@ static void check_stmt(Node *n) {
       if (target->kind == N_IDENT) {
         const char *name = intern(target->text);
         Var *v = var_lookup(name);
+        if (v) target->uid = v->uid;
         if (!v) undefined_name(target, name);
         else {
           if (!v->mut)
@@ -1380,6 +1432,12 @@ static void register_program(Node *n) {
           sema_diag("error", "E_SEMA_013", f, "integer literal",
             "budget values are integer literals", NULL, NULL,
             "budget field '%s' must be an integer literal", f->text);
+        else {
+          long long val = strtoll(f->kids[0]->text, NULL, 10);
+          if (!strcmp(f->text, "cpu_ms")) budget_cpu_ms = val;
+          else if (!strcmp(f->text, "mem_mb")) budget_mem_mb = val;
+          else if (!strcmp(f->text, "net_bytes")) budget_net_bytes = val;
+        }
       }
     } else if (sec->kind == N_CAPS) {
       has_caps_decl = 1;
@@ -1430,10 +1488,27 @@ static void register_program(Node *n) {
           caps_tab = realloc(caps_tab, capcaps * sizeof(CapInfo));
           if (!caps_tab) exit(2);
         }
-        caps_tab[ncaps++] = (CapInfo){name, t, eff};
+        const char *scope = (ok && v->nkids > 1 && v->kids[1]->kind == N_STR)
+          ? intern(v->kids[1]->text) : "";
+        caps_tab[ncaps++] = (CapInfo){name, t, eff, scope};
       }
     }
   }
+}
+
+/* full-path return coverage: return guarantees; a block guarantees if any
+   statement does; if guarantees only with else and both branches; while never */
+static int stmt_always_returns(Node *n) {
+  if (!n) return 0;
+  if (n->kind == N_RETURN) return 1;
+  if (n->kind == N_EXPR_STMT && n->text && !strcmp(n->text, "block")) {
+    for (int i = 0; i < n->nkids; i++)
+      if (stmt_always_returns(n->kids[i])) return 1;
+    return 0;
+  }
+  if (n->kind == N_IF && n->nkids > 2)
+    return stmt_always_returns(n->kids[1]) && stmt_always_returns(n->kids[2]);
+  return 0;
 }
 
 static void sema_check(Node *root) {
@@ -1495,6 +1570,7 @@ static void sema_check(Node *root) {
     for (int j = 0; j < n->nkids; j++) if (n->kids[j]->kind == N_PARAM) maxp++;
     f->pnames = arena_alloc(sizeof(char *) * (maxp ? maxp : 1));
     f->ptypes = arena_alloc(sizeof(Type *) * (maxp ? maxp : 1));
+    f->puids = arena_alloc(sizeof(int) * (maxp ? maxp : 1));
     for (int j = 0; j < n->nkids; j++) {
       Node *k = n->kids[j];
       if (k->kind == N_PARAM) {
@@ -1517,8 +1593,13 @@ static void sema_check(Node *root) {
           sema_diag("error", "E_SEMA_009", k,
             "pure, io.read, io.write, net, clock, rand, or proc",
             "use a known effect name", cand, NULL, "unknown effect '%s'", e);
-        } else if (f->neffects < 16) {
-          if (!fn_has_effect(f, e)) f->effects[f->neffects++] = e;
+        } else if (!fn_has_effect(f, e)) {
+          if (f->neffects == f->capeffects) {
+            f->capeffects = f->capeffects ? f->capeffects * 2 : 8;
+            f->effects = realloc(f->effects, f->capeffects * sizeof(char *));
+            if (!f->effects) exit(2);
+          }
+          f->effects[f->neffects++] = e;
         }
       } else if (k->kind == N_REQUIRE || k->kind == N_ENSURE) {
         f->has_contract = 1;
@@ -1532,9 +1613,10 @@ static void sema_check(Node *root) {
   /* pass 2: bodies */
   for (int i = 0; i < nfns; i++) {
     FnInfo *f = &fns[i];
-    cur_fn = f; return_seen = 0;
+    cur_fn = f;
     int mark = nvars;
-    for (int j = 0; j < f->nparams; j++) var_push(f->pnames[j], f->ptypes[j], 0);
+    block_mark_push(mark);
+    for (int j = 0; j < f->nparams; j++) f->puids[j] = var_push(f->pnames[j], f->ptypes[j], 0);
     Node *body = NULL;
     for (int j = 0; j < f->node->nkids; j++) {
       Node *k = f->node->kids[j];
@@ -1549,12 +1631,13 @@ static void sema_check(Node *root) {
         nvars = m2;
       } else if (k->kind == N_EXPR_STMT) body = k;
     }
-    if (body) check_block(body);
-    if (!return_seen && f->ret->kind != TY_UNIT && f->ret->kind != TY_UNKNOWN) {
+    if (body) for (int j = 0; j < body->nkids; j++) check_stmt(body->kids[j]);
+    if (body && !stmt_always_returns(body) &&
+        f->ret->kind != TY_UNIT && f->ret->kind != TY_UNKNOWN) {
       char rs[160]; type_str(f->ret, rs, sizeof rs);
       sema_diag("error", "E_SEMA_012", f->node, rs,
-        "return a value of the declared type on every path",
-        NULL, NULL, "%s declares return %s but never returns", f->name, rs);
+        "return a value of the declared type on every path (if needs else; while does not count)",
+        NULL, NULL, "%s declares return %s but some path falls off the end", f->name, rs);
     }
     int has_real_effect = 0;
     for (int j = 0; j < f->neffects; j++)
@@ -1563,6 +1646,7 @@ static void sema_check(Node *root) {
       sema_diag("warning", "W_LINT_001", f->node, "requires/ensures contract",
         "effectful functions should state a contract in the signature zone",
         NULL, NULL, "%s has effects but no contract", f->name);
+    nblock_marks--;
     nvars = mark;
   }
   cur_fn = NULL;
@@ -1573,26 +1657,692 @@ static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f) diag("E_IO_001", 0, 0, "readable file", "check the path",
                "cannot open '%s'", path);
-  fseek(f, 0, SEEK_END);
+  struct stat st;
+  if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode))
+    diag("E_IO_001", 0, 0, "regular file", "pass a .mou source file",
+         "'%s' is not a regular file", path);
+  if (fseek(f, 0, SEEK_END) != 0)
+    diag("E_IO_001", 0, 0, "seekable file", "check the path",
+         "cannot seek in '%s'", path);
   long len = ftell(f);
-  fseek(f, 0, SEEK_SET);
+  if (len < 0)
+    diag("E_IO_001", 0, 0, "readable file", "check the path",
+         "cannot determine size of '%s'", path);
+  if (fseek(f, 0, SEEK_SET) != 0)
+    diag("E_IO_001", 0, 0, "seekable file", "check the path",
+         "cannot seek in '%s'", path);
   char *buf = arena_alloc(len + 1);
   if (len > 0 && fread(buf, 1, len, f) != (size_t)len)
     diag("E_IO_001", 0, 0, "readable file", "check the path", "cannot read '%s'", path);
   fclose(f);
+  if (len > 0 && memchr(buf, '\0', (size_t)len))
+    diag("E_LEX_004", 0, 0, "UTF-8 source without NUL bytes",
+         "remove NUL bytes from the source file",
+         "source '%s' contains a NUL byte", path);
   return buf;
 }
 
+
+/* ---------- C code generation (M2) ---------- */
+/* Generates C11 (GNU statement expressions for `?`), links runtime/mou_rt.c.
+   Backend is replaceable: M4 will emit x86-64 assembly from the same AST. */
+static FILE *out;
+static int tmp_counter;
+
+static void ctype_str(Type *t, char *buf, size_t cap) {
+  if (!t) { snprintf(buf, cap, "int64_t"); return; }
+  switch (t->kind) {
+    case TY_INT: snprintf(buf, cap, "int64_t"); return;
+    case TY_FLOAT: snprintf(buf, cap, "double"); return;
+    case TY_BOOL: case TY_UNIT: snprintf(buf, cap, "int"); return;
+    case TY_STR: case TY_BYTES: snprintf(buf, cap, "MouStr"); return;
+    case TY_LIST: snprintf(buf, cap, "MouList"); return;
+    case TY_MAP: snprintf(buf, cap, "MouMap"); return;
+    case TY_OPTION: snprintf(buf, cap, "MouOption"); return;
+    case TY_RESULT: snprintf(buf, cap, "MouResult"); return;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) snprintf(buf, cap, "MouErr");
+      else if (!strcmp(t->name, "Response")) snprintf(buf, cap, "MouResponse");
+      else if (!strcmp(t->name, "Caps")) snprintf(buf, cap, "MouCapsGen");
+      else if (!strcmp(t->name, "Net") || !strcmp(t->name, "IoRead") ||
+               !strcmp(t->name, "IoWrite") || !strcmp(t->name, "Clock") ||
+               !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc"))
+        snprintf(buf, cap, "MouCap");
+      else snprintf(buf, cap, "Mou_%s", t->name);
+      return;
+    default: snprintf(buf, cap, "int64_t"); return;
+  }
+}
+static int type_is_ptr_boxed(Type *t) {
+  return t && (t->kind == TY_LIST || t->kind == TY_MAP ||
+               t->kind == TY_OPTION || t->kind == TY_RESULT ||
+               (t->kind == TY_NAMED && find_struct(t->name)));
+}
+static void print_c_string(const char *s) {
+  fputc('"', out);
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p == '"') fputs("\\\"", out);
+    else if (*p == '\\') fputs("\\\\", out);
+    else if (*p == '\n') fputs("\\n", out);
+    else if (*p == '\t') fputs("\\t", out);
+    else if (*p == '\r') fputs("\\r", out);
+    else if (*p < 0x20 || *p == 0x7f) fprintf(out, "\\%03o", *p);
+    else fputc(*p, out);
+  }
+  fputc('"', out);
+}
+
+static void gen_expr(Node *n);
+static void gen_stmt(Node *n);
+
+/* box expression node n (type from sema backfill) into MouVal */
+static void gen_box_expr(Node *n) {
+  Type *t = n->ty;
+  if (!t || t->kind == TY_UNKNOWN) {
+    fputs("({ (void)(", out); gen_expr(n); fputs("); mou_box_unit(0); })", out);
+    return;
+  }
+  if (type_is_ptr_boxed(t)) {
+    char ct[128]; ctype_str(t, ct, sizeof ct);
+    int id = tmp_counter++;
+    fprintf(out, "({ %s _bt%d = ", ct, id);
+    gen_expr(n);
+    fprintf(out, "; mou_box_ptr(&_bt%d, sizeof _bt%d); })", id, id);
+    return;
+  }
+  const char *fn = "mou_box_unit";
+  switch (t->kind) {
+    case TY_INT: fn = "mou_box_int"; break;
+    case TY_FLOAT: fn = "mou_box_float"; break;
+    case TY_BOOL: fn = "mou_box_bool"; break;
+    case TY_STR: case TY_BYTES: fn = "mou_box_str"; break;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) fn = "mou_box_err";
+      else if (!strcmp(t->name, "Response")) fn = "mou_box_response";
+      else fn = "mou_box_cap";
+      break;
+    default: break;
+  }
+  fprintf(out, "%s(", fn);
+  gen_expr(n);
+  fputc(')', out);
+}
+/* unbox a MouVal-valued C expression string */
+static void gen_unbox_var(const char *val, Type *t) {
+  char ct[128]; ctype_str(t, ct, sizeof ct);
+  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) {
+    fprintf(out, "((void)(%s), 0)", val);
+    return;
+  }
+  if (type_is_ptr_boxed(t)) {
+    fprintf(out, "(*(%s *)(%s).ptr)", ct, val);
+    return;
+  }
+  const char *field = "i";
+  switch (t->kind) {
+    case TY_FLOAT: field = "f"; break;
+    case TY_STR: case TY_BYTES: field = "s"; break;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) field = "err";
+      else if (!strcmp(t->name, "Response")) field = "resp";
+      else field = "cap";
+      break;
+    default: field = "i"; break;
+  }
+  fprintf(out, "(%s).%s", val, field);
+}
+/* unbox MouVal produced by a runtime call: gen_call prints the call */
+static void gen_unbox_call_open(Type *t) {
+  char ct[128]; ctype_str(t, ct, sizeof ct);
+  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) fputs("((void)(", out);
+  else if (type_is_ptr_boxed(t)) fprintf(out, "(*(%s *)((MouVal)(", ct);
+  else fputs("((MouVal)(", out);
+}
+static void gen_unbox_call_close(Type *t) {
+  if (!t || t->kind == TY_UNKNOWN || t->kind == TY_UNIT) { fputs("), 0)", out); return; }
+  if (type_is_ptr_boxed(t)) { fputs(")).ptr)", out); return; }
+  const char *field = "i";
+  switch (t->kind) {
+    case TY_FLOAT: field = "f"; break;
+    case TY_STR: case TY_BYTES: field = "s"; break;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) field = "err";
+      else if (!strcmp(t->name, "Response")) field = "resp";
+      else field = "cap";
+      break;
+    default: break;
+  }
+  fprintf(out, ")).%s", field);
+}
+
+static void gen_eq_expr(Node *l, Node *r) {
+  Type *t = l->ty;
+  if (t && t->kind == TY_NAMED && find_struct(t->name)) {
+    fprintf(out, "mou_eq_%s(", t->name);
+    gen_expr(l); fputs(", ", out); gen_expr(r); fputc(')', out);
+    return;
+  }
+  if (t && (t->kind == TY_STR || t->kind == TY_BYTES)) {
+    fputs("mou_str_eq(", out); gen_expr(l); fputs(", ", out); gen_expr(r); fputc(')', out);
+    return;
+  }
+  if (t && type_is_ptr_boxed(t)) {
+    fputs("mou_val_eq(", out); gen_box_expr(l); fputs(", ", out); gen_box_expr(r); fputc(')', out);
+    return;
+  }
+  fputc('(', out); gen_expr(l); fputs(" == ", out); gen_expr(r); fputc(')', out);
+}
+
+static void gen_call(Node *n) {
+  Node *callee = n->kids[0];
+  if (callee->kind == N_MEMBER) {
+    Node *base = callee->kids[0];
+    const char *m = callee->text;
+    if (base->kind == N_IDENT && !base->uid &&
+        (!strcmp(base->text, "json") || !strcmp(base->text, "map"))) {
+      if (!strcmp(base->text, "map")) { fputs("mou_map_new()", out); return; }
+      fprintf(out, "mou_json_%s(", m);
+      gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]); fputc(')', out);
+      return;
+    }
+    Type *bt = base->ty;
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net")) {
+      fputs("mou_cap_net_get(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite")) {
+      fputs("mou_cap_io_write(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead")) {
+      fputs("mou_cap_io_read(", out); gen_expr(base); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Clock")) {
+      fputs("mou_cap_clock_now(", out); gen_expr(base); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Rand")) {
+      fputs("mou_cap_rand_int(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_LIST) {
+      fputs("mou_list_get(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_MAP) {
+      fputs("mou_map_get(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    fputs("0", out);
+    return;
+  }
+  if (callee->kind == N_IDENT) {
+    const char *name = callee->text;
+    if (!strcmp(name, "ok")) {
+      fputs("mou_result_ok(", out); gen_box_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (!strcmp(name, "err")) {
+      fputs("mou_result_err(", out); gen_box_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (!strcmp(name, "some")) {
+      fputs("mou_some(", out); gen_box_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (!strcmp(name, "none")) { fputs("mou_none()", out); return; }
+    fprintf(out, "mou_fn_%s(", name);
+    for (int i = 1; i < n->nkids; i++) {
+      if (i > 1) fputs(", ", out);
+      gen_expr(n->kids[i]);
+    }
+    fputc(')', out);
+    return;
+  }
+  fputs("0", out);
+}
+
+static void gen_expr(Node *n) {
+  switch (n->kind) {
+    case N_INT: {
+      for (const char *p = n->text; *p; p++) if (*p != '_') fputc(*p, out);
+      fputs("LL", out);
+      return;
+    }
+    case N_FLOAT: fputs(n->text, out); return;
+    case N_STR:
+      fputs("mou_str_lit(", out);
+      print_c_string(n->text);
+      fprintf(out, ", %dLL)", (int)strlen(n->text));
+      return;
+    case N_BOOL: fputs(!strcmp(n->text, "true") ? "1" : "0", out); return;
+    case N_IDENT:
+      if (!strcmp(n->text, "unit")) fputs("0", out);
+      else fprintf(out, "mou_v%d", n->uid);
+      return;
+    case N_LIST:
+      if (n->nkids == 0) { fputs("mou_list_new()", out); return; }
+      fprintf(out, "mou_list_of(%d", n->nkids);
+      for (int i = 0; i < n->nkids; i++) { fputs(", ", out); gen_box_expr(n->kids[i]); }
+      fputc(')', out);
+      return;
+    case N_STRUCT_LIT: {
+      StructInfo *s = find_struct(intern(n->text));
+      fprintf(out, "(Mou_%s){", n->text);
+      if (s) {
+        for (int j = 0; j < s->nfields; j++) {
+          if (j) fputs(", ", out);
+          fprintf(out, ".mou_f_%s = ", s->fnames[j]);
+          for (int i = 0; i < n->nkids; i++)
+            if (!strcmp(n->kids[i]->text, s->fnames[j]))
+              gen_expr(n->kids[i]->kids[0]);
+        }
+      }
+      fputc('}', out);
+      return;
+    }
+    case N_MEMBER: {
+      Node *base = n->kids[0];
+      Type *bt = base->ty;
+      if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Caps")) {
+        fputc('(', out); gen_expr(base);
+        fprintf(out, ").mou_cap_%s", n->text);
+        return;
+      }
+      if (!strcmp(n->text, "len") && bt &&
+          (bt->kind == TY_STR || bt->kind == TY_BYTES ||
+           bt->kind == TY_LIST || bt->kind == TY_MAP)) {
+        fputc('(', out); gen_expr(base); fputs(").len", out);
+        return;
+      }
+      if (!strcmp(n->text, "str") && bt) {
+        if (bt->kind == TY_FLOAT) fputs("mou_float_str(", out);
+        else if (bt->kind == TY_BOOL) fputs("mou_bool_str(", out);
+        else fputs("mou_int_str(", out);
+        gen_expr(base); fputc(')', out);
+        return;
+      }
+      /* struct field / Response.body / Response.status */
+      fputc('(', out); gen_expr(base);
+      if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Response"))
+        fprintf(out, ").%s", n->text);
+      else
+        fprintf(out, ").mou_f_%s", n->text);
+      return;
+    }
+    case N_CALL: gen_call(n); return;
+    case N_INDEX: {
+      Type *bt = n->kids[0]->ty;
+      gen_unbox_call_open(n->ty);
+      if (bt && bt->kind == TY_MAP) fputs("mou_map_get_val(", out);
+      else fputs("mou_list_get_val(", out);
+      gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
+      gen_unbox_call_close(n->ty);
+      return;
+    }
+    case N_TRY: {
+      int id = tmp_counter++;
+      char val[64]; snprintf(val, sizeof val, "_tr%d.val", id);
+      fprintf(out, "({ MouResult _tr%d = ", id);
+      gen_expr(n->kids[0]);
+      fprintf(out, "; if (!_tr%d.ok) return _tr%d; ", id, id);
+      gen_unbox_var(val, n->ty);
+      fputs("; })", out);
+      return;
+    }
+    case N_UNARY:
+      fprintf(out, "(%s(", n->text);
+      gen_expr(n->kids[0]);
+      fputs("))", out);
+      return;
+    case N_BINARY: {
+      const char *op = n->text;
+      Type *lt = n->kids[0]->ty;
+      if (!strcmp(op, "==")) { gen_eq_expr(n->kids[0], n->kids[1]); return; }
+      if (!strcmp(op, "!=")) {
+        fputs("(!", out); gen_eq_expr(n->kids[0], n->kids[1]); fputc(')', out);
+        return;
+      }
+      if (!strcmp(op, "+") && lt && lt->kind == TY_STR) {
+        fputs("mou_str_concat(", out);
+        gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
+        return;
+      }
+      if ((!strcmp(op, "/") || !strcmp(op, "%")) && lt && lt->kind == TY_INT) {
+        fprintf(out, "%s(", !strcmp(op, "/") ? "mou_idiv" : "mou_imod");
+        gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
+        return;
+      }
+      if (lt && lt->kind == TY_STR &&
+          (!strcmp(op, "<") || !strcmp(op, "<=") ||
+           !strcmp(op, ">") || !strcmp(op, ">="))) {
+        fputs("(mou_str_cmp(", out);
+        gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]);
+        fprintf(out, ") %s 0)", op);
+        return;
+      }
+      fputc('(', out); gen_expr(n->kids[0]);
+      fprintf(out, " %s ", op);
+      gen_expr(n->kids[1]); fputc(')', out);
+      return;
+    }
+    default: fputs("0", out); return;
+  }
+}
+
+static void gen_block(Node *n) {
+  fputs("{\n", out);
+  for (int i = 0; i < n->nkids; i++) gen_stmt(n->kids[i]);
+  fputs("}\n", out);
+}
+static void gen_stmt(Node *n) {
+  switch (n->kind) {
+    case N_LET: {
+      int idx = 0;
+      if (idx < n->nkids && n->kids[idx]->kind == N_IDENT &&
+          n->kids[idx]->text && !strcmp(n->kids[idx]->text, "mut")) idx++;
+      if (idx < n->nkids && n->kids[idx]->kind == N_TYPE) idx++;
+      char ct[128]; ctype_str(n->ty, ct, sizeof ct);
+      fprintf(out, "%s mou_v%d = ", ct, n->uid);
+      gen_expr(n->kids[idx]);
+      fprintf(out, ";\n(void)mou_v%d;\n", n->uid);
+      return;
+    }
+    case N_RETURN:
+      fputs("return ", out);
+      if (n->nkids) gen_expr(n->kids[0]); else fputs("0", out);
+      fputs(";\n", out);
+      return;
+    case N_REQUIRE: case N_ENSURE:
+      fputs("/* contract: runtime check lands in M3 */\n", out);
+      return;
+    case N_IF:
+      fputs("if (", out); gen_expr(n->kids[0]); fputs(") ", out);
+      gen_block(n->kids[1]);
+      if (n->nkids > 2) { fputs("else ", out); gen_block(n->kids[2]); }
+      return;
+    case N_WHILE:
+      fputs("while (", out); gen_expr(n->kids[0]); fputs(") ", out);
+      gen_block(n->kids[1]);
+      return;
+    case N_ASSIGN:
+      fprintf(out, "mou_v%d = ", n->kids[0]->uid);
+      gen_expr(n->kids[1]);
+      fputs(";\n", out);
+      return;
+    case N_EXPR_STMT:
+      if (n->text && !strcmp(n->text, "block")) { gen_block(n); return; }
+      fputs("(void)(", out); gen_expr(n->kids[0]); fputs(");\n", out);
+      return;
+    default: return;
+  }
+}
+
+static void gen_default(Type *t) {
+  char ct[128]; ctype_str(t, ct, sizeof ct);
+  if (!t) { fputs("0", out); return; }
+  switch (t->kind) {
+    case TY_FLOAT: fputs("0.0", out); return;
+    case TY_STR: case TY_BYTES: fputs("mou_str_lit(\"\", 0)", out); return;
+    case TY_LIST: fputs("mou_list_new()", out); return;
+    case TY_MAP: fputs("mou_map_new()", out); return;
+    case TY_OPTION: fputs("mou_none()", out); return;
+    case TY_RESULT: fputs("mou_result_ok(mou_box_unit(0))", out); return;
+    case TY_NAMED: fprintf(out, "(%s){0}", ct); return;
+    default: fputs("0", out); return;
+  }
+}
+
+static int *struct_emit_state;
+static void gen_struct_def(int i) {
+  if (struct_emit_state[i]) return;
+  struct_emit_state[i] = 1;
+  StructInfo *s = &structs[i];
+  for (int j = 0; j < s->nfields; j++) {
+    Type *ft = s->ftypes[j];
+    if (ft && ft->kind == TY_NAMED) {
+      StructInfo *dep = find_struct(ft->name);
+      if (dep) gen_struct_def((int)(dep - structs));
+    }
+  }
+  fprintf(out, "struct Mou_%s {\n", s->name);
+  for (int j = 0; j < s->nfields; j++) {
+    char ct[128]; ctype_str(s->ftypes[j], ct, sizeof ct);
+    fprintf(out, "  %s mou_f_%s;\n", ct, s->fnames[j]);
+  }
+  if (s->nfields == 0) fputs("  int mou_dummy;\n", out);
+  fputs("};\n", out);
+}
+static void gen_eq_field(Type *t, const char *a, const char *b) {
+  if (t && t->kind == TY_NAMED && find_struct(t->name)) {
+    fprintf(out, "mou_eq_%s(%s, %s)", t->name, a, b);
+    return;
+  }
+  if (t && (t->kind == TY_STR || t->kind == TY_BYTES)) {
+    fprintf(out, "mou_str_eq(%s, %s)", a, b);
+    return;
+  }
+  if (t && type_is_ptr_boxed(t)) {
+    fprintf(out, "mou_val_eq(mou_box_ptr(&(%s), sizeof(%s)), "
+                 "mou_box_ptr(&(%s), sizeof(%s)))", a, a, b, b);
+    return;
+  }
+  if (t && t->kind == TY_NAMED && !strcmp(t->name, "Err")) {
+    fprintf(out, "mou_val_eq(mou_box_err(%s), mou_box_err(%s))", a, b);
+    return;
+  }
+  if (t && t->kind == TY_NAMED && !strcmp(t->name, "Response")) {
+    fprintf(out, "mou_val_eq(mou_box_response(%s), mou_box_response(%s))", a, b);
+    return;
+  }
+  if (t && t->kind == TY_NAMED) {
+    fprintf(out, "mou_val_eq(mou_box_cap(%s), mou_box_cap(%s))", a, b);
+    return;
+  }
+  fprintf(out, "(%s == %s)", a, b);
+}
+
+static void codegen(Node *root, const char *srcpath) {
+  (void)root;
+  FnInfo *main_fn = find_fn(intern("main"));
+  if (!main_fn)
+    diag("E_BUILD_001", 0, 0, "fn main", "define fn main(caps: Caps) -> Result<Unit, Err>",
+         "no main function in '%s'", srcpath);
+  if (main_fn->nparams > 1 ||
+      (main_fn->nparams == 1 &&
+       !(main_fn->ptypes[0]->kind == TY_NAMED &&
+         !strcmp(main_fn->ptypes[0]->name, "Caps"))))
+    diag("E_BUILD_001", main_fn->node->line, main_fn->node->col,
+         "main() or main(caps: Caps)", "main takes no parameter or one Caps parameter",
+         "invalid main signature");
+
+  fprintf(out, "/* generated by mouc from %s; do not edit */\n", srcpath);
+  fputs("#include \"mou_rt.h\"\n\n", out);
+
+  /* caps struct */
+  fputs("typedef struct {\n", out);
+  if (ncaps == 0) fputs("  int mou_dummy;\n", out);
+  for (int i = 0; i < ncaps; i++)
+    fprintf(out, "  MouCap mou_cap_%s;\n", caps_tab[i].name);
+  fputs("} MouCapsGen;\n\n", out);
+
+  for (int i = 0; i < nstructs; i++)
+    fprintf(out, "typedef struct Mou_%s Mou_%s;\n", structs[i].name, structs[i].name);
+  struct_emit_state = arena_alloc(sizeof(int) * (nstructs ? nstructs : 1));
+  for (int i = 0; i < nstructs; i++) gen_struct_def(i);
+  fputc('\n', out);
+
+  for (int i = 0; i < nstructs; i++)
+    fprintf(out, "int mou_eq_%s(Mou_%s a, Mou_%s b);\n",
+            structs[i].name, structs[i].name, structs[i].name);
+  for (int i = 0; i < nstructs; i++) {
+    StructInfo *s = &structs[i];
+    fprintf(out, "int mou_eq_%s(Mou_%s a, Mou_%s b) {\n  return ",
+            s->name, s->name, s->name);
+    if (s->nfields == 0) fputs("1", out);
+    for (int j = 0; j < s->nfields; j++) {
+      char a[256], b[256];
+      snprintf(a, sizeof a, "a.mou_f_%s", s->fnames[j]);
+      snprintf(b, sizeof b, "b.mou_f_%s", s->fnames[j]);
+      if (j) fputs(" && ", out);
+      gen_eq_field(s->ftypes[j], a, b);
+    }
+    fputs(";\n}\n", out);
+  }
+  fputc('\n', out);
+
+  /* prototypes */
+  for (int i = 0; i < nfns; i++) {
+    FnInfo *f = &fns[i];
+    char rt[128]; ctype_str(f->ret, rt, sizeof rt);
+    if (!strcmp(f->name, "main")) fprintf(out, "%s mou_user_main(", rt);
+    else fprintf(out, "%s mou_fn_%s(", rt, f->name);
+    if (f->nparams == 0) fputs("void", out);
+    for (int j = 0; j < f->nparams; j++) {
+      char ct[128]; ctype_str(f->ptypes[j], ct, sizeof ct);
+      fprintf(out, "%s%s", j ? ", " : "", ct);
+    }
+    fputs(");\n", out);
+  }
+  fputc('\n', out);
+
+  /* definitions */
+  for (int i = 0; i < nfns; i++) {
+    FnInfo *f = &fns[i];
+    char rt[128]; ctype_str(f->ret, rt, sizeof rt);
+    if (!strcmp(f->name, "main")) fprintf(out, "%s mou_user_main(", rt);
+    else fprintf(out, "%s mou_fn_%s(", rt, f->name);
+    if (f->nparams == 0) fputs("void", out);
+    for (int j = 0; j < f->nparams; j++) {
+      char ct[128]; ctype_str(f->ptypes[j], ct, sizeof ct);
+      fprintf(out, "%s%s mou_v%d", j ? ", " : "", ct, f->puids[j]);
+    }
+    fputs(") {\n", out);
+    for (int j = 0; j < f->nparams; j++)
+      fprintf(out, "(void)mou_v%d;\n", f->puids[j]);
+    Node *body = NULL;
+    for (int j = 0; j < f->node->nkids; j++)
+      if (f->node->kids[j]->kind == N_EXPR_STMT) body = f->node->kids[j];
+    if (body) for (int j = 0; j < body->nkids; j++) gen_stmt(body->kids[j]);
+    fputs("return ", out);
+    gen_default(f->ret);
+    fputs(";\n}\n\n", out);
+  }
+
+  /* C entry: build caps + budget from program block */
+  fputs("int main(void) {\n", out);
+  fprintf(out, "  mou_budget_init(%lldLL, %lldLL, %lldLL);\n",
+          budget_cpu_ms, budget_mem_mb, budget_net_bytes);
+  fputs("  MouCapsGen mou_caps = {0};\n", out);
+  for (int i = 0; i < ncaps; i++) {
+    fprintf(out, "  mou_caps.mou_cap_%s = (MouCap){", caps_tab[i].name);
+    print_c_string(caps_tab[i].effect ? caps_tab[i].effect : "");
+    fputs(", ", out);
+    print_c_string(caps_tab[i].scope ? caps_tab[i].scope : "");
+    fputs("};\n", out);
+  }
+  const char *arg = main_fn->nparams == 1 ? "mou_caps" : "";
+  if (main_fn->ret->kind == TY_RESULT)
+    fprintf(out, "  return mou_main_result(mou_user_main(%s));\n", arg);
+  else
+    fprintf(out, "  (void)mou_user_main(%s);\n  return 0;\n", arg);
+  fputs("}\n", out);
+}
+
+static void build_program(Node *root, const char *srcpath, const char *outpath) {
+  /* generated C goes to build/<stem>.c */
+  const char *base = strrchr(srcpath, '/');
+  base = base ? base + 1 : srcpath;
+  char stem[256];
+  snprintf(stem, sizeof stem, "%s", base);
+  char *dot = strrchr(stem, '.');
+  if (dot) *dot = 0;
+  for (char *p = stem; *p; p++)
+    if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') *p = '_';
+  mkdir("build", 0777);
+  char genpath[512];
+  snprintf(genpath, sizeof genpath, "build/%s.c", stem);
+  out = fopen(genpath, "w");
+  if (!out)
+    diag("E_BUILD_001", 0, 0, "writable build/ directory",
+         "run from a writable directory", "cannot write '%s'", genpath);
+  codegen(root, srcpath);
+  fclose(out);
+
+  /* locate runtime: next to the mouc binary, else ./runtime */
+  char rt_dir[1200] = "runtime";
+  char exe[1024];
+  ssize_t elen = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (elen > 0) {
+    exe[elen] = 0;
+    char *slash = strrchr(exe, '/');
+    if (slash) {
+      *slash = 0;
+      char cand[1200];
+      snprintf(cand, sizeof cand, "%s/runtime/mou_rt.c", exe);
+      if (access(cand, F_OK) == 0)
+        snprintf(rt_dir, sizeof rt_dir, "%s/runtime", exe);
+    }
+  }
+  char rt_c[1400], rt_inc[1400];
+  snprintf(rt_c, sizeof rt_c, "%s/mou_rt.c", rt_dir);
+  snprintf(rt_inc, sizeof rt_inc, "-I%s", rt_dir);
+  if (access(rt_c, F_OK) != 0)
+    diag("E_BUILD_001", 0, 0, "runtime/mou_rt.c",
+         "run mouc from the repository root or keep runtime/ next to mouc",
+         "runtime not found at '%s'", rt_c);
+
+  const char *cc = getenv("CC");
+  if (!cc || !*cc) cc = "cc";
+  pid_t pid = fork();
+  if (pid < 0)
+    diag("E_BUILD_002", 0, 0, "fork", "retry", "fork failed");
+  if (pid == 0) {
+    execlp(cc, cc, "-std=gnu11", "-Wall", "-Wextra", "-O2",
+           rt_inc, genpath, rt_c, "-o", outpath, (char *)NULL);
+    _exit(127);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    diag("E_BUILD_002", 0, 0, "cc success",
+         "inspect the generated C file named in the message",
+         "C compiler failed for '%s' (generated %s)", srcpath, genpath);
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s <file.mou>\n", argv[0]);
+  const char *srcpath = NULL, *outpath = NULL;
+  int build = 0;
+  if (argc >= 2 && !strcmp(argv[1], "build")) {
+    build = 1;
+    for (int i = 2; i < argc; i++) {
+      if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
+      else if (!srcpath) srcpath = argv[i];
+      else { fprintf(stderr, "usage: %s build <file.mou> [-o prog]\n", argv[0]); return 2; }
+    }
+    if (!srcpath) {
+      fprintf(stderr, "usage: %s build <file.mou> [-o prog]\n", argv[0]);
+      return 2;
+    }
+  } else if (argc == 2) {
+    srcpath = argv[1];
+  } else {
+    fprintf(stderr, "usage: %s <file.mou> | %s build <file.mou> [-o prog]\n",
+            argv[0], argv[0]);
     return 2;
   }
-  char *src = read_file(argv[1]);
+  char *src = read_file(srcpath);
   lex(src);
   Node *root = parse_file();
   sema_check(root);
   if (sema_errors > 0) return 1;
-  dump(root, 0);
+  if (!build) { dump(root, 0); return 0; }
+  char defout[512];
+  if (!outpath) {
+    const char *base = strrchr(srcpath, '/');
+    base = base ? base + 1 : srcpath;
+    char stem[256]; snprintf(stem, sizeof stem, "%s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = 0;
+    snprintf(defout, sizeof defout, "build/%s", stem);
+    outpath = defout;
+  }
+  build_program(root, srcpath, outpath);
   return 0;
 }

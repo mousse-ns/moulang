@@ -1,0 +1,7 @@
+fn f(x: Int) -> Int {
+  if x > 0 { return 1 } else { return 2 }
+}
+fn g(x: Int) -> Int {
+  while x > 100 { return 3 }
+  return 4
+}

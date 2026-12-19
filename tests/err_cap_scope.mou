@@ -1,0 +1,9 @@
+program cap_scope {
+  caps { net: net.allow("api.example.com") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [net]
+  requires true
+{
+  let resp = caps.net.get("https://evil.example.net/x")?
+  return ok(unit)
+}

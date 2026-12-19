@@ -1,8 +1,12 @@
-# Moulang 规范（给 agent）v0.2 / M1
+# Moulang 规范（给 agent）v0.3 / M2
 
-写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器：`./mouc file.mou`，
-成功输出 AST 并以 0 退出；失败在 stderr 输出单行 JSON 诊断（语义错误最多收集 20 个），以 1 退出。
+写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
+`./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 生成 C（`build/<name>.c`）
+并调用 cc 链接运行时 `runtime/mou_rt.c` 出 ELF（省略 `-o` 时输出 `build/<name>`）。
+失败在 stderr 输出单行 JSON 诊断（语义错误最多收集 20 个），以 1 退出。
 警告（`level:"warning"`）不导致失败，但应修复。
+可执行程序需要 `fn main(caps: Caps) -> Result<Unit, Err>`（或无参 main）；
+main 返回 Err 时运行时把 Err 以 JSON 打到 stderr 并以 1 退出，成功以 0 退出。
 
 ## 程序结构
 
@@ -49,6 +53,9 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   `ensures` 里可用 `result` 指代返回值。
 - 体内兼容写法：`require <Bool>` / `ensure <Bool>` 作为语句。
 - 契约必须是 `Bool`，否则 E_SEMA_011。反例：`requires x`（x 是 Int）。
+- 签名区与体内 `ensure` 都可使用 `result`；契约里可写结构体字面量
+  （结构体名必须大写开头，如 `P { x: 1 }`，小写名后跟 `{` 是块不是字面量）。
+- M2 契约只查类型，运行时检查在 M3。
 - 有效应但无任何契约的函数触发警告 W_LINT_001。给它加至少一条契约。
 
 ## 类型
@@ -68,7 +75,7 @@ fn f(p: Point) -> Int { return p.x }
 fn g() -> Point { return Point { x: 1, y: 2 } }
 ```
 
-字面量必须给全所有字段、无重复、无未知字段（E_SEMA_006/008）。字段不可赋值。
+字面量必须给全所有字段、无重复、无未知字段（E_SEMA_006/008）。字段不可赋值。结构体名必须大写开头。
 
 ## 变量与语句
 
@@ -80,8 +87,10 @@ total = total + 1  // 只有 mut 可赋值
 ```
 
 - 给 `let` 变量或参数赋值报 E_SEMA_007。字段/索引赋值不支持（E_SEMA_007）。
+- 同作用域重声明 `let`/`mut`（含与参数同名）报 E_SEMA_008；嵌套块里遮蔽外层合法。
+- 字符串字面量无长度上限；`\0` 不支持，Str 不能含 NUL 字节（E_LEX_004），源码文件含 NUL 同样拒绝。
 - `if <Bool> { } else { }`、`while <Bool> { }`：条件必须是 Bool，无真值性（E_SEMA_011）。
-- `return <expr>` 类型必须与签名一致（E_SEMA_002）；非 Unit 函数必须有 return（E_SEMA_012）。
+- `return <expr>` 类型必须与签名一致（E_SEMA_002）；非 Unit 函数必须全路径 return（E_SEMA_012）：if 必须有 else 且两支都 return，while 内的 return 不算保证。
 - 语句间分号可选。注释 `//`。
 
 ## 表达式
@@ -122,6 +131,7 @@ total = total + 1  // 只有 mut 可赋值
 | E_LEX_001 | 非法字符 |
 | E_LEX_002 | 字符串未闭合 |
 | E_LEX_003 | 未知转义 |
+| E_LEX_004 | Str 含 NUL（\0 转义或源码含 NUL 字节） |
 | E_PARSE_001 | 期望某 token |
 | E_PARSE_002 | 块未闭合 |
 | E_PARSE_003 | program 块内容非法 |
@@ -143,8 +153,29 @@ total = total + 1  // 只有 mut 可赋值
 | E_SEMA_012 | 非 Unit 函数无 return |
 | E_SEMA_013 | budget/caps 声明非法 |
 | W_LINT_001 | 有效应但无契约（警告） |
+| E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时缺失 |
+| E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
+| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / 能力种类不符） |
+| E_IO_002 | 运行时文件打开/写入失败 |
+| E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
+| E_JSON_001 | json.* 键不存在 |
+| E_JSON_002 | json.* 值类型不符 |
+| E_INDEX_001 | 运行时索引越界 / Map 键不存在（结构化 panic，退出码 3） |
+| E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
+| E_MAIN_001 | main 返回非 Err 类型的 Err |
 
-## M1 边界（还没做）
+## 运行时行为（M2）
 
-无代码生成（M2）；契约只查类型不证明/不运行时检查（M3）；预算只查声明不强制（M3）；
-无 Int↔Float 转换函数；`err(e)` 的成功类型靠上下文匹配；同作用域 let 重声明暂未拦截（遮蔽合法）。
+- 能力在启动时按 program 块 caps 构建；每次效应调用运行时复查作用域：
+  `net.get` 的 URL host 必须与 `net.allow("host")` 精确一致，否则 Err E_CAP_001（不发请求）。
+  网络经系统 curl 子进程（无 shell），10 秒超时；curl 缺失返回 E_NET_001。
+- `io.write` 作用域是文件路径：进程内首次写截断、后续追加。打印到终端用
+  `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
+- `json.int/str/float/bool` 是最小键查找解析：键缺失 E_JSON_001，类型不符 E_JSON_002。
+- 预算（cpu/mem/net）M2 只计数不强制，M3 强制并返回 E_BUDGET。
+- 内存不回收（arena 式泄漏），长驻程序等 M3 后再评估。
+
+## M2 边界（还没做）
+
+契约运行时检查、预算强制、@limit 扣费（M3）；汇编后端（M4）；模块系统（M5 设计）；
+无 Int↔Float 转换函数；`err(e)` 的成功类型靠上下文匹配；结构体相等对容器字段是字节比较。
