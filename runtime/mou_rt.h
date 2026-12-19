@@ -1,4 +1,4 @@
-/* Moulang runtime (M5). Zero third-party dependencies.
+/* Moulang runtime (M8). Zero third-party dependencies.
    Values: scalars are native C values; Str is an immutable byte string;
    List/Map/Option/Result elements are boxed in MouVal.
    Capabilities are values built from the program block; every effectful
@@ -26,26 +26,40 @@ enum {
      (which made [1,2] == [1,2] false: the items pointers differ).
      Values 0..8 are unchanged; the asm backend emits these tags. */
   MOU_TAG_LIST, MOU_TAG_MAP, MOU_TAG_OPTION, MOU_TAG_RESULT,
-  MOU_TAG_STRUCT, MOU_TAG_CAPS, MOU_TAG_PROCRESULT
+  MOU_TAG_STRUCT, MOU_TAG_CAPS, MOU_TAG_PROCRESULT,
+  /* M8: JSON tree node (object/array); scalar Json values reuse the
+     scalar tags. ptr points at a MouJsonNode, size is its byte size. */
+  MOU_TAG_JSON
 };
+/* M8: payloads share one union (40 bytes total, was 128): tag at 0,
+   every payload at offset 8 (i/f/s.data/err.code.data/resp.body.data/
+   cap.kind/ptr), second word at 16, Err message at 24/32. The asm
+   backend hardcodes these offsets; keep them in sync. No padding
+   bytes, so boxed copies stay deterministic. */
 typedef struct {
-  int64_t tag; /* int64, not int: no padding bytes anywhere in MouVal,
-                  MouOption or MouResult, so boxed copies compare
-                  deterministically byte-for-byte in mou_val_eq */
-  int64_t i;
-  double f;
-  MouStr s;
-  MouErr err;
-  MouResponse resp;
-  MouCap cap;
-  void *ptr;      /* boxed struct / List / Map / Option / Result copy */
-  size_t size;    /* byte size of *ptr, for equality fallback */
+  int64_t tag;
+  union {
+    int64_t i;
+    double f;
+    MouStr s;
+    MouErr err;
+    MouResponse resp;
+    MouCap cap;
+    struct { void *ptr; size_t size; }; /* boxed List/Map/Option/
+      Result/struct/Caps/ProcResult/Json copy + byte size */
+  };
 } MouVal;
+typedef MouVal MouJson; /* a parsed JSON tree value (M8) */
 
 typedef struct { MouVal *items; int64_t len; int64_t cap; } MouList;
-typedef struct { MouStr *keys; MouVal *vals; int64_t len; int64_t cap; } MouMap;
+/* M8: Map is a persistent treap keyed by Str (priority = key hash):
+   get/put are expected O(log n), put path-copies O(log n) nodes so
+   older headers never observe updates, keys iterate ascending.
+   root is an opaque treap node pointer. */
+typedef struct { void *root; int64_t len; } MouMap;
 typedef struct { int64_t has; MouVal val; } MouOption;
-typedef struct { int64_t ok; MouVal val; MouVal errv; } MouResult;
+/* val and errv share storage: only one is live, selected by ok */
+typedef struct { int64_t ok; union { MouVal val; MouVal errv; }; } MouResult;
 
 typedef struct {
   int64_t cpu_ms_limit, mem_mb_limit, net_bytes_limit; /* -1 = unlimited */
@@ -54,8 +68,17 @@ typedef struct {
 } MouBudget;
 extern MouBudget mou_budget;
 void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes);
-/* cpu checkpoint: called on function entry and every loop iteration */
+/* cpu checkpoint: called on function entry and every loop iteration.
+   M8 amortization: only every 1024th checkpoint reads the clock, so
+   cpu overrun detection lags by at most 1023 checkpoints (plus the
+   work inside one checkpoint interval); the budget still panics
+   E_BUDGET once observed. A limit of 0 is checked on first use. */
 void mou_budget_checkpoint(void);
+/* M8 runtime-diagnostic site: generated code records the current
+   capability/module/loop call site here (plain stores, no call) so
+   E_CAP_001/E_BUDGET/E_IO_002/... carry file/line/col. */
+extern const char *mou_diag_file;
+extern int64_t mou_diag_line, mou_diag_col;
 
 /* recursion depth guard (limit MOU_MAX_DEPTH, structured panic beyond) */
 #define MOU_MAX_DEPTH 8192
@@ -68,7 +91,8 @@ void mou_depth_exit(void);
 void mou_limit_push(const char *fn, const char *effect, int64_t limit);
 void mou_limit_pop(int count);
 
-/* allocation (counted against mem budget; leaks by design, arena-style) */
+/* allocation (counted against mem budget; block arena, never freed
+   except internal scratch via the free list; see mou_rt.c) */
 void *mou_alloc(size_t n);
 void *mou_dup(const void *p, size_t n);
 
@@ -84,6 +108,15 @@ int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start);
 int64_t mou_str_byte_at(MouStr s, int64_t idx);
 MouStr mou_str_intern(MouStr s);
 MouResult mou_str_to_int(MouStr s);
+/* M8 stdlib: split/trim/contains/join, to_float, conversions */
+MouList mou_str_split(MouStr s, MouStr sep);
+MouStr mou_str_trim(MouStr s);
+int mou_str_contains(MouStr s, MouStr sub);
+MouStr mou_str_join(MouList xs, MouStr sep);
+MouResult mou_str_to_float(MouStr s);
+double mou_int_to_float(int64_t v);
+int64_t mou_float_to_int(double v); /* truncates; saturates; NaN -> 0 */
+MouStr mou_float_format_fixed(double v, int64_t digits);
 MouStr mou_float_str(double v);
 MouStr mou_bool_str(int v);
 
@@ -104,6 +137,7 @@ MouVal mou_box_result(MouResult v);
 MouVal mou_box_struct(const void *p, size_t n);
 MouVal mou_box_caps(const void *p, size_t n);
 MouVal mou_box_procresult(MouProcResult v);
+MouVal mou_box_json(MouJson v); /* identity: Json already is a MouVal */
 int mou_val_eq(MouVal a, MouVal b);
 
 /* containers */
@@ -113,6 +147,8 @@ MouVal mou_list_get_val(MouList xs, int64_t idx);
 MouOption mou_list_get(MouList xs, int64_t idx);
 MouList mou_list_push(MouList xs, MouVal v);
 MouList mou_list_sort(MouList xs); /* Int/Str elements, stable, new list */
+/* M8: stable sort of xs by parallel Int/Str keys (same length) */
+MouList mou_list_sort_by(MouList xs, MouList keys);
 MouMap mou_map_new(void);
 MouMap mou_map_put(MouMap m, MouStr key, MouVal v);
 MouList mou_map_keys(MouMap m); /* sorted ascending: deterministic */
@@ -148,6 +184,9 @@ MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text);
 MouResult mou_cap_io_read_dir_realpath(MouCap cap, MouStr path);
 MouResult mou_cap_io_read_dir_stat(MouCap cap, MouStr path);
 MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path);
+/* M8: list names inside an io.read_dir scope (sorted, "." and ".."
+   excluded); rel may be "." for the scope root itself */
+MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path);
 /* M6 sys capability (sys.system()): process/host interaction a CLI
    program needs -- exit code, environment, cwd, executable directory.
    One capability, one effect (sys), audited in the program block like
@@ -170,6 +209,18 @@ MouResult mou_json_int(MouStr body, MouStr key);
 MouResult mou_json_str(MouStr body, MouStr key);
 MouResult mou_json_float(MouStr body, MouStr key);
 MouResult mou_json_bool(MouStr body, MouStr key);
+/* M8 JSON tree: parse once, then navigate. json.get takes an object
+   key, or a decimal index string for arrays. keys are sorted for
+   objects (empty otherwise); len counts object/array entries (Str:
+   byte length, other scalars: 0). as_* extract scalars. */
+MouResult mou_json_parse(MouStr body);
+MouResult mou_json_get(MouJson j, MouStr key);
+MouList mou_json_keys(MouJson j);
+int64_t mou_json_len(MouJson j);
+MouResult mou_json_as_int(MouJson j);
+MouResult mou_json_as_str(MouJson j);
+MouResult mou_json_as_float(MouJson j);
+MouResult mou_json_as_bool(MouJson j);
 
 /* deferred body-ensure checks (ensure mentioning `result`): registered
    when the ensure statement executes, with captured variable values,
@@ -190,8 +241,9 @@ _Noreturn void mou_contract_panic(const char *fn, const char *contract,
 #endif
 
 /* ---------- asm backend ABI (M4) ----------
-   The x86-64 backend represents every Moulang value uniformly as a
-   MouVal in a 128-byte stack slot and passes values by pointer:
+   The x86-64 backend represents complex values as a MouVal (40
+   bytes) in a 48-byte stack slot, Int/Float/Bool locals unboxed in
+   8-byte slots, and passes values by pointer:
    generated functions have the shape void mou_fn_<name>(MouVal *out,
    MouVal *arg0, ...). Complex operations call the helpers below, which
    adapt that pointer ABI to the native C struct-by-value runtime above.
@@ -201,6 +253,7 @@ _Noreturn void mou_contract_panic(const char *fn, const char *contract,
    MouResult (the same boxing the C backend uses); user structs are
    MOU_TAG_PTR pointing at nfields consecutive MouVal field slots. */
 int mou_asm_val_eq_i(MouVal *a, MouVal *b);
+int mou_asm_struct_eq(MouVal *a, MouVal *b);
 void mou_asm_list_new(MouVal *out);
 void mou_asm_list_of(MouVal *out, MouVal *elems, int64_t n);
 void mou_asm_list_get_val(MouVal *out, MouVal *xs, int64_t idx);
@@ -245,5 +298,24 @@ void mou_asm_cap_sys_env(MouVal *out, MouVal *cap, MouVal *name);
 void mou_asm_cap_sys_cwd(MouVal *out, MouVal *cap);
 void mou_asm_cap_sys_exe_dir(MouVal *out, MouVal *cap);
 void mou_asm_cap_sys_prog(MouVal *out, MouVal *cap);
+void mou_asm_list_of_slots(MouVal *out, MouVal *first, int64_t n);
+void mou_asm_str_split(MouVal *out, MouVal *s, MouVal *sep);
+void mou_asm_str_trim(MouVal *out, MouVal *s);
+void mou_asm_str_contains(MouVal *out, MouVal *s, MouVal *sub);
+void mou_asm_str_join(MouVal *out, MouVal *xs, MouVal *sep);
+void mou_asm_str_to_float(MouVal *out, MouVal *s);
+void mou_asm_int_to_float(MouVal *out, MouVal *v);
+void mou_asm_float_to_int(MouVal *out, MouVal *v);
+void mou_asm_float_format_fixed(MouVal *out, MouVal *v, MouVal *digits);
+void mou_asm_list_sort_by(MouVal *out, MouVal *xs, MouVal *keys);
+void mou_asm_cap_io_read_dir_list_dir(MouVal *out, MouVal *cap, MouVal *path);
+void mou_asm_json_parse(MouVal *out, MouVal *body);
+void mou_asm_json_get(MouVal *out, MouVal *j, MouVal *key);
+void mou_asm_json_keys(MouVal *out, MouVal *j);
+void mou_asm_json_len(MouVal *out, MouVal *j);
+void mou_asm_json_as_int(MouVal *out, MouVal *j);
+void mou_asm_json_as_str(MouVal *out, MouVal *j);
+void mou_asm_json_as_float(MouVal *out, MouVal *j);
+void mou_asm_json_as_bool(MouVal *out, MouVal *j);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

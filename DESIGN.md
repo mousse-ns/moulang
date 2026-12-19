@@ -485,3 +485,77 @@ M8 → v0.9.0，M9 复测达标后评估 v1.0.0（达标标准：上表目标值
 + 校验和 + BENCH 数据快照 + changelog（错误码/诊断格式变更
 必须在 changelog 明示，agent 依赖稳定码）。1.0 前不承诺
 语言兼容性，但错误码只增不改义。
+
+## M8 改善实施（2026-12-20，bench --quick 3 轮中位 + 探针）
+
+逐项对照 M7 节目标值。bench 三任务已用新标准库重写（功能等价、
+同输入同输出，bench 等价断言全过），M7 原始数据保留在 BENCH.md，
+M8 数据附在 BENCH.md M8 节，M9 同脚本复测。
+
+1. **预算检查摊销**：cpu 检查点每 1024 次读一次时钟（首次必查，
+   `cpu_ms: 0` 仍立即失败）；str.find 改 memchr 跳字节、每 4096
+   候选位置一检查点。语义：超限检出延迟 ≤1023 个检查点，仍
+   E_BUDGET。日志任务 4341.5ms → **48.2ms**（Python 63.8ms，
+   目标 ≤320ms **达成**，且已快于 Python）；kernel C 后端
+   1710.3 → **22.3ms**（目标 ≤100ms 达成）。
+2. **asm 拆箱**：MouVal 128B → 40B（tag+union），复杂值 48B 栈槽，
+   Int/Float/Bool 局部/参数 8B 拆箱槽，结构体字段紧凑布局 +
+   rodata 描述符深相等，标量窄 store，整数除法内联 idiv。
+   kernel asm 2354.5 → **30.8ms**（Python 420.4ms，目标 ≤432ms
+   **达成**，约 13.6 倍快于 Python，接近 C 的 16.2ms）。
+3. **Map/分配**：Map 改持久化 treap（键哈希优先级，put 路径拷贝
+   O(log n)、不整表拷贝；不用开放寻址哈希表是因为表头被生成
+   代码大量按值拷贝，引用计数不可靠，treap 保持旧表头不可见
+   更新的价值语义；keys 中序升序、深相等不变）。块式 arena
+   （4MiB bump）+ 内部 scratch free list（带容量头防溢出）。
+   API 10×（2000 users/30000 orders）：M7 撞 512MiB 预算失败 →
+   **完成，143–234ms、RSS 83.9MiB**（目标 ≤500ms/≤128MiB 达成；
+   Python 134ms）。mouc 编自身 RSS 1338.9 → **387.6MiB**
+   （目标 ≤256MiB **未达成**：编译器函数式结构体拷贝风格下每次
+   emit/visit 分配结构体盒与 list 表头盒、arena 永不回收；
+   下一步需 GC 或编译器改可变状态，超出 M8 范围）。
+4. **标准库**（清单内，双后端+测试+SPEC）：str.split/trim/
+   contains/join/to_float、int.to_float、float.to_int/
+   format_fixed、list.sort_by（稳定、长度不一致 panic）、
+   io.list_dir（IoReadDir 方法，作用域复查+排序）、JSON 树
+   （json.parse/get/keys/len + as_int/as_str/as_float/as_bool
+   提取器——树值取标量所必需，属 JSON 树解析一部分；未加
+   starts_with，清单外）。bench 行数比：SSD 162/101=1.60×、
+   日志 98/55=1.78×、API 123/69=1.78×（目标均 ≤1.8× **达成**；
+   M7 为 1.88/2.58/2.46×）。改需求 diff（added+removed）：
+   SSD 5 vs 4（1.25×）、API 11 vs 8（1.38×）达成 ≤1.5×；
+   日志 11 vs 4（2.75×）**未达成**——warn 计数须穿过 Stats
+   结构体（字段+初始化+返回+局部+自增+报告六处），Python
+   局部变量三处；这是结构体线程化成本，标准库修不了。
+5. **C 后端链预编译 runtime.o**：不再重编 mou_rt.c；缺失报
+   E_BUILD_001 提示 make runtime；发布须带 mou_rt.h+mou_rt.o。
+   mouc C 后端编 logstats 1543.4 → **237.5ms**（目标 ≤400ms 达成）。
+6. **自举编译耗时**：mouc 编自身 10941.1 → **约 1.47–1.64s**
+   （目标 ≤5.8s **达成**；cc 编 bootstrap 2967.9ms，已快于 cc 版）。
+7. **运行时诊断**：生成代码在能力/模块调用、while、函数入口、
+   索引、整数除法处记录 file/line/col；message 带尝试值+scope
+   （host/URL、路径、命令）；fix_hint 按码非空。diag 注入实测：
+   三任务 unauthorized 均带位置+尝试值+scope+fix_hint（目标达成）。
+   剩余：运行时诊断 `expected` 仍为空字符串；用户自造 Err 无位置。
+8. **二进制瘦身**：两后端 gc-sections+strip、每函数独立 section。
+   任务二进制 SSD 59,584 / 日志 47,168 / API 59,448 / kernel
+   26,600 字节（目标 ≤64KB **达成**；M7 为 78–94KB）。
+   mouc 1,025,800 → **985,288 字节**（目标 ≤768KB **未达成**：
+   text 约 961KB，诊断位置注入约 1581 处，描述符化估计只省
+   约 35KB；需代码体积专项，超出 M8 范围）。
+9. **DNS rebinding**：hostname scope 先解析、任一地址私网/回环/
+   link-local/CGNAT/保留/多播/文档段（含 IPv4-mapped）即
+   E_CAP_001（带 host+解析 IP），校验后 curl `--resolve` 固定
+   第一个已校验地址 + `--noproxy "*"`、不跟随重定向；IP 字面量
+   scope（含私网/回环）显式声明允许直连。实测 localhost 被拦、
+   127.0.0.1 本地测试通过（目标达成）。剩余边界：只固定第一个
+   已校验地址、无多地址回退；TLS 按 hostname 校验证书/SNI。
+
+其它实测：SSD 离线 1.4ms（py 84.3）、本地抓取 10.9ms（py 123.6）；
+API 常规 18.6ms/RSS 9.3MiB（py 55.9ms/12.6MiB）；日志 RSS
+44.2 → 34.5MiB（py 12.2，仍偏高：split 逐行分配字符串）。
+验收：make test 全绿（见汇报 PASS 数）、make selfhost 完整 A/B
+405 passed / 0 failed、-Wall -Wextra -Werror 无警告、ASan/UBSan
+在 make test 内通过。未达成三项：mouc 自编 RSS 387.6MiB（>256）、
+mouc 体积 985KB（>768KB）、日志改需求 diff 2.75×（>1.5×），
+原因如上，留 M9 评估（GC/可变状态、代码体积、结构体线程化）。

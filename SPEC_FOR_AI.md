@@ -1,12 +1,15 @@
-# Moulang 规范（给 agent）v0.7 / M6（自举达成：编译器本体是 Moulang 程序，见 selfhost/；C 版退役为 bootstrap/ 存档）
+# Moulang 规范（给 agent）v0.8 / M8（自举达成：编译器本体是 Moulang 程序，见 selfhost/；C 版退役为 bootstrap/ 存档；M8 性能与标准库扩充见 DESIGN.md M8 节）
 
 写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
 `./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 构建 ELF
 （省略 `-o` 时输出 `build/<name>`）。两个后端，`--backend=c|asm` 选择
 （`--asm` 是 `--backend=asm` 的简写），默认 `c`：
-- `c`（对照后端）：生成 C（`build/<name>.c`），调用 cc 链接运行时
-  `runtime/mou_rt.c`。默认保留 C 是因为它先落地、是行为对照基准；
-  自举时编译器自身用 asm 后端构建，不受默认选择影响。
+- `c`（对照后端，M8 起链预编译运行时）：生成 C（`build/<name>.c`），
+  调用 cc 编译生成代码并链接预编译运行时对象 `runtime/mou_rt.o`
+  （不再每次重编 `runtime/mou_rt.c`；对象由 `make runtime` 产出一次）。
+  发布/拷贝 mouc 时须同时带 `runtime/mou_rt.h` 与 `runtime/mou_rt.o`；
+  对象缺失报 E_BUILD_001 并提示先 `make runtime`。默认保留 C 是因为
+  它先落地、是行为对照基准；自举时编译器自身用 asm 后端构建。
 - `asm`（M4）：直出 x86-64 汇编（`build/<name>.s`，AT&T 语法），只调用
   系统 `as`/`ld`（可用环境变量 `AS`/`LD` 覆盖）组装链接，**构建过程
   不调用 cc**。链接的是预编译运行时对象 `runtime/mou_rt.o`——它由
@@ -18,7 +21,7 @@
 两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
 生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
 失败在 stderr 输出单行 JSON 诊断（语义错误最多收集 20 个），以 1 退出。
-每条诊断带 `file` 字段（源文件路径，词法规范化后的拼写；运行时诊断无源位置时为 `""`）。
+每条诊断带 `file` 字段（源文件路径，词法规范化后的拼写；运行时诊断带触发点源位置，见「诊断格式」）。
 警告（`level:"warning"`）不导致失败，但应修复。
 可执行程序需要 `fn main(caps: Caps) -> Result<Unit, Err>`（或无参 main）；
 main 返回 Err 时运行时把 Err 以 JSON 打到 stderr 并以 1 退出，成功以 0 退出。
@@ -88,7 +91,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   最小权限分开授权。
 - **效应覆盖**：调用方效应集必须覆盖被调用方；直接用能力方法也一样
   （`Net.get` 需 `net`，`IoWrite.write`/`IoWriteDir.write` 需 `io.write`，
-  `IoRead.read`/`IoReadDir.read` 需 `io.read`，
+  `IoRead.read`/`IoReadDir.read`/`IoReadDir.list_dir` 需 `io.read`，
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
   `Args.list` 需 `args`，`Sys.*` 需 `sys`，
   `IoReadDir.realpath/stat` 需 `io.read`，`IoWriteDir.mkdir` 需 `io.write`）。
@@ -125,14 +128,14 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 
 ## 类型
 
-基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
+基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`、`Json`（M8：json.parse 的树值，见内置模块）。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
 `Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Clock/Rand/Proc/Args/Sys`、
 `Caps`（caps 集合，须先在 program 块声明 caps）、`Err`（`.code: Str`、`.message: Str`）、
 `Response`（`.body: Str`、`.status: Int`）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
 
 **无隐式转换。** 正例 `"price=" + price.str`；反例 `"price=" + price`（E_SEMA_002）。
-`.str` 可用于 Int/Float/Bool。`.len` 可用于 Str/Bytes/List/Map，返回 Int。
+`.str` 可用于 Int/Float/Bool。`.len` 可用于 Str/Bytes/List/Map，返回 Int（Json 用 `json.len`）。
 
 结构体：
 
@@ -166,12 +169,25 @@ total = total + 1  // 只有 mut 可赋值
   列表 `[1, 2, 3]`（元素同型，E_SEMA_002）。
 - 运算：`+ - * / %`（% 仅 Int）、比较 `< <= > >=`（同型数字或两 Str）、
   `== !=`（同型）、`&& ||`（Bool）、一元 `-`（数字）、`!`（Bool）。
-  `Str + Str` 是拼接；`Int + Float` 是错误（E_SEMA_002），先显式转换（M1 暂无转换函数，改字面量类型）。
+  `Str + Str` 是拼接；`Int + Float` 是错误（E_SEMA_002），先显式转换（`int.to_float`/`float.to_int`，M8）。
+  整数除法/取模向零截断；除零/取模零 panic E_ARITH_001；`INT64_MIN / -1` 回绕为 `INT64_MIN`、`INT64_MIN % -1` 为 0（定义回绕，不 UB）。
 - 索引：`list[i: Int]`、`map[k: Str]`。`list.get(i)`→`Option<T>`，`map.get(k)`→`Option<T>`。
 - 构造器：`ok(v)`→`Result<T, Err>`、`err(e)`→`Result<_, E>`、`some(v)`→`Option<T>`、`none()`→`Option<_>`。
 - `expr?` 只用于 `Result<T, E>`，得到 `T`；所在函数必须返回 `Result<_, E>` 且错误类型一致（E_SEMA_010/002）。
 - 内置模块（一种操作一个入口，模块形式；同名局部变量遮蔽模块名）：
-  - `json.int(body, key)` / `json.str` / `json.float` / `json.bool` → `Result<T, Err>`。
+  - `json.int(body, key)` / `json.str` / `json.float` / `json.bool` → `Result<T, Err>`：
+    扁平键查找（旧入口保留）。树形数据用下面的 json.parse 一组。
+  - `json.parse(body)`→`Result<Json, Err>`（M8）：真递归下降解析
+    object/array/string（`\u` 转义含 surrogate pair）/number/true/false/null。
+    重复 object key 后者胜（last wins）；嵌套超过 512 层 Err `E_JSON_002`
+    （不爆栈、不截断）；整数溢出 Int 时落到 Float 表示；尾随字符 Err。
+    `json.get(j, key)`→`Result<Json, Err>`：object 按 key，array 用十进制
+    index 字符串（如 `json.get(j, i.str)`）；`json.keys(j)`→`List<Str>`
+    （object 键升序，非 object 返回空表）；`json.len(j)`→`Int`
+    （object/array 条目数、Str 字节长、其它标量 0）；
+    `json.as_int/as_str/as_float/as_bool(j)`→`Result<T, Err>` 取标量
+    （as_float 接受 Int 并转换，其余严格，类型不符 E_JSON_002）。
+    Json 可存入结构体/List，深相等按树比较。
   - `str.find(haystack, needle, start)`→`Int`：从字节偏移 `start` 起首次出现位置，
     无则 -1；空 needle 在 clamp 后的 start 处命中。`start` 是重复扫描（HTML 表格、lexer）
     的唯一入口，不用切片再找。
@@ -184,13 +200,30 @@ total = total + 1  // 只有 mut 可赋值
     值语义不变，`==` 本来就按内容比。
   - `str.to_int(s)`→`Result<Int, Err>`：严格解析，可选 `-` + 纯数字、全串匹配；
     空格/`+`/下划线/溢出都是 Err `E_STR_001`，不回绕。
+  - `str.split(s, sep)`→`List<Str>`（M8）：按 sep 切分，Python 语义——
+    空 sep 返回 `[s]`；尾随 sep 产生尾随 `""`；`""` 按非空 sep 切得 `[""]`。
+  - `str.trim(s)`→`Str`（M8）：去首尾 space/tab/CR/LF。
+  - `str.contains(s, sub)`→`Bool`（M8）：子串包含（空 sub 为 true）。
+  - `str.join(xs, sep)`→`Str`（M8）：`xs: List<Str>` 以 sep 连接。
+  - `str.to_float(s)`→`Result<Float, Err>`（M8）：严格格式，可选 `-`、
+    数字、可选小数/指数、全串匹配；空格/`+`/inf/nan/hex 都是 Err
+    `E_STR_001`；溢出为 Err，不静默变 inf。
+  - `int.to_float(i)`→`Float`、`float.to_int(f)`→`Int`（M8）：显式转换；
+    float.to_int 向零截断、饱和到 Int 范围、NaN 得 0，无 UB。
+  - `float.format_fixed(x, digits)`→`Str`（M8）：定点格式化，digits
+    clamp 到 [0, 17]，printf 舍入（如 `float.format_fixed(2.5, 0)` 得 `"2"`）。
   - `list.push(xs, v)`→`List<T>`：返回追加后的新表头，**必须赋值回去**
     （`xs = list.push(xs, v)`，xs 须 `mut`）。底层数组容量够时复用（摊销 O(1) 建表），
     旧表头长度不变、看不到追加。没有 append 别名。
   - `list.sort(xs)`→`List<T>`：新表，稳定排序；只许 `List<Int>`/`List<Str>`
     （Float 的 NaN 无全序，结构体先抽键排序再查表）。
+  - `list.sort_by(xs, keys)`→`List<T>`（M8）：按同长度 `keys: List<Int>`
+    或 `List<Str>` 稳定升序排 xs（平行表同序重排）；降序用负 Int keys；
+    长度不一致 panic `E_INDEX_001`，不静默截断。
   - `map.empty()`→`Map<Str, T>`（由标注推断）；`map.put(m, k, v)`→`Map<Str, T>`：
-    同 push，返回新表头须赋值回去；更新已有键时先拷贝，旧表头看不到更新。
+    同 push，返回新表头须赋值回去。M8 起底层是持久化 treap（键哈希
+    优先级）：put 只路径拷贝 O(log n) 节点、不整表拷贝，旧表头看不到
+    更新、分支独立，值语义不变。
   - `map.keys(m)`→`List<Str>`：键升序——唯一的确定性迭代序（Map 本身无迭代语法）。
   - `err.make(code, message)`→`Err`：构造错误值（`return err(err.make("E_X_001", "..."))`）；
     读字段 `.code`/`.message`。错误码命名自负其责，别冒充内置码。
@@ -205,6 +238,10 @@ total = total + 1  // 只有 mut 可赋值
   `out.write(s: Str)`→`Result<Unit, Err>`；`inp.read()`→`Result<Str, Err>`；
   目录作用域：`dir_out.write(rel_path: Str, s: Str)`→`Result<Unit, Err>`、
   `dir_in.read(rel_path: Str)`→`Result<Str, Err>`（作用域规则见运行时行为）；
+  `dir_in.list_dir(rel)`→`Result<List<Str>, Err>`（M8，效应 `io.read`）：
+  列作用域内目录（rel 为 `"."` 表作用域根，或相对子目录），返回排序后
+  的名字（不含 `.`/`..`）；词法+realpath 包含复查，符号链接子目录
+  不能列到作用域外（Err E_CAP_001）。
   目录元数据（M6）：`dir_in.realpath(rel)`→`Result<Str, Err>`（规范路径，
   可指向作用域外——只暴露存在性与规范拼写、不暴露内容，编译器靠它诊断
   import 符号链接逃逸）、`dir_in.stat(rel)`→`Result<Int, Err>`
@@ -238,6 +275,9 @@ total = total + 1  // 只有 mut 可赋值
 | `mem_mb` | 运行时堆分配累计字节（arena 不回收，累计≈驻留；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲） | 每次分配前 | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
 | `net_bytes` | `net.get` 响应 body 字节累计（不含响应头） | 每次响应；下载中途已确定超限即杀 curl | 该次 `net.get` 返回 Err `E_BUDGET`，body 丢弃不截断 |
 
+cpu 检查摊销（M8）：检查点每 1024 次才读一次时钟（首次必查，
+`cpu_ms: 0` 仍立即失败），超限检出延迟至多 1023 个检查点；超限仍
+panic `E_BUDGET`，预算语义不变，只是精度放宽到该粒度。
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
@@ -250,6 +290,11 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 ```
 
 按 `code` 修，不要解析 message 散文。`candidates` 是名字修正候选；`chain` 是效应传播链。
+运行时诊断（M8）同样带触发点 `file`/`line`/`col`（生成代码在能力/模块
+调用、while、函数入口、索引、整数除法处记录位置）、message 含尝试值与
+作用域（如尝试的 host/路径 + scope），`fix_hint` 非空。嵌套调用时位置
+取最内层/最后求值的调用点。用户自造 Err（err.make）无捕获位置，
+file 为 `""`、line/col 为 0。运行时诊断的 `expected` 目前为空字符串。
 
 ## 错误码表
 
@@ -288,11 +333,11 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 | E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时（.c 或预编译 .o）缺失 / 系统 crt 对象缺失 |
 | E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
 | E_BUILD_003 | asm 后端 as 组装或 ld 链接失败（诊断含生成 .s 路径） |
-| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / proc 命令形式非法 / 能力种类不符） |
+| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符；message 带尝试值+scope，fix_hint 非空） |
 | E_IO_002 | 运行时文件打开/写入失败 |
 | E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
-| E_JSON_001 | json.* 键不存在 |
-| E_JSON_002 | json.* 值类型不符 |
+| E_JSON_001 | json.* 键不存在 / json.parse 语法错误 |
+| E_JSON_002 | json.* 值类型不符 / json.parse 嵌套超过 512 层 |
 | E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3） |
 | E_CONTRACT_001 | 契约违反（结构化 panic，退出码 3，含 function/contract/line/col） |
 | E_STACK_001 | 递归深度超过 8192（结构化 panic，退出码 3） |
@@ -300,13 +345,21 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 | E_INDEX_001 | 运行时索引越界 / Map 键不存在（结构化 panic，退出码 3） |
 | E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
 | E_MAIN_001 | main 返回非 Err 类型的 Err |
-| E_STR_001 | str.to_int 解析失败（非纯整数/溢出） |
+| E_STR_001 | str.to_int/str.to_float 解析失败（格式非法/溢出） |
 
-## 运行时行为（M5）
+## 运行时行为（M5，M8 更新）
 
 - 能力在启动时按 program 块 caps 构建；每次效应调用运行时复查作用域：
   `net.get` 的 URL host 必须与 `net.allow("host")` 精确一致，否则 Err E_CAP_001（不发请求）。
-  网络经系统 curl 子进程（无 shell），10 秒超时；curl 缺失返回 E_NET_001。
+  网络经系统 curl 子进程（无 shell），10 秒超时、不跟随重定向；curl 缺失返回 E_NET_001。
+  DNS rebinding 防护（M8）：scope 是 IP 字面量（含私网/回环）视为显式声明，
+  允许直连（本地测试用 `127.0.0.1`）；scope 是 hostname 时运行时先解析，
+  任一解析地址落入私网/回环/link-local/CGNAT/保留/多播/文档段
+  （含 IPv4-mapped 私网）即 Err E_CAP_001（message 带 host 与解析 IP），
+  校验后以 curl `--resolve` 固定到第一个已校验地址（curl 不再重解析，
+  无 TOCTOU），并 `--noproxy "*"` 防代理环境变量绕过。剩余边界：只固定
+  第一个已校验地址、无多地址回退；TLS 仍按 hostname 校验证书/SNI。
+  URL 拒绝 userinfo 与非法 port；支持 IPv6 字面量 `[::1]:port`。
 - `io.write` 作用域是文件路径：进程内首次写截断、后续追加。打印到终端用
   `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
 - `io.read_dir("dir")` / `io.write_dir("dir")`（M5）：作用域是目录，每次调用传相对路径。
@@ -314,8 +367,9 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
   目标（读）或父目录（写）存在时再做 realpath 包含检查，目录内符号链接指到外面同样拦截。
   树内 `a/../b.txt` 合法。写语义同 io.write（首次截断、后续追加，按解析后完整路径计）。
   编译器自举用法：`io.read_dir("src")` 读多文件源码、`io.write_dir("build")` 写生成代码。
-  旧单文件作用域不变。没有列目录能力：要读哪些文件由程序自己知道（import 图/args）。
-- `json.int/str/float/bool` 是最小键查找解析：键缺失 E_JSON_001，类型不符 E_JSON_002。
+  旧单文件作用域不变。列目录用 `list_dir`（M8，见能力方法），同样受作用域复查。
+- `json.int/str/float/bool` 是最小键查找解析：键缺失 E_JSON_001，类型不符 E_JSON_002；
+  树形数据用 `json.parse` 一组（M8，见内置模块）。
 - 预算强制与 `@limit` 扣费见上文；契约运行时检查见「契约」节。
 - 递归深度上限 8192 层函数激活（main 算 1 层），超限 `E_STACK_001`
   结构化 panic 退出 3，不段错误。
@@ -328,30 +382,33 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
   `exit_code`；无法 exec、被信号杀、120 秒超时、stdout/stderr 任一超过
   16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
-- 内存不回收（arena 式泄漏），长驻程序等后续里程碑再评估。
-- **asm 后端值表示**：所有值统一为运行时装箱模型 `MouVal`（128 字节
-  栈槽，按指针传参）；Int/Float/Bool 算术与比较、短路逻辑、控制流
-  直接汇编（Float 走 xmm 寄存器），复杂操作（容器、Result/Option
-  构造、能力、json）调用运行时 `mou_asm_*` 辅助函数。结构体是
-  按字段序排列的 MouVal 槽数组的堆装箱。求值顺序左到右（C 后端
-  的实参求值顺序由 cc 决定、未规定；写程序不要依赖副作用顺序）。
+- 内存不回收（块式 arena，M8 起 4MiB 块 bump 分配；运行时内部 scratch
+  缓冲走 free list 复用，程序值仍不回收），长驻程序等后续里程碑再评估。
+- **asm 后端值表示（M8）**：运行时装箱模型 `MouVal` 缩为 40 字节
+  （tag+union payload），复杂值占 48 字节栈槽、按指针传参；
+  Int/Float/Bool 局部/参数拆箱为 8 字节槽，算术与比较、短路逻辑、
+  控制流直接汇编（Float 走 xmm 寄存器），复杂操作（容器、Result/Option
+  构造、能力、json）调用运行时 `mou_asm_*` 辅助函数。结构体字段紧凑
+  布局（标量字段 8 字节）+ rodata 描述符深相等。求值顺序左到右
+  （C 后端的实参求值顺序由 cc 决定、未规定；不要依赖副作用顺序）。
+- **二进制瘦身（M8）**：两后端链接均 `--gc-sections` + strip；
+  任务二进制实测 27–60KB（见 BENCH.md M8 节）。
 - **mem 预算计量两后端可差**：`mem_mb` 计运行时堆分配累计；asm 后端
   的装箱分配次数/大小与 C 后端不完全相同（如 Result/Option 构造在
   asm 后端有一次堆装箱），所以恰好卡在边界的程序超限时点可能不同。
   cpu/net_bytes/@limit 计量两后端一致。
 
-## M6 边界（还没做）
+## M8 边界（还没做）
 
-无 Int↔Float 转换函数（`str.to_int` 有，`str.to_float` 无——价格类数据用整数分）；
 无 match/if-let（Option 取值靠 `option.or`，Result 检查靠 `result.is_ok` + `?`）；
-无字符串 split/trim/contains（`str.find`+`str.slice` 循环代替）；
-无列目录能力；字段/索引不可赋值（容器更新靠 push/put 返回新表头赋值回去，
-结构体里的 List 字段不能原地追加——AST 类结构用下标/表头线程化设计）；
+无 starts_with（`str.contains`+`str.slice` 代替）；字段/索引不可赋值
+（容器更新靠 push/put 返回新表头赋值回去，结构体里的 List 字段不能
+原地追加——AST 类结构用下标/表头线程化设计）；
 asm 后端仅 Linux x86-64，
 运行时仍是 cc 预编译的 bootstrap 对象（生成代码不依赖 cc，运行时
-对象由 `make runtime` 产出一次）；asm 后端栈帧比 C 后端大（每值
-128 字节槽），局部变量很多的函数深递归可能在触到 8192 层深度上限
-前先耗尽系统栈；
+对象由 `make runtime` 产出一次；C 后端同样链该预编译对象）；
+asm 后端栈帧仍比 C 后端大（复杂值 48 字节槽），局部变量很多的函数
+深递归可能在触到 8192 层深度上限前先耗尽系统栈；
 `err(e)` 的成功类型靠上下文匹配；深相等递归深度随嵌套深度（极深嵌套可能爆栈）；
 cpu/mem 预算不含子进程（curl/proc 由各自超时/输出上限约束）；
 未声明 budget 字段无上限（写程序时应显式声明）。

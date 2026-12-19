@@ -337,14 +337,16 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
              "cannot write '" + genpath + "'")
   }
   if backend_asm == 0 {
-    let rt_dir = mn_locate_runtime(caps, "mou_rt.c")?
+    let rt_dir = mn_locate_runtime(caps, "mou_rt.o")?
     if rt_dir.len == 0 {
-      dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "runtime/mou_rt.c",
-               "run mouc from the repository root or keep runtime/ next to mouc",
-               "runtime not found (looked for runtime/mou_rt.c)")
+      dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "runtime/mou_rt.o",
+               "build the runtime object once with `make runtime` and keep runtime/ (mou_rt.h + mou_rt.o) next to mouc or run from the repository root",
+               "prebuilt runtime object not found (looked for runtime/mou_rt.o)")
     }
     let run = caps.cc.run(["-std=gnu11", "-Wall", "-Wextra", "-O2",
-      "-I" + rt_dir, genpath, rt_dir + "/mou_rt.c", "-o", outpath])
+      "-ffunction-sections", "-fdata-sections",
+      "-I" + rt_dir, genpath, rt_dir + "/mou_rt.o",
+      "-Wl,--gc-sections", "-s", "-o", outpath])
     if !result.is_ok(run) {
       dg_fatal(caps, "E_BUILD_002", cur_file, 0, 0, "cc success",
                "inspect the generated C file named in the message",
@@ -424,7 +426,8 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
              "assembler failed for '" + srcpath + "' (generated " +
                genpath + ")")
   }
-  let run_ld = caps.ld.run(["-no-pie", "-o", outpath,
+  let run_ld = caps.ld.run(["-no-pie", "--gc-sections", "-s",
+    "-o", outpath,
     "--dynamic-linker", dynlinker, crt1, crti, objpath,
     rt_dir + "/mou_rt.o", "-lc", crtn])
   if !result.is_ok(run_ld) {

@@ -1,0 +1,13 @@
+program m8_dns_localhost {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 1048576 }
+  caps { out: io.write("/dev/stdout"), net: net.allow("localhost") }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, net]
+  requires true
+{
+  // scope is a hostname that resolves to loopback: the DNS rebinding
+  // guard must refuse it (declare the IP literal to allow local tests)
+  let resp = caps.net.get("http://localhost:18765/price.json")?
+  caps.out.write(resp.body)?
+  return ok(unit)
+}

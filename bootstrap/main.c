@@ -920,7 +920,7 @@ static Type *resolve_type(Node *n) {
   static const char *named[] = {"Err", "Net", "IoRead", "IoWrite",
                                 "IoReadDir", "IoWriteDir", "Clock",
                                 "Rand", "Proc", "Args", "Caps", "Response",
-                                "ProcResult", "Sys", NULL};
+                                "ProcResult", "Sys", "Json", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
     if (!strcmp(name, "Caps") && !has_caps_decl)
       sema_diag("error", "E_SEMA_006", n, "caps { ... } in program block",
@@ -933,7 +933,7 @@ static Type *resolve_type(Node *n) {
   static const char *all[] = {"Int","Float","Bool","Str","Bytes","Unit","List",
     "Map","Option","Result","Err","Net","IoRead","IoWrite","IoReadDir",
     "IoWriteDir","Clock","Rand",
-    "Proc","Args","Caps","Response","ProcResult","Sys", NULL};
+    "Proc","Args","Caps","Response","ProcResult","Sys","Json", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
@@ -948,7 +948,8 @@ static void undefined_name(Node *n, const char *name) {
   for (int i = 0; i < nvars && np < 200; i++) pool[np++] = vars[i].name;
   for (int i = 0; i < nfns && np < 240; i++) pool[np++] = fns[i].name;
   static const char *bi[] = {"ok","err","some","none","unit","json","map",
-                             "str","list","err","option","result",NULL};
+                             "str","list","err","option","result","int",
+                             "float",NULL};
   for (int i = 0; bi[i] && np < 256; i++) pool[np++] = bi[i];
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", n, "defined name",
@@ -960,7 +961,7 @@ static void undefined_name(Node *n, const char *name) {
    like json.int; a local variable with the same name shadows it */
 static int is_module_name(const char *name) {
   static const char *mods[] = {"json","map","str","list","err","option",
-                               "result",NULL};
+                               "result","int","float",NULL};
   for (int i = 0; mods[i]; i++) if (!strcmp(name, mods[i])) return 1;
   return 0;
 }
@@ -1063,6 +1064,36 @@ static Type *check_call(Node *n) {
           return ty_make(TY_RESULT, "Result", &ty_float, err_ty); }
         if (!strcmp(m, "bool")) { check_args(n, 1, want, 2, what);
           return ty_make(TY_RESULT, "Result", &ty_bool, err_ty); }
+        Type *json_ty = ty_make(TY_NAMED, intern("Json"), NULL, NULL);
+        if (!strcmp(m, "parse")) {
+          Type *w[1] = {&ty_str};
+          check_args(n, 1, w, 1, what);
+          return ty_make(TY_RESULT, "Result", json_ty, err_ty);
+        }
+        if (!strcmp(m, "get")) {
+          Type *w[2] = {json_ty, &ty_str};
+          check_args(n, 1, w, 2, what);
+          return ty_make(TY_RESULT, "Result", json_ty, err_ty);
+        }
+        if (!strcmp(m, "keys")) {
+          Type *w[1] = {json_ty};
+          check_args(n, 1, w, 1, what);
+          return ty_make(TY_LIST, "List", &ty_str, NULL);
+        }
+        if (!strcmp(m, "len")) {
+          Type *w[1] = {json_ty};
+          check_args(n, 1, w, 1, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "as_int") || !strcmp(m, "as_str") ||
+            !strcmp(m, "as_float") || !strcmp(m, "as_bool")) {
+          Type *w[1] = {json_ty};
+          check_args(n, 1, w, 1, what);
+          Type *inner = !strcmp(m, "as_int") ? &ty_int :
+                        !strcmp(m, "as_str") ? &ty_str :
+                        !strcmp(m, "as_float") ? &ty_float : &ty_bool;
+          return ty_make(TY_RESULT, "Result", inner, err_ty);
+        }
       }
       if (!strcmp(mod, "str")) {
         if (!strcmp(m, "find")) {
@@ -1091,17 +1122,89 @@ static Type *check_call(Node *n) {
           return ty_make(TY_RESULT, "Result", &ty_int, err_ty);
         }
       }
+      if (!strcmp(mod, "str")) {
+        if (!strcmp(m, "split")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return ty_make(TY_LIST, "List", &ty_str, NULL);
+        }
+        if (!strcmp(m, "trim")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "contains")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return &ty_bool;
+        }
+        if (!strcmp(m, "to_float")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return ty_make(TY_RESULT, "Result", &ty_float, err_ty);
+        }
+        if (!strcmp(m, "join")) {
+          Type *list_str = ty_make(TY_LIST, "List", &ty_str, NULL);
+          Type *want[2] = {list_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return &ty_str;
+        }
+      }
+      if (!strcmp(mod, "int") && !strcmp(m, "to_float")) {
+        Type *want[1] = {&ty_int};
+        check_args(n, 1, want, 1, what);
+        return &ty_float;
+      }
+      if (!strcmp(mod, "float")) {
+        if (!strcmp(m, "to_int")) {
+          Type *want[1] = {&ty_float};
+          check_args(n, 1, want, 1, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "format_fixed")) {
+          Type *want[2] = {&ty_float, &ty_int};
+          check_args(n, 1, want, 2, what);
+          return &ty_str;
+        }
+      }
       if (!strcmp(mod, "list") &&
-          (!strcmp(m, "push") || !strcmp(m, "sort"))) {
+          (!strcmp(m, "push") || !strcmp(m, "sort") ||
+           !strcmp(m, "sort_by"))) {
         if (n->nkids < 2) {
-          check_args(n, 1, NULL, !strcmp(m, "push") ? 2 : 1, what);
+          check_args(n, 1, NULL, !strcmp(m, "sort") ? 1 : 2, what);
           return &ty_unknown;
         }
         Type *lt = check_expr(n->kids[1]);
         if (lt->kind != TY_LIST && lt->kind != TY_UNKNOWN)
           sema_diag("error", "E_SEMA_002", n->kids[1], "List",
-            "list.push/list.sort take a List as first argument",
+            "list.push/list.sort/list.sort_by take a List as first argument",
             NULL, NULL, "%s: expected List, found non-List", what);
+        if (!strcmp(m, "sort_by")) {
+          if (n->nkids != 3)
+            sema_diag("error", "E_SEMA_003", n, "two arguments",
+              "list.sort_by(xs, keys) sorts xs by parallel Int/Str keys",
+              NULL, NULL, "list.sort_by takes 2 argument(s), found %d",
+              n->nkids - 1);
+          if (n->nkids > 2) {
+            Type *kt = check_expr(n->kids[2]);
+            if (kt->kind != TY_LIST && kt->kind != TY_UNKNOWN)
+              sema_diag("error", "E_SEMA_002", n->kids[2],
+                "List<Int> or List<Str>",
+                "list.sort_by keys must be a List<Int> or List<Str>",
+                NULL, NULL, "list.sort_by: expected List keys, found non-List");
+            else if (kt->kind == TY_LIST && kt->a->kind != TY_INT &&
+                     kt->a->kind != TY_STR && kt->a->kind != TY_UNKNOWN) {
+              char es[160]; type_str(kt->a, es, sizeof es);
+              sema_diag("error", "E_SEMA_002", n->kids[2],
+                "List<Int> or List<Str>",
+                "list.sort_by keys must be Int or Str",
+                NULL, NULL, "list.sort_by does not sort by List<%s>", es);
+            }
+          }
+          for (int i = 3; i < n->nkids; i++) check_expr(n->kids[i]);
+          return lt->kind == TY_LIST ? lt
+            : ty_make(TY_LIST, "List", &ty_unknown, NULL);
+        }
         if (!strcmp(m, "push")) {
           if (n->nkids != 3)
             sema_diag("error", "E_SEMA_003", n, "two arguments",
@@ -1222,12 +1325,16 @@ static Type *check_call(Node *n) {
       }
       static const char *pool[] = {"int","str","float","bool","empty","put",
         "keys","find","slice","byte_at","intern","to_int","push","sort",
-        "make","or","is_ok"};
-      char cand[512]; candidates_json(m, pool, 17, cand, sizeof cand);
+        "make","or","is_ok","split","trim","contains","join","to_float",
+        "sort_by","parse","get","len","as_int","as_str","as_float",
+        "as_bool","format_fixed"};
+      char cand[512]; candidates_json(m, pool, 31, cand, sizeof cand);
       sema_diag("error", "E_SEMA_006", callee, "known module function",
-        "json: int/str/float/bool; str: find/slice/byte_at/intern/to_int; "
-        "list: push/sort; map: empty/put/keys; err: make; option: or; "
-        "result: is_ok",
+        "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/"
+        "as_float/as_bool; str: find/slice/byte_at/intern/to_int/"
+        "to_float/split/trim/contains/join; list: push/sort/sort_by; "
+        "map: empty/put/keys; err: make; option: or; result: is_ok; "
+        "int: to_float; float: to_int/format_fixed",
         cand, NULL, "unknown function '%s.%s'", mod, m);
       for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
       return &ty_unknown;
@@ -1259,6 +1366,15 @@ static Type *check_call(Node *n) {
       check_args(n, 1, want, 1, "IoReadDir.read");
       require_effect("io.read", n, "IoReadDir.read");
       return ty_make(TY_RESULT, "Result", &ty_str,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir") &&
+        !strcmp(m, "list_dir")) {
+      Type *want[1] = {&ty_str};
+      check_args(n, 1, want, 1, "IoReadDir.list_dir");
+      require_effect("io.read", n, "IoReadDir.list_dir");
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_LIST, "List", &ty_str, NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") && !strcmp(m, "write")) {
@@ -2241,6 +2357,7 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
       else if (!strcmp(t->name, "Response")) snprintf(buf, cap, "MouResponse");
       else if (!strcmp(t->name, "Caps")) snprintf(buf, cap, "MouCapsGen");
       else if (!strcmp(t->name, "ProcResult")) snprintf(buf, cap, "MouProcResult");
+      else if (!strcmp(t->name, "Json")) snprintf(buf, cap, "MouJson");
       else if (!strcmp(t->name, "Net") || !strcmp(t->name, "IoRead") ||
                !strcmp(t->name, "IoWrite") || !strcmp(t->name, "IoReadDir") ||
                !strcmp(t->name, "IoWriteDir") || !strcmp(t->name, "Clock") ||
@@ -2307,6 +2424,7 @@ static void gen_box_expr(Node *n) {
     case TY_NAMED:
       if (!strcmp(t->name, "Err")) fn = "mou_box_err";
       else if (!strcmp(t->name, "Response")) fn = "mou_box_response";
+      else if (!strcmp(t->name, "Json")) fn = "mou_box_json";
       else fn = "mou_box_cap";
       break;
     default: break;
@@ -2362,6 +2480,7 @@ static void gen_box_var(const char *name, Type *t) {
     case TY_NAMED:
       if (!strcmp(t->name, "Err")) fn = "mou_box_err";
       else if (!strcmp(t->name, "Response")) fn = "mou_box_response";
+      else if (!strcmp(t->name, "Json")) fn = "mou_box_json";
       else fn = "mou_box_cap";
       break;
     default: break;
@@ -2394,6 +2513,10 @@ static void gen_unbox_var(const char *val, Type *t) {
   }
   if (type_is_ptr_boxed(t)) {
     fprintf(out, "(*(%s *)(%s).ptr)", ct, val);
+    return;
+  }
+  if (t->kind == TY_NAMED && !strcmp(t->name, "Json")) {
+    fprintf(out, "(%s)", val); /* Json already is a MouVal */
     return;
   }
   const char *field = "i";
@@ -2431,7 +2554,14 @@ static void gen_eq_expr(Node *l, Node *r) {
   fputc('(', out); gen_expr(l); fputs(" == ", out); gen_expr(r); fputc(')', out);
 }
 
-static void gen_call(Node *n) {
+/* M8: record the call site for runtime diagnostics */
+static void gen_diag_site(Node *n) {
+  fputs("mou_diag_file = ", out);
+  print_c_string(n->file ? n->file : "");
+  fprintf(out, "; mou_diag_line = %d; mou_diag_col = %d; ",
+          n->line, n->col);
+}
+static void gen_call_inner(Node *n) {
   Node *callee = n->kids[0];
   if (callee->kind == N_MEMBER) {
     Node *base = callee->kids[0];
@@ -2440,7 +2570,10 @@ static void gen_call(Node *n) {
       const char *mod = base->text;
       if (!strcmp(mod, "json")) {
         fprintf(out, "mou_json_%s(", m);
-        gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
+        for (int i = 1; i < n->nkids; i++) {
+          if (i > 1) fputs(", ", out);
+          gen_expr(n->kids[i]);
+        }
         fputc(')', out);
         return;
       }
@@ -2487,7 +2620,8 @@ static void gen_call(Node *n) {
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir")) {
       fprintf(out, "mou_cap_io_read_dir%s(", !strcmp(m, "read") ? "" :
-              !strcmp(m, "realpath") ? "_realpath" : "_stat");
+              !strcmp(m, "realpath") ? "_realpath" :
+              !strcmp(m, "list_dir") ? "_list_dir" : "_stat");
       gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
@@ -2566,6 +2700,19 @@ static void gen_call(Node *n) {
   fputs(" 0; })", out);
 }
 
+static void gen_call(Node *n) {
+  Node *callee = n->kids[0];
+  if (callee->kind == N_MEMBER) {
+    /* capability/module/list/map method: record site, then call */
+    fputs("({ ", out);
+    gen_diag_site(n);
+    gen_call_inner(n);
+    fputs("; })", out);
+    return;
+  }
+  gen_call_inner(n);
+}
+
 static void gen_expr(Node *n) {
   switch (n->kind) {
     case N_INT: {
@@ -2641,7 +2788,9 @@ static void gen_expr(Node *n) {
     case N_INDEX: {
       Type *bt = n->kids[0]->ty;
       int id = tmp_counter++;
-      fprintf(out, "({ MouVal _ix%d = ", id);
+      fputs("({ ", out);
+      gen_diag_site(n);
+      fprintf(out, "MouVal _ix%d = ", id);
       if (bt && bt->kind == TY_MAP) fputs("mou_map_get_val(", out);
       else fputs("mou_list_get_val(", out);
       gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]);
@@ -2681,8 +2830,11 @@ static void gen_expr(Node *n) {
         return;
       }
       if ((!strcmp(op, "/") || !strcmp(op, "%")) && lt && lt->kind == TY_INT) {
+        fputs("({ ", out);
+        gen_diag_site(n);
         fprintf(out, "%s(", !strcmp(op, "/") ? "mou_idiv" : "mou_imod");
-        gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
+        gen_expr(n->kids[0]); fputs(", ", out); gen_expr(n->kids[1]);
+        fputs("); })", out);
         return;
       }
       if (lt && lt->kind == TY_STR &&
@@ -2862,7 +3014,9 @@ static void gen_stmt(Node *n) {
       return;
     case N_WHILE:
       fputs("while (", out); gen_expr(n->kids[0]);
-      fputs(") {\nmou_budget_checkpoint();\n", out);
+      fputs(") {\n", out);
+      gen_diag_site(n);
+      fputs("\nmou_budget_checkpoint();\n", out);
       for (int i = 0; i < n->kids[1]->nkids; i++)
         gen_stmt(n->kids[1]->kids[i]);
       fputs("}\n", out);
@@ -2938,6 +3092,10 @@ static void gen_eq_field(Type *t, const char *a, const char *b) {
   }
   if (t && t->kind == TY_NAMED && !strcmp(t->name, "Response")) {
     fprintf(out, "mou_val_eq(mou_box_response(%s), mou_box_response(%s))", a, b);
+    return;
+  }
+  if (t && t->kind == TY_NAMED && !strcmp(t->name, "Json")) {
+    fprintf(out, "mou_val_eq(%s, %s)", a, b);
     return;
   }
   if (t && t->kind == TY_NAMED) {
@@ -3023,6 +3181,8 @@ static void codegen(Node *root, const char *srcpath) {
     fprintf(out, "%s _mou_result = ", rt);
     gen_default(f->ret);
     fputs(";\n", out);
+    gen_diag_site(f->node);
+    fputs("\n", out);
     fprintf(out, "mou_depth_enter(");
     print_c_string(f->name);
     fputs(");\n", out);
@@ -3109,45 +3269,48 @@ static void codegen(Node *root, const char *srcpath) {
    crt1.o/crti.o/crtn.o + libc.so and the dynamic linker, all located by
    searching the standard library directories (no cc query).
  *
- * Value representation: every Moulang value is a MouVal (128 bytes, the
- * runtime's boxing model) in a fixed stack slot. Generated functions use
+ * Value representation: every Moulang value is a MouVal (40 bytes, the
+ * runtime's boxing model) in a 48-byte stack slot; Int/Float/Bool
+ * locals and parameters are unboxed 8-byte slots. Generated functions use
  * a pointer ABI: void mou_fn_<name>(MouVal *out, MouVal *arg0, ...)
  * (System V AMD64: out/arg0..arg4 in rdi,rsi,rdx,rcx,r8,r9, further
  * args on the stack; rsp is 16-byte aligned at every call). Int/Float/
  * Bool arithmetic, comparisons, short-circuit logic and control flow are
  * emitted directly (Float in xmm registers, stored in MouVal.f);
  * complex operations call the mou_asm_* runtime helpers, which adapt
- * the pointer ABI to the native runtime. User structs are MOU_TAG_PTR
- * boxes holding one MouVal slot per field in declaration order;
+ * the pointer ABI to the native runtime. User structs are compact
+ * field-packed boxes with a rodata descriptor (see mou_rt.h);
  * List/Map/Option/Result/Caps/ProcResult use the same heap boxing as
- * the C backend. Every MouVal slot is fully zeroed before its tag and
- * payload are stored, so byte-compare equality (mou_val_eq) behaves as
- * in the C backend. Argument/operand evaluation order is left-to-right.
+ * the C backend. Stores write tag + payload only; deep equality reads
+ * tag + payload, so it behaves as in the C backend. Each function is
+ * emitted in its own .text section for --gc-sections. Argument/operand
+ * evaluation order is left-to-right.
  *
  * Output is deterministic: no timestamps, paths, addresses or random
  * labels; string/float constants are interned in first-use order and
  * labels are sequential, so the same source always yields byte-identical
  * assembly (the self-hosting A/B comparison premise). */
 
-/* MouVal layout (runtime/mou_rt.h): tag@0 i@8 f@16 s@24 err@40 resp@72
-   cap@96 ptr@112 size@120, sizeof 128 */
-#define ASM_VAL_SIZE 128
+/* MouVal layout (runtime/mou_rt.h): tag@0, payload union@8 (i/f/s/err/
+   resp/cap/ptr+size), sizeof 40; complex slots are 48 bytes */
+#define ASM_VAL_SIZE 40
+#define ASM_SLOT_SIZE 48
 #define ASM_F_TAG 0
 #define ASM_F_I 8
-#define ASM_F_F 16
-#define ASM_F_S_DATA 24
-#define ASM_F_S_LEN 32
-#define ASM_F_RESP_BODY_DATA 72
-#define ASM_F_RESP_BODY_LEN 80
-#define ASM_F_RESP_STATUS 88
-#define ASM_F_ERR_CODE_DATA 40
-#define ASM_F_ERR_CODE_LEN 48
-#define ASM_F_ERR_MSG_DATA 56
-#define ASM_F_ERR_MSG_LEN 64
-#define ASM_F_CAP_KIND 96
-#define ASM_F_CAP_SCOPE 104
-#define ASM_F_PTR 112
-#define ASM_F_SIZE 120
+#define ASM_F_F 8
+#define ASM_F_S_DATA 8
+#define ASM_F_S_LEN 16
+#define ASM_F_RESP_BODY_DATA 8
+#define ASM_F_RESP_BODY_LEN 16
+#define ASM_F_RESP_STATUS 24
+#define ASM_F_ERR_CODE_DATA 8
+#define ASM_F_ERR_CODE_LEN 16
+#define ASM_F_ERR_MSG_DATA 24
+#define ASM_F_ERR_MSG_LEN 32
+#define ASM_F_CAP_KIND 8
+#define ASM_F_CAP_SCOPE 16
+#define ASM_F_PTR 8
+#define ASM_F_SIZE 16
 enum { ASM_TAG_UNIT, ASM_TAG_INT, ASM_TAG_FLOAT, ASM_TAG_BOOL, ASM_TAG_STR,
        ASM_TAG_ERR, ASM_TAG_RESPONSE, ASM_TAG_CAP, ASM_TAG_PTR,
        ASM_TAG_LIST, ASM_TAG_MAP, ASM_TAG_OPTION, ASM_TAG_RESULT,
@@ -3188,7 +3351,7 @@ static int asm_intern_float(uint64_t bits) {
 /* per-function frame state. A slot is identified by its offset: the
    distance from %rbp down to the slot's first byte, so the slot lives
    at -off(%rbp) and field f at -(off-f)(%rbp). */
-typedef struct { int uid; int off; } AsmSlot;
+typedef struct { int uid; int off; int kind; } AsmSlot; /* kind: 0 boxed, 1 Int, 2 Float, 3 Bool */
 static AsmSlot *asm_slots; static int asm_nslots, asm_capslots;
 static int asm_result_off, asm_epilogue_label, asm_label_counter;
 static int asm_temp_cursor; /* frame offset where temp slots start */
@@ -3201,18 +3364,77 @@ static void asm_emit(const char *fmt, ...) {
   va_end(ap);
 }
 static int asm_new_label(void) { return asm_label_counter++; }
-static void asm_slot_add(int uid, int off) {
+static void asm_slot_add(int uid, int off, int kind) {
   if (asm_nslots == asm_capslots) {
     asm_capslots = asm_capslots ? asm_capslots * 2 : 64;
     asm_slots = realloc(asm_slots, asm_capslots * sizeof(AsmSlot));
     if (!asm_slots) exit(2);
   }
-  asm_slots[asm_nslots++] = (AsmSlot){uid, off};
+  asm_slots[asm_nslots++] = (AsmSlot){uid, off, kind};
 }
 static int asm_slot_off(int uid) {
   for (int i = asm_nslots - 1; i >= 0; i--)
     if (asm_slots[i].uid == uid) return asm_slots[i].off;
   return 0; /* unreachable in a sema-clean program */
+}
+static int asm_slot_kind(int uid) {
+  for (int i = asm_nslots - 1; i >= 0; i--)
+    if (asm_slots[i].uid == uid) return asm_slots[i].kind;
+  return 0;
+}
+static int asm_scalar_kind(Type *t) {
+  if (t && (t->kind == TY_INT || t->kind == TY_FLOAT ||
+            t->kind == TY_BOOL))
+    return (int)t->kind;
+  return 0;
+}
+/* compact struct field kinds (runtime/mou_rt.h descriptor) */
+static int asm_field_kind(Type *t) {
+  if (!t) return 0;
+  switch (t->kind) {
+    case TY_INT: return 0;
+    case TY_FLOAT: return 1;
+    case TY_BOOL: return 2;
+    case TY_UNIT: return 3;
+    case TY_STR: return 4;
+    case TY_BYTES: return 16;
+    case TY_LIST: return 8;
+    case TY_MAP: return 9;
+    case TY_OPTION: return 10;
+    case TY_RESULT: return 11;
+    case TY_NAMED:
+      if (!strcmp(t->name, "Err")) return 5;
+      if (!strcmp(t->name, "Response")) return 6;
+      if (!strcmp(t->name, "Caps")) return 13;
+      if (!strcmp(t->name, "ProcResult")) return 14;
+      if (!strcmp(t->name, "Json")) return 15;
+      if (find_struct(t->name)) return 12;
+      return 7;
+    default: return 0;
+  }
+}
+static int asm_field_size(int kind) {
+  static const int sizes[] = {8, 8, 8, 8, 16, 32, 24, 16, 16, 16, 16,
+                              16, 16, 16, 16, 40, 16};
+  return sizes[kind];
+}
+static int asm_field_tag(int kind) {
+  static const int tags[] = {1, 2, 3, 0, 4, 5, 6, 7, 9, 10, 11, 12,
+                             13, 14, 15, 0, 4};
+  return tags[kind];
+}
+static int asm_struct_field_off(StructInfo *s, int fidx) {
+  int off = 0;
+  for (int j = 0; j < fidx; j++)
+    off += asm_field_size(asm_field_kind(s->ftypes[j]));
+  return off;
+}
+static void asm_diag_site(Node *n) {
+  asm_emit("    leaq .Lstr%d(%%rip), %%rax\n",
+           asm_intern_cstr(n->file ? n->file : ""));
+  asm_emit("    movq %%rax, mou_diag_file(%%rip)\n");
+  asm_emit("    movq $%d, mou_diag_line(%%rip)\n", n->line);
+  asm_emit("    movq $%d, mou_diag_col(%%rip)\n", n->col);
 }
 static int asm_temp_claim(int n) {
   int base = asm_temp_top;
@@ -3222,7 +3444,7 @@ static int asm_temp_claim(int n) {
 }
 static void asm_temp_release(int n) { asm_temp_top -= n; }
 static int asm_temp_off(int idx) {
-  return asm_temp_cursor + (idx + 1) * ASM_VAL_SIZE;
+  return asm_temp_cursor + (idx + 1) * ASM_SLOT_SIZE;
 }
 /* displacement of field f of the slot at offset off */
 static int asm_disp(int off, int f) { return -(off - f); }
@@ -3230,27 +3452,25 @@ static int asm_disp(int off, int f) { return -(off - f); }
 static void asm_zero_slot(int off) {
   asm_emit("    leaq %d(%%rbp), %%rdi\n", -off);
   asm_emit("    xorl %%eax, %%eax\n");
-  asm_emit("    movl $16, %%ecx\n");
+  asm_emit("    movl $5, %%ecx\n");
   asm_emit("    rep stosq\n");
 }
 static void asm_copy_slot(int dst, int src) {
   if (dst == src) return;
   asm_emit("    leaq %d(%%rbp), %%rsi\n", -src);
   asm_emit("    leaq %d(%%rbp), %%rdi\n", -dst);
-  asm_emit("    movl $16, %%ecx\n");
+  asm_emit("    movl $5, %%ecx\n");
   asm_emit("    rep movsq\n");
 }
 /* store tag + int64 payload held in %r10 into a fresh slot */
 static void asm_store_int(int dest, int tag) {
-  asm_zero_slot(dest);
-  asm_emit("    movl $%d, %d(%%rbp)\n", tag, asm_disp(dest, ASM_F_TAG));
+  asm_emit("    movq $%d, %d(%%rbp)\n", tag, asm_disp(dest, ASM_F_TAG));
   asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_I));
 }
 static void asm_store_bool_r10(int dest) { asm_store_int(dest, ASM_TAG_BOOL); }
 /* store tag STR + data/len held in %r10/%r11 */
 static void asm_store_str(int dest) {
-  asm_zero_slot(dest);
-  asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_STR, asm_disp(dest, ASM_F_TAG));
+  asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_STR, asm_disp(dest, ASM_F_TAG));
   asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_S_DATA));
   asm_emit("    movq %%r11, %d(%%rbp)\n", asm_disp(dest, ASM_F_S_LEN));
 }
@@ -3275,6 +3495,7 @@ static void asm_gen_call(Node *n, int dest) {
   Node *callee = n->kids[0];
   int nargs = n->nkids - 1;
   if (callee->kind == N_MEMBER) {
+    asm_diag_site(n);
     Node *base = callee->kids[0];
     const char *m = callee->text;
     if (base->kind == N_IDENT && !base->uid && is_module_name(base->text)) {
@@ -3310,7 +3531,8 @@ static void asm_gen_call(Node *n, int dest) {
       { helper = "mou_asm_cap_args_list"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir"))
       { helper = !strcmp(m, "read") ? "mou_asm_cap_io_read_dir" :
-                 !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath"
+                 !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath" :
+                 !strcmp(m, "list_dir") ? "mou_asm_cap_io_read_dir_list_dir"
                                         : "mou_asm_cap_io_read_dir_stat";
         helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
@@ -3453,8 +3675,7 @@ static void asm_gen_member(Node *n, int dest) {
     asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(boff, ASM_F_PTR));
     asm_emit("    movq %d(%%rax), %%r10\n", idx * 16);
     asm_emit("    movq %d(%%rax), %%r11\n", idx * 16 + 8);
-    asm_zero_slot(dest);
-    asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_CAP,
+    asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_CAP,
              asm_disp(dest, ASM_F_TAG));
     asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_CAP_KIND));
     asm_emit("    movq %%r11, %d(%%rbp)\n", asm_disp(dest, ASM_F_CAP_SCOPE));
@@ -3465,7 +3686,7 @@ static void asm_gen_member(Node *n, int dest) {
   } else if (!strcmp(n->text, "len") && bt &&
              (bt->kind == TY_LIST || bt->kind == TY_MAP)) {
     asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(boff, ASM_F_PTR));
-    asm_emit("    movq %d(%%rax), %%r10\n", bt->kind == TY_LIST ? 8 : 16);
+    asm_emit("    movq %d(%%rax), %%r10\n", 8);
     asm_store_int(dest, ASM_TAG_INT);
   } else if (!strcmp(n->text, "str") && bt) {
     if (bt->kind == TY_FLOAT) {
@@ -3512,11 +3733,23 @@ static void asm_gen_member(Node *n, int dest) {
     int idx = -1;
     for (int i = 0; i < s->nfields; i++)
       if (!strcmp(s->fnames[i], n->text)) idx = i;
+    int fkind = asm_field_kind(s->ftypes[idx]);
+    int foff = asm_struct_field_off(s, idx);
     asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(boff, ASM_F_PTR));
-    asm_emit("    leaq %d(%%rax), %%rsi\n", idx * ASM_VAL_SIZE);
-    asm_lea_slot("%rdi", dest);
-    asm_emit("    movl $16, %%ecx\n");
-    asm_emit("    rep movsq\n");
+    if (fkind == 15) { /* Json field: whole MouVal */
+      asm_emit("    leaq %d(%%rax), %%rsi\n", foff);
+      asm_lea_slot("%rdi", dest);
+      asm_emit("    movl $5, %%ecx\n");
+      asm_emit("    rep movsq\n");
+    } else {
+      asm_emit("    movq $%d, %d(%%rbp)\n", asm_field_tag(fkind),
+               asm_disp(dest, ASM_F_TAG));
+      for (int q = 0; q * 8 < asm_field_size(fkind); q++) {
+        asm_emit("    movq %d(%%rax), %%rcx\n", foff + q * 8);
+        asm_emit("    movq %%rcx, %d(%%rbp)\n",
+                 asm_disp(dest, 8 + q * 8));
+      }
+    }
   } else {
     asm_zero_slot(dest); /* unreachable: sema error */
   }
@@ -3552,12 +3785,37 @@ static void asm_gen_binary(Node *n, int dest) {
   asm_gen_expr(n->kids[0], loff);
   asm_gen_expr(n->kids[1], roff);
   if (!strcmp(op, "==") || !strcmp(op, "!=")) {
-    asm_lea_slot("%rdi", loff);
-    asm_lea_slot("%rsi", roff);
-    if (lt && lt->kind == TY_NAMED && find_struct(lt->name))
-      asm_emit("    call mou_asm_eq_%s\n", lt->name);
-    else
-      asm_call("mou_asm_val_eq_i");
+    if (lt && (lt->kind == TY_INT || lt->kind == TY_BOOL)) {
+      asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(loff, ASM_F_I));
+      asm_emit("    cmpq %d(%%rbp), %%rax\n", asm_disp(roff, ASM_F_I));
+      asm_emit("    sete %%al\n");
+      asm_emit("    movzbl %%al, %%eax\n");
+    } else if (lt && lt->kind == TY_FLOAT) {
+      int lfalse = asm_new_label(), ldone = asm_new_label();
+      asm_emit("    movsd %d(%%rbp), %%xmm0\n", asm_disp(loff, ASM_F_F));
+      asm_emit("    movsd %d(%%rbp), %%xmm1\n", asm_disp(roff, ASM_F_F));
+      asm_emit("    ucomisd %%xmm1, %%xmm0\n");
+      asm_emit("    jp .L%d\n", lfalse);
+      asm_emit("    jne .L%d\n", lfalse);
+      asm_emit("    movl $1, %%eax\n");
+      asm_emit("    jmp .L%d\n", ldone);
+      asm_emit(".L%d:\n", lfalse);
+      asm_emit("    xorl %%eax, %%eax\n");
+      asm_emit(".L%d:\n", ldone);
+    } else if (lt && (lt->kind == TY_STR || lt->kind == TY_BYTES)) {
+      asm_emit("    movq %d(%%rbp), %%rdi\n", asm_disp(loff, ASM_F_S_DATA));
+      asm_emit("    movq %d(%%rbp), %%rsi\n", asm_disp(loff, ASM_F_S_LEN));
+      asm_emit("    movq %d(%%rbp), %%rdx\n", asm_disp(roff, ASM_F_S_DATA));
+      asm_emit("    movq %d(%%rbp), %%rcx\n", asm_disp(roff, ASM_F_S_LEN));
+      asm_call("mou_str_eq");
+    } else {
+      asm_lea_slot("%rdi", loff);
+      asm_lea_slot("%rsi", roff);
+      if (lt && lt->kind == TY_NAMED && find_struct(lt->name))
+        asm_call("mou_asm_struct_eq");
+      else
+        asm_call("mou_asm_val_eq_i");
+    }
     if (!strcmp(op, "!=")) asm_emit("    xorl $1, %%eax\n");
     asm_emit("    movl %%eax, %%r10d\n");
     asm_store_bool_r10(dest);
@@ -3586,8 +3844,7 @@ static void asm_gen_binary(Node *n, int dest) {
       const char *ins = !strcmp(op, "+") ? "addsd" : !strcmp(op, "-")
                         ? "subsd" : !strcmp(op, "*") ? "mulsd" : "divsd";
       asm_emit("    %s %%xmm1, %%xmm0\n", ins);
-      asm_zero_slot(dest);
-      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
+      asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
                asm_disp(dest, ASM_F_TAG));
       asm_emit("    movsd %%xmm0, %d(%%rbp)\n", asm_disp(dest, ASM_F_F));
     } else { /* ordering; NaN makes every comparison false, as in C */
@@ -3613,9 +3870,31 @@ static void asm_gen_binary(Node *n, int dest) {
     }
   } else { /* Int (and unknown-typed fallback, mirroring the C backend) */
     if (!strcmp(op, "/") || !strcmp(op, "%")) {
-      asm_emit("    movq %d(%%rbp), %%rdi\n", asm_disp(loff, ASM_F_I));
-      asm_emit("    movq %d(%%rbp), %%rsi\n", asm_disp(roff, ASM_F_I));
-      asm_call(!strcmp(op, "/") ? "mou_idiv" : "mou_imod");
+      asm_diag_site(n);
+      int lpanic = asm_new_label(), lneg = asm_new_label(),
+          ldone = asm_new_label();
+      asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(loff, ASM_F_I));
+      asm_emit("    cmpq $0, %d(%%rbp)\n", asm_disp(roff, ASM_F_I));
+      asm_emit("    je .L%d\n", lpanic);
+      asm_emit("    cmpq $-1, %d(%%rbp)\n", asm_disp(roff, ASM_F_I));
+      asm_emit("    je .L%d\n", lneg);
+      asm_emit("    cqto\n");
+      asm_emit("    idivq %d(%%rbp)\n", asm_disp(roff, ASM_F_I));
+      if (!strcmp(op, "%")) asm_emit("    movq %%rdx, %%rax\n");
+      asm_emit("    jmp .L%d\n", ldone);
+      asm_emit(".L%d:\n", lneg);
+      if (!strcmp(op, "/")) asm_emit("    negq %%rax\n");
+      else asm_emit("    xorl %%eax, %%eax\n");
+      asm_emit("    jmp .L%d\n", ldone);
+      asm_emit(".L%d:\n", lpanic);
+      asm_emit("    leaq .Lstr%d(%%rip), %%rdi\n",
+               asm_intern_cstr("E_ARITH_001"));
+      asm_emit("    leaq .Lstr%d(%%rip), %%rsi\n",
+               asm_intern_cstr(!strcmp(op, "/")
+                                 ? "integer division by zero"
+                                 : "integer remainder by zero"));
+      asm_call("mou_panic");
+      asm_emit(".L%d:\n", ldone);
       asm_emit("    movq %%rax, %%r10\n");
       asm_store_int(dest, ASM_TAG_INT);
     } else if (!strcmp(op, "+") || !strcmp(op, "-") || !strcmp(op, "*")) {
@@ -3652,8 +3931,7 @@ static void asm_gen_expr(Node *n, int dest) {
       double d = strtod(n->text, NULL);
       uint64_t bits; memcpy(&bits, &d, sizeof bits);
       asm_emit("    movsd .Lf%d(%%rip), %%xmm0\n", asm_intern_float(bits));
-      asm_zero_slot(dest);
-      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
+      asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
                asm_disp(dest, ASM_F_TAG));
       asm_emit("    movsd %%xmm0, %d(%%rbp)\n", asm_disp(dest, ASM_F_F));
       return;
@@ -3661,8 +3939,7 @@ static void asm_gen_expr(Node *n, int dest) {
     case N_STR: {
       int len = (int)strlen(n->text);
       int id = asm_intern_str(n->text, len);
-      asm_zero_slot(dest);
-      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_STR,
+      asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_STR,
                asm_disp(dest, ASM_F_TAG));
       asm_emit("    leaq .Lstr%d(%%rip), %%rax\n", id);
       asm_emit("    movq %%rax, %d(%%rbp)\n", asm_disp(dest, ASM_F_S_DATA));
@@ -3673,10 +3950,23 @@ static void asm_gen_expr(Node *n, int dest) {
       asm_emit("    movl $%d, %%r10d\n", !strcmp(n->text, "true") ? 1 : 0);
       asm_store_bool_r10(dest);
       return;
-    case N_IDENT:
-      if (!strcmp(n->text, "unit")) asm_zero_slot(dest);
-      else asm_copy_slot(dest, asm_slot_off(n->uid));
+    case N_IDENT: {
+      if (!strcmp(n->text, "unit")) { asm_zero_slot(dest); return; }
+      int kind = asm_slot_kind(n->uid);
+      int off = asm_slot_off(n->uid);
+      if (kind == 2) {
+        asm_emit("    movsd %d(%%rbp), %%xmm0\n", -off);
+        asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
+                 asm_disp(dest, ASM_F_TAG));
+        asm_emit("    movsd %%xmm0, %d(%%rbp)\n", asm_disp(dest, ASM_F_F));
+      } else if (kind != 0) {
+        asm_emit("    movq %d(%%rbp), %%r10\n", -off);
+        asm_store_int(dest, kind);
+      } else {
+        asm_copy_slot(dest, off);
+      }
       return;
+    }
     case N_LIST:
       if (n->nkids == 0) {
         asm_lea_slot("%rdi", dest);
@@ -3684,20 +3974,14 @@ static void asm_gen_expr(Node *n, int dest) {
         return;
       }
       {
-        /* temp slots grow downward, so element temps are in reverse
-           address order; copy them into a second claimed region laid
-           out as a normal ascending MouVal array for the helper */
-        int t = asm_temp_claim(2 * n->nkids);
+        int t = asm_temp_claim(n->nkids);
         for (int i = 0; i < n->nkids; i++)
           asm_gen_expr(n->kids[i], asm_temp_off(t + i));
-        for (int i = 0; i < n->nkids; i++)
-          asm_copy_slot(asm_temp_off(t + n->nkids + (n->nkids - 1 - i)),
-                        asm_temp_off(t + i));
         asm_lea_slot("%rdi", dest);
-        asm_lea_slot("%rsi", asm_temp_off(t + 2 * n->nkids - 1));
+        asm_lea_slot("%rsi", asm_temp_off(t));
         asm_emit("    movq $%d, %%rdx\n", n->nkids);
-        asm_call("mou_asm_list_of");
-        asm_temp_release(2 * n->nkids);
+        asm_call("mou_asm_list_of_slots");
+        asm_temp_release(n->nkids);
       }
       return;
     case N_STRUCT_LIT: {
@@ -3708,21 +3992,31 @@ static void asm_gen_expr(Node *n, int dest) {
         for (int i = 0; i < n->nkids; i++)
           if (!strcmp(n->kids[i]->text, s->fnames[j]))
             asm_gen_expr(n->kids[i]->kids[0], asm_temp_off(t + j));
-      int size = nfields ? nfields * ASM_VAL_SIZE : 4;
-      asm_emit("    movq $%d, %%rdi\n", size);
+      int csize = s ? asm_struct_field_off(s, nfields) : 0;
+      asm_emit("    movq $%d, %%rdi\n", 16 + csize);
       asm_call("mou_alloc");
       asm_emit("    movq %%rax, %%r10\n");
+      asm_emit("    leaq .Lstructdesc_%s(%%rip), %%rax\n", n->text);
+      asm_emit("    movq %%rax, 0(%%r10)\n");
+      asm_emit("    leaq 16(%%r10), %%r10\n");
       for (int j = 0; j < nfields; j++) {
-        asm_lea_slot("%rsi", asm_temp_off(t + j));
-        asm_emit("    leaq %d(%%r10), %%rdi\n", j * ASM_VAL_SIZE);
-        asm_emit("    movl $16, %%ecx\n");
-        asm_emit("    rep movsq\n");
+        int fkind = asm_field_kind(s->ftypes[j]);
+        int foff = asm_struct_field_off(s, j);
+        int toff = asm_temp_off(t + j);
+        for (int q = 0; q * 8 < asm_field_size(fkind); q++) {
+          int srcoff = fkind == 15 ? q * 8 : 8 + q * 8;
+          asm_emit("    movq %d(%%rbp), %%rax\n",
+                   asm_disp(toff, srcoff));
+          asm_emit("    movq %%rax, %d(%%r10)\n", foff + q * 8);
+        }
       }
-      asm_zero_slot(dest);
-      asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_STRUCT,
+      asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_STRUCT,
                asm_disp(dest, ASM_F_TAG));
       asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_PTR));
-      asm_emit("    movq $%d, %d(%%rbp)\n", size, asm_disp(dest, ASM_F_SIZE));
+      asm_emit("    movq $%d, %d(%%rbp)\n", csize,
+               asm_disp(dest, ASM_F_SIZE));
+      asm_emit("    movabsq $0x8000000000000000, %%rax\n");
+      asm_emit("    orq %%rax, %d(%%rbp)\n", asm_disp(dest, ASM_F_SIZE));
       asm_temp_release(nfields);
       return;
     }
@@ -3730,6 +4024,7 @@ static void asm_gen_expr(Node *n, int dest) {
     case N_CALL: asm_gen_call(n, dest); return;
     case N_INDEX: {
       Type *bt = n->kids[0]->ty;
+      asm_diag_site(n);
       int t = asm_temp_claim(2);
       asm_gen_expr(n->kids[0], asm_temp_off(t));
       asm_gen_expr(n->kids[1], asm_temp_off(t + 1));
@@ -3759,7 +4054,7 @@ static void asm_gen_expr(Node *n, int dest) {
       asm_emit(".L%d:\n", lok);
       asm_emit("    leaq 8(%%rax), %%rsi\n"); /* MouResult.val */
       asm_lea_slot("%rdi", dest);
-      asm_emit("    movl $16, %%ecx\n");
+      asm_emit("    movl $5, %%ecx\n");
       asm_emit("    rep movsq\n");
       asm_temp_release(1);
       return;
@@ -3777,8 +4072,7 @@ static void asm_gen_expr(Node *n, int dest) {
         asm_emit("    movsd %d(%%rbp), %%xmm0\n", asm_disp(toff, ASM_F_F));
         asm_emit("    xorpd .Lf%d(%%rip), %%xmm0\n",
                  asm_intern_float(0x8000000000000000ULL));
-        asm_zero_slot(dest);
-        asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
+        asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_FLOAT,
                  asm_disp(dest, ASM_F_TAG));
         asm_emit("    movsd %%xmm0, %d(%%rbp)\n", asm_disp(dest, ASM_F_F));
       } else {
@@ -3808,14 +4102,34 @@ static void asm_gen_contract_check(Node *n, const char *kind) {
 }
 
 static void asm_collect_locals(Node *n) {
-  if (n->kind == N_LET) asm_slot_add(n->uid, 0); /* offset assigned later */
+  if (n->kind == N_LET) {
+    Node *init = n->kids[n->nkids - 1];
+    asm_slot_add(n->uid, 0, asm_scalar_kind(init->ty));
+  }
   for (int i = 0; i < n->nkids; i++) asm_collect_locals(n->kids[i]);
 }
 static void asm_collect_ensure_aux(Node *n) {
-  if (n->kind == N_ENSURE && n->aux) asm_slot_add(n->aux, asm_result_off);
+  if (n->kind == N_ENSURE && n->aux)
+    asm_slot_add(n->aux, asm_result_off, 0);
   for (int i = 0; i < n->nkids; i++) asm_collect_ensure_aux(n->kids[i]);
 }
 
+static void asm_gen_assign(Node *expr, int uid) {
+  int off = asm_slot_off(uid);
+  int kind = asm_slot_kind(uid);
+  if (kind == 0) { asm_gen_expr(expr, off); return; }
+  int t = asm_temp_claim(1);
+  int toff = asm_temp_off(t);
+  asm_gen_expr(expr, toff);
+  if (kind == 2) {
+    asm_emit("    movsd %d(%%rbp), %%xmm0\n", asm_disp(toff, 8));
+    asm_emit("    movsd %%xmm0, %d(%%rbp)\n", -off);
+  } else {
+    asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(toff, 8));
+    asm_emit("    movq %%rax, %d(%%rbp)\n", -off);
+  }
+  asm_temp_release(1);
+}
 static void asm_gen_stmt(Node *n) {
   switch (n->kind) {
     case N_LET: {
@@ -3823,7 +4137,7 @@ static void asm_gen_stmt(Node *n) {
       if (idx < n->nkids && n->kids[idx]->kind == N_IDENT &&
           n->kids[idx]->text && !strcmp(n->kids[idx]->text, "mut")) idx++;
       if (idx < n->nkids && n->kids[idx]->kind == N_TYPE) idx++;
-      asm_gen_expr(n->kids[idx], asm_slot_off(n->uid));
+      asm_gen_assign(n->kids[idx], n->uid);
       return;
     }
     case N_RETURN:
@@ -3842,10 +4156,20 @@ static void asm_gen_stmt(Node *n) {
         asm_call("mou_alloc");
         asm_emit("    movq %%rax, %%r10\n");
         for (int j = 0; j < ncaps; j++) {
-          asm_lea_slot("%rsi", asm_slot_off(caps[j]->uid));
-          asm_emit("    leaq %d(%%r10), %%rdi\n", j * ASM_VAL_SIZE);
-          asm_emit("    movl $16, %%ecx\n");
-          asm_emit("    rep movsq\n");
+          int ckind = asm_slot_kind(caps[j]->uid);
+          if (ckind != 0) {
+            asm_emit("    movq $%d, %d(%%r10)\n", ckind,
+                     j * ASM_VAL_SIZE);
+            asm_emit("    movq %d(%%rbp), %%rax\n",
+                     -asm_slot_off(caps[j]->uid));
+            asm_emit("    movq %%rax, %d(%%r10)\n",
+                     j * ASM_VAL_SIZE + 8);
+          } else {
+            asm_lea_slot("%rsi", asm_slot_off(caps[j]->uid));
+            asm_emit("    leaq %d(%%r10), %%rdi\n", j * ASM_VAL_SIZE);
+            asm_emit("    movl $5, %%ecx\n");
+            asm_emit("    rep movsq\n");
+          }
         }
         asm_emit("    leaq mou_asm_deferred_%s_%d(%%rip), %%rdi\n",
                  site->fn->name, site->index);
@@ -3895,6 +4219,7 @@ static void asm_gen_stmt(Node *n) {
                asm_disp(asm_temp_off(t), ASM_F_I));
       asm_temp_release(1);
       asm_emit("    je .L%d\n", lend);
+      asm_diag_site(n);
       asm_call("mou_budget_checkpoint");
       for (int i = 0; i < n->kids[1]->nkids; i++)
         asm_gen_stmt(n->kids[1]->kids[i]);
@@ -3903,7 +4228,7 @@ static void asm_gen_stmt(Node *n) {
       return;
     }
     case N_ASSIGN:
-      asm_gen_expr(n->kids[1], asm_slot_off(n->kids[0]->uid));
+      asm_gen_assign(n->kids[1], n->kids[0]->uid);
       return;
     case N_EXPR_STMT:
       if (n->text && !strcmp(n->text, "block")) {
@@ -3936,11 +4261,12 @@ static void asm_gen_fn(FnInfo *f) {
   for (int j = 0; j < f->nparams; j++) { cursor += 8; argptr_off[j] = cursor; }
   cursor += 8; int mark_off = cursor;
   cursor = asm_align16(cursor);
-  cursor += ASM_VAL_SIZE; asm_result_off = cursor;
+  cursor += ASM_SLOT_SIZE; asm_result_off = cursor;
   int *param_off = arena_alloc(sizeof(int) * (f->nparams ? f->nparams : 1));
   for (int j = 0; j < f->nparams; j++) {
-    cursor += ASM_VAL_SIZE; param_off[j] = cursor;
-    asm_slot_add(f->puids[j], cursor);
+    int sk = asm_scalar_kind(f->ptypes[j]);
+    cursor += sk ? 8 : ASM_SLOT_SIZE; param_off[j] = cursor;
+    asm_slot_add(f->puids[j], cursor, sk);
   }
   Node *body = NULL;
   for (int j = 0; j < f->node->nkids; j++)
@@ -3948,13 +4274,14 @@ static void asm_gen_fn(FnInfo *f) {
   int locals_start = asm_nslots;
   if (body) asm_collect_locals(body);
   for (int i = locals_start; i < asm_nslots; i++) {
-    cursor += ASM_VAL_SIZE;
+    cursor += asm_slots[i].kind ? 8 : ASM_SLOT_SIZE;
     asm_slots[i].off = cursor;
   }
   /* signature ensures and body ensures see `result` as the result slot */
   for (int j = 0; j < f->node->nkids; j++) {
     Node *k = f->node->kids[j];
-    if (k->kind == N_ENSURE && k->aux) asm_slot_add(k->aux, asm_result_off);
+    if (k->kind == N_ENSURE && k->aux)
+      asm_slot_add(k->aux, asm_result_off, 0);
   }
   if (body) asm_collect_ensure_aux(body);
   cursor = asm_align16(cursor);
@@ -3964,6 +4291,7 @@ static void asm_gen_fn(FnInfo *f) {
   FILE *real_out = out;
   out = open_memstream(&buf, &buflen);
   if (!out) exit(2);
+  asm_diag_site(f->node);
   asm_emit("    leaq .Lstr%d(%%rip), %%rdi\n", asm_intern_cstr(f->name));
   asm_call("mou_depth_enter");
   int nlimits = 0;
@@ -3999,18 +4327,19 @@ static void asm_gen_fn(FnInfo *f) {
   asm_call("mou_depth_exit");
   asm_lea_slot("%rsi", asm_result_off);
   asm_emit("    movq %d(%%rbp), %%rdi\n", -out_off);
-  asm_emit("    movl $16, %%ecx\n");
+  asm_emit("    movl $5, %%ecx\n");
   asm_emit("    rep movsq\n");
   fclose(out);
   out = real_out;
 
-  int frame = asm_align16(asm_temp_cursor + asm_temp_max * ASM_VAL_SIZE);
+  int frame = asm_align16(asm_temp_cursor + asm_temp_max * ASM_SLOT_SIZE);
   const char *sym = !strcmp(f->name, "main") ? "mou_user_main" : NULL;
   char symbuf[512];
   if (!sym) {
     snprintf(symbuf, sizeof symbuf, "mou_fn_%s", f->name);
     sym = symbuf;
   }
+  asm_emit("    .section .text.%s,\"ax\",@progbits\n", sym);
   asm_emit("    .globl %s\n", sym);
   asm_emit("    .type %s, @function\n", sym);
   asm_emit("%s:\n", sym);
@@ -4026,10 +4355,16 @@ static void asm_gen_fn(FnInfo *f) {
     asm_emit("    movq %%rax, %d(%%rbp)\n", -argptr_off[j]);
   }
   for (int j = 0; j < f->nparams; j++) {
-    asm_emit("    movq %d(%%rbp), %%rsi\n", -argptr_off[j]);
-    asm_lea_slot("%rdi", param_off[j]);
-    asm_emit("    movl $16, %%ecx\n");
-    asm_emit("    rep movsq\n");
+    if (asm_scalar_kind(f->ptypes[j])) {
+      asm_emit("    movq %d(%%rbp), %%rax\n", -argptr_off[j]);
+      asm_emit("    movq 8(%%rax), %%rax\n");
+      asm_emit("    movq %%rax, %d(%%rbp)\n", -param_off[j]);
+    } else {
+      asm_emit("    movq %d(%%rbp), %%rsi\n", -argptr_off[j]);
+      asm_lea_slot("%rdi", param_off[j]);
+      asm_emit("    movl $5, %%ecx\n");
+      asm_emit("    rep movsq\n");
+    }
   }
   asm_zero_slot(asm_result_off);
   fwrite(buf, 1, buflen, out);
@@ -4052,12 +4387,13 @@ static void asm_gen_deferred_helper(DeferredSite *site) {
   asm_epilogue_label = -1; /* contracts cannot use ? (E_SEMA_014) */
   int cursor = 8; int caps_off = cursor;
   cursor = asm_align16(cursor);
-  cursor += ASM_VAL_SIZE; asm_result_off = cursor;
-  asm_slot_add(n->aux, asm_result_off);
+  cursor += ASM_SLOT_SIZE; asm_result_off = cursor;
+  asm_slot_add(n->aux, asm_result_off, 0);
   int *cap_off = arena_alloc(sizeof(int) * (ncaps ? ncaps : 1));
   for (int j = 0; j < ncaps; j++) {
-    cursor += ASM_VAL_SIZE; cap_off[j] = cursor;
-    asm_slot_add(caps[j]->uid, cursor);
+    int sk = asm_scalar_kind(caps[j]->ty);
+    cursor += sk ? 8 : ASM_SLOT_SIZE; cap_off[j] = cursor;
+    asm_slot_add(caps[j]->uid, cursor, sk);
   }
   cursor = asm_align16(cursor);
   asm_temp_cursor = cursor;
@@ -4074,10 +4410,11 @@ static void asm_gen_deferred_helper(DeferredSite *site) {
   fclose(out);
   out = real_out;
 
-  int frame = asm_align16(asm_temp_cursor + asm_temp_max * ASM_VAL_SIZE);
+  int frame = asm_align16(asm_temp_cursor + asm_temp_max * ASM_SLOT_SIZE);
   char sym[512];
   snprintf(sym, sizeof sym, "mou_asm_deferred_%s_%d",
            site->fn->name, site->index);
+  asm_emit("    .section .text.%s,\"ax\",@progbits\n", sym);
   asm_emit("    .type %s, @function\n", sym);
   asm_emit("%s:\n", sym);
   asm_emit("    pushq %%rbp\n");
@@ -4086,14 +4423,19 @@ static void asm_gen_deferred_helper(DeferredSite *site) {
   asm_emit("    movq %%rdi, %d(%%rbp)\n", -caps_off);
   asm_emit("    leaq 16(%%rbp), %%rsi\n");
   asm_lea_slot("%rdi", asm_result_off);
-  asm_emit("    movl $16, %%ecx\n");
+  asm_emit("    movl $5, %%ecx\n");
   asm_emit("    rep movsq\n");
   for (int j = 0; j < ncaps; j++) {
     asm_emit("    movq %d(%%rbp), %%rax\n", -caps_off);
-    asm_emit("    leaq %d(%%rax), %%rsi\n", j * ASM_VAL_SIZE);
-    asm_lea_slot("%rdi", cap_off[j]);
-    asm_emit("    movl $16, %%ecx\n");
-    asm_emit("    rep movsq\n");
+    if (asm_scalar_kind(caps[j]->ty)) {
+      asm_emit("    movq %d(%%rax), %%rax\n", j * ASM_VAL_SIZE + 8);
+      asm_emit("    movq %%rax, %d(%%rbp)\n", -cap_off[j]);
+    } else {
+      asm_emit("    leaq %d(%%rax), %%rsi\n", j * ASM_VAL_SIZE);
+      asm_lea_slot("%rdi", cap_off[j]);
+      asm_emit("    movl $5, %%ecx\n");
+      asm_emit("    rep movsq\n");
+    }
   }
   fwrite(buf, 1, buflen, out);
   free(buf);
@@ -4103,57 +4445,20 @@ static void asm_gen_deferred_helper(DeferredSite *site) {
   asm_fn = NULL;
 }
 
-/* struct equality: int mou_asm_eq_<S>(MouVal *a, MouVal *b), field-wise
-   with the same semantics as the C backend's generated mou_eq_<S> */
-static void asm_gen_struct_eq(StructInfo *s) {
-  int lfalse = asm_new_label();
-  asm_emit("    .type mou_asm_eq_%s, @function\n", s->name);
-  asm_emit("mou_asm_eq_%s:\n", s->name);
-  asm_emit("    pushq %%rbp\n");
-  asm_emit("    movq %%rsp, %%rbp\n");
-  asm_emit("    subq $16, %%rsp\n");
-  /* arguments are MouVal slots; fields live in the ptr box */
-  asm_emit("    movq %d(%%rdi), %%rax\n", ASM_F_PTR);
-  asm_emit("    movq %%rax, -8(%%rbp)\n");
-  asm_emit("    movq %d(%%rsi), %%rax\n", ASM_F_PTR);
-  asm_emit("    movq %%rax, -16(%%rbp)\n");
-  for (int j = 0; j < s->nfields; j++) {
-    Type *ft = s->ftypes[j];
-    int foff = j * ASM_VAL_SIZE;
-    if (ft && (ft->kind == TY_STR || ft->kind == TY_BYTES)) {
-      asm_emit("    movq -8(%%rbp), %%rax\n");
-      asm_emit("    movq %d(%%rax), %%rdi\n", foff + ASM_F_S_DATA);
-      asm_emit("    movq %d(%%rax), %%rsi\n", foff + ASM_F_S_LEN);
-      asm_emit("    movq -16(%%rbp), %%rax\n");
-      asm_emit("    movq %d(%%rax), %%rdx\n", foff + ASM_F_S_DATA);
-      asm_emit("    movq %d(%%rax), %%rcx\n", foff + ASM_F_S_LEN);
-      asm_call("mou_str_eq");
-    } else {
-      asm_emit("    movq -8(%%rbp), %%rax\n");
-      asm_emit("    leaq %d(%%rax), %%rdi\n", foff);
-      asm_emit("    movq -16(%%rbp), %%rax\n");
-      asm_emit("    leaq %d(%%rax), %%rsi\n", foff);
-      if (ft && ft->kind == TY_NAMED && find_struct(ft->name))
-        asm_emit("    call mou_asm_eq_%s\n", ft->name);
-      else
-        asm_call("mou_asm_val_eq_i");
-    }
-    asm_emit("    testl %%eax, %%eax\n");
-    asm_emit("    je .L%d\n", lfalse);
-  }
-  asm_emit("    movl $1, %%eax\n");
-  asm_emit("    leave\n");
-  asm_emit("    ret\n");
-  asm_emit(".L%d:\n", lfalse);
-  asm_emit("    xorl %%eax, %%eax\n");
-  asm_emit("    leave\n");
-  asm_emit("    ret\n");
-  asm_emit("    .size mou_asm_eq_%s, .-mou_asm_eq_%s\n\n", s->name, s->name);
+/* compact struct descriptor in rodata (runtime/mou_rt.h) */
+static void asm_gen_struct_desc(StructInfo *s) {
+  asm_emit("    .align 8\n");
+  asm_emit(".Lstructdesc_%s:\n", s->name);
+  asm_emit("    .quad %d\n", s->nfields);
+  for (int j = 0; j < s->nfields; j++)
+    asm_emit("    .quad %d, %d\n", asm_field_kind(s->ftypes[j]),
+             asm_struct_field_off(s, j));
 }
 
 /* C entry: budget + args + caps from the program block, then user main.
    Frame: result slot -128, caps slot -256, argc -264, argv -272. */
 static void asm_gen_entry(FnInfo *main_fn) {
+  asm_emit("    .section .text.main,\"ax\",@progbits\n");
   asm_emit("    .globl main\n");
   asm_emit("    .type main, @function\n");
   asm_emit("main:\n");
@@ -4186,7 +4491,7 @@ static void asm_gen_entry(FnInfo *main_fn) {
       asm_emit("    movq %%rax, %d(%%r10)\n", i * 16 + 8);
     }
     asm_zero_slot(256);
-    asm_emit("    movl $%d, %d(%%rbp)\n", ASM_TAG_CAPS,
+    asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_CAPS,
              asm_disp(256, ASM_F_TAG));
     asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(256, ASM_F_PTR));
     asm_emit("    movq $%d, %d(%%rbp)\n", size, asm_disp(256, ASM_F_SIZE));
@@ -4232,7 +4537,6 @@ static void codegen_asm(Node *root, const char *srcpath) {
   for (int i = 0; i < nfns; i++) asm_gen_fn(&fns[i]);
   for (int i = 0; i < ndeferred_sites; i++)
     asm_gen_deferred_helper(&deferred_sites[i]);
-  for (int i = 0; i < nstructs; i++) asm_gen_struct_eq(&structs[i]);
   asm_gen_entry(main_fn);
   asm_emit("    .section .rodata\n");
   for (int i = 0; i < asm_nstrs; i++) {
@@ -4255,6 +4559,7 @@ static void codegen_asm(Node *root, const char *srcpath) {
     asm_emit(".Lf%d:\n", i);
     asm_emit("    .quad 0x%llx\n", (unsigned long long)asm_floats[i]);
   }
+  for (int i = 0; i < nstructs; i++) asm_gen_struct_desc(&structs[i]);
   asm_emit("    .section .note.GNU-stack,\"\",@progbits\n");
 }
 
@@ -4326,17 +4631,21 @@ static void build_program(Node *root, const char *srcpath, const char *outpath,
 
   if (!backend_asm) {
     char rt_dir[1200];
-    if (!locate_runtime_dir("mou_rt.c", rt_dir, sizeof rt_dir))
-      diag("E_BUILD_001", 0, 0, "runtime/mou_rt.c",
-           "run mouc from the repository root or keep runtime/ next to mouc",
-           "runtime not found (looked for runtime/mou_rt.c)");
-    char rt_c[1400], rt_inc[1400];
-    snprintf(rt_c, sizeof rt_c, "%s/mou_rt.c", rt_dir);
+    if (!locate_runtime_dir("mou_rt.o", rt_dir, sizeof rt_dir))
+      diag("E_BUILD_001", 0, 0, "runtime/mou_rt.o",
+           "build the runtime object once with `make runtime` and keep "
+           "runtime/ (mou_rt.h + mou_rt.o) next to mouc or run from the "
+           "repository root",
+           "prebuilt runtime object not found (looked for runtime/mou_rt.o)");
+    char rt_o[1400], rt_inc[1400];
+    snprintf(rt_o, sizeof rt_o, "%s/mou_rt.o", rt_dir);
     snprintf(rt_inc, sizeof rt_inc, "-I%s", rt_dir);
     const char *cc = getenv("CC");
     if (!cc || !*cc) cc = "cc";
     char *argv[] = {(char *)cc, "-std=gnu11", "-Wall", "-Wextra", "-O2",
-                    rt_inc, genpath, rt_c, "-o", (char *)outpath, NULL};
+                    "-ffunction-sections", "-fdata-sections",
+                    rt_inc, genpath, rt_o, "-Wl,--gc-sections", "-s",
+                    "-o", (char *)outpath, NULL};
     if (run_tool(argv) != 0)
       diag("E_BUILD_002", 0, 0, "cc success",
            "inspect the generated C file named in the message",
@@ -4401,7 +4710,8 @@ static void build_program(Node *root, const char *srcpath, const char *outpath,
            "assembler failed for '%s' (generated %s)", srcpath, genpath);
   }
   {
-    char *argv[] = {(char *)ld, "-no-pie", "-o", (char *)outpath,
+    char *argv[] = {(char *)ld, "-no-pie", "--gc-sections", "-s",
+                    "-o", (char *)outpath,
                     "--dynamic-linker", dynlinker,
                     crt1, crti, objpath, rt_o, "-lc", crtn, NULL};
     if (run_tool(argv) != 0)

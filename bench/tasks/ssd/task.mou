@@ -1,14 +1,10 @@
-// Bench task A: SSD / NAND price report (M7 comparison vs task.py).
-// Same input, same output as task.py. Run from the repo root:
-//   ./mouc build --backend=asm bench/tasks/ssd/task.mou -o bench/work/ssd/task_mou
-//   ./bench/work/ssd/task_mou offline        parse bench/tasks/ssd/input.html
-//   ./bench/work/ssd/task_mou local 18765    fetch http://127.0.0.1:18765/input.html
-//   ./bench/work/ssd/task_mou live           fetch TrendForce (optional, online)
-// Writes bench/work/ssd/report.md and prints the same text to stdout.
-// Parsing logic adapted from apps/ssd_watch.mou + apps/ssd_parse.mou,
-// inlined: import cannot reach outside this file's directory tree,
-// and the bench contract is one file per side. Prices are integer
-// cents end to end (Float %g formatting would drift).
+// Bench task A: SSD / NAND price report (M8 version; M7 data in
+// BENCH.md). Same input/output as task.py. Run from repo root:
+//   task_mou offline        parse bench/tasks/ssd/input.html
+//   task_mou local 18765    fetch http://127.0.0.1:18765/input.html
+//   task_mou live           fetch TrendForce (optional, online)
+// Prices are integer cents end to end; str.split cuts the decimal,
+// float.format_fixed renders cents. Writes bench/work/ssd/report.md.
 
 program ssd_bench {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
@@ -29,26 +25,20 @@ struct Cell { cents: Int, next: Int }
 fn parse_cents(text: Str) -> Result<Int, Err>
   requires text.len > 0
 {
-  let dot = str.find(text, ".", 0)
-  if dot < 0 {
-    return ok(str.to_int(text)? * 100)
-  } else {
-    let whole = str.to_int(str.slice(text, 0, dot))?
-    let frac = str.slice(text, dot + 1, text.len)
-    if frac.len == 0 {
-      return ok(whole * 100)
+  let parts = str.split(str.trim(text), ".")
+  mut cents = str.to_int(parts[0])? * 100
+  if parts.len > 1 && parts[1].len > 0 {
+    let frac = parts[1]
+    if frac.len == 1 {
+      cents = cents + str.to_int(frac)? * 10
     } else {
-      if frac.len == 1 {
-        return ok(whole * 100 + str.to_int(frac)? * 10)
-      } else {
-        mut cents = whole * 100 + str.to_int(str.slice(frac, 0, 2))?
-        if frac.len > 2 && str.byte_at(frac, 2) >= 53 {
-          cents = cents + 1
-        }
-        return ok(cents)
+      cents = cents + str.to_int(str.slice(frac, 0, 2))?
+      if frac.len > 2 && str.byte_at(frac, 2) >= 53 {
+        cents = cents + 1
       }
     }
   }
+  return ok(cents)
 }
 
 // one <td class="lcd-num-l">NUMBER</td> cell at or after pos
@@ -59,62 +49,37 @@ fn cell_after(body: Str, pos: Int) -> Result<Cell, Err>
   let at = str.find(body, marker, pos)
   if at < 0 {
     return err(err.make("E_SSD_001", "price cell not found in page"))
-  } else {
-    let start = at + marker.len
-    let end = str.find(body, "</td>", start)
-    if end < 0 {
-      return err(err.make("E_SSD_001", "price cell not closed in page"))
-    } else {
-      let cents = parse_cents(str.slice(body, start, end))?
-      return ok(Cell { cents: cents, next: end + 5 })
-    }
   }
+  let start = at + marker.len
+  let end = str.find(body, "</td>", start)
+  if end < 0 {
+    return err(err.make("E_SSD_001", "price cell not closed in page"))
+  }
+  let cents = parse_cents(str.slice(body, start, end))?
+  return ok(Cell { cents: cents, next: end + 5 })
 }
 
-fn parse_row(body: Str, label: Str) -> Result<PriceRow, Err>
+fn cells_after(body: Str, label: Str, count: Int)
+  -> Result<List<Int>, Err>
   requires label.len > 0
 {
-  let at = str.find(body, label, 0)
-  if at < 0 {
+  mut pos = str.find(body, label, 0)
+  if pos < 0 {
     return err(err.make("E_SSD_001", "row not found in page: " + label))
-  } else {
-    let high = cell_after(body, at)?
-    let low = cell_after(body, high.next)?
-    let avg = cell_after(body, low.next)?
-    return ok(PriceRow { label: label, high_cents: high.cents,
-                         low_cents: low.cents, avg_cents: avg.cents })
   }
-}
-
-// wafer rows carry five cells; the session average is the fifth
-fn parse_wafer_avg(body: Str, label: Str) -> Result<Int, Err>
-  requires label.len > 0
-{
-  let at = str.find(body, label, 0)
-  if at < 0 {
-    return err(err.make("E_SSD_001", "row not found in page: " + label))
-  } else {
-    mut pos = at
-    mut cents = 0
-    mut i = 0
-    while i < 5 {
-      let cell = cell_after(body, pos)?
-      cents = cell.cents
-      pos = cell.next
-      i = i + 1
-    }
-    return ok(cents)
+  mut cells: List<Int> = []
+  mut i = 0
+  while i < count {
+    let cell = cell_after(body, pos)?
+    cells = list.push(cells, cell.cents)
+    pos = cell.next
+    i = i + 1
   }
+  return ok(cells)
 }
 
 fn format_cents(cents: Int) -> Str {
-  let dollars = cents / 100
-  let frac = cents % 100
-  if frac < 10 {
-    return dollars.str + ".0" + frac.str
-  } else {
-    return dollars.str + "." + frac.str
-  }
+  return float.format_fixed(int.to_float(cents) / 100.0, 2)
 }
 
 fn row_line(row: PriceRow) -> Str {
@@ -129,30 +94,41 @@ fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
   let resp = net.get(url)?
   if resp.status != 200 {
     return err(err.make("E_SSD_002", "fetch returned HTTP " + resp.status.str))
-  } else {
-    return ok(resp.body)
   }
+  return ok(resp.body)
 }
 
 fn build_report(body: Str, mode: Str) -> Result<Str, Err>
   requires body.len > 0
 {
-  let tb = parse_row(body, "1TB-mSATA/M.2 TLC PCIe-Value Grade")?
-  let gb512 = parse_row(body, "512GB-mSATA/M.2 TLC PCIe-Value Grade")?
-  let gb256 = parse_row(body, "256GB-mSATA/M.2 TLC PCIe-Value Grade")?
-  let wafer512 = parse_wafer_avg(body, "512Gb TLC")?
-  let wafer256 = parse_wafer_avg(body, "256Gb TLC")?
-  let wafer128 = parse_wafer_avg(body, "128Gb TLC")?
+  let labels = ["1TB-mSATA/M.2 TLC PCIe-Value Grade",
+                "512GB-mSATA/M.2 TLC PCIe-Value Grade",
+                "256GB-mSATA/M.2 TLC PCIe-Value Grade"]
+  mut rows: List<Str> = []
+  mut i = 0
+  while i < labels.len {
+    let cells = cells_after(body, labels[i], 3)?
+    rows = list.push(rows, row_line(PriceRow { label: labels[i],
+      high_cents: cells[0], low_cents: cells[1], avg_cents: cells[2] }))
+    i = i + 1
+  }
+  let wafers = ["512Gb TLC", "256Gb TLC", "128Gb TLC"]
+  mut wafer_lines: List<Str> = []
+  i = 0
+  while i < wafers.len {
+    let cells = cells_after(body, wafers[i], 5)?
+    wafer_lines = list.push(wafer_lines,
+      "- " + wafers[i] + ": " + format_cents(cells[4]) + "\n")
+    i = i + 1
+  }
   mut report = "# SSD / NAND 行情（TrendForce）\n\n"
   report = report + "来源：https://www.trendforce.com/price/flash/flash_spot"
   report = report + "（" + mode + "）\n\n"
   report = report + "## PC-Client OEM SSD 合约价（USD）\n\n"
   report = report + "| 规格 | High | Low | Average |\n|---|---|---|---|\n"
-  report = report + row_line(tb) + row_line(gb512) + row_line(gb256)
+  report = report + str.join(rows, "")
   report = report + "\n## NAND Wafer 现货 Session Average（USD）\n\n"
-  report = report + "- 512Gb TLC: " + format_cents(wafer512) + "\n"
-  report = report + "- 256Gb TLC: " + format_cents(wafer256) + "\n"
-  report = report + "- 128Gb TLC: " + format_cents(wafer128) + "\n"
+  report = report + str.join(wafer_lines, "")
   return ok(report)
 }
 
@@ -171,11 +147,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   } else {
     if argv.len > 0 && argv[0] == "local" {
       mut port = "18765"
-      if argv.len > 1 {
-        port = argv[1]
-      } else {
-        port = "18765"
-      }
+      if argv.len > 1 { port = argv[1] }
       let url = "http://127.0.0.1:" + port + "/input.html"
       body = fetch_page(caps.net_local, url)?
       mode = "local fetch " + url

@@ -61,6 +61,7 @@ parity_case m3_limit_ok tests/m3_limit_ok.mou
 parity_case m3_recursion tests/m3_recursion.mou
 parity_case m3_mem tests/m3_mem.mou
 parity_case m5_stdlib tests/m5_stdlib.mou
+parity_case m8_stdlib tests/m8_stdlib.mou
 parity_case m5_io_dir tests/m5_io_dir.mou
 parity_case m5_io_escape tests/m5_io_escape.mou
 parity_case m5_mod tests/m5_mod/main.mou
@@ -101,6 +102,16 @@ if ./mouc build --backend=asm examples/price_watch_local.mou -o "$TMP/pwl_a" 2>"
   echo "PASS asm-parity price_watch_local"
 else
   echo "FAIL asm-parity price_watch_local"; cat "$TMP/build.log" "$TMP/err.txt"; fail=1
+fi
+# DNS rebinding guard: hostname scope resolving to loopback is refused
+if ./mouc build --backend=asm tests/m8_dns_localhost.mou -o "$TMP/dns_a" 2>"$TMP/build.log" &&
+   ! "$TMP/dns_a" >"$TMP/out.txt" 2>"$TMP/err.txt" &&
+   grep -q 'E_CAP_001' "$TMP/err.txt" &&
+   grep -q 'DNS rebinding guard' "$TMP/err.txt" &&
+   grep -q '"fix_hint":"[^"]' "$TMP/err.txt"; then
+  echo "PASS asm-parity m8_dns_rebinding_blocked"
+else
+  echo "FAIL asm-parity m8_dns_rebinding_blocked"; cat "$TMP/build.log" "$TMP/err.txt"; fail=1
 fi
 parity_case m3_net_bytes tests/m3_net_bytes.mou
 kill $server1 $server2 2>/dev/null || true

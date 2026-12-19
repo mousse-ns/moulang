@@ -2,7 +2,7 @@
 // backend byte for byte (deterministic labels, interned constants
 // in first-use order, same frame layout and temp-slot discipline).
 
-struct Slot { uid: Int, off: Int }
+struct Slot { uid: Int, off: Int, kind: Int }
 struct AS { chunks: List<Str>, label: Int, strs: List<Str>, floats: List<Str>, slots: List<Slot>, result_off: Int, epi_label: Int, temp_cursor: Int, temp_top: Int, temp_max: Int, gen_fn: Int, sites: List<Site> }
 struct AR { a: AS, id: Int }
 
@@ -74,6 +74,76 @@ fn ag_slot_off(a: AS, uid: Int) -> Int {
   }
   return 0
 }
+fn ag_slot_kind(a: AS, uid: Int) -> Int {
+  mut i = a.slots.len - 1
+  while i >= 0 {
+    if a.slots[i].uid == uid { return a.slots[i].kind }
+    i = i - 1
+  }
+  return 0
+}
+fn ag_scalar_kind(ctx: Ctx, ty: Int) -> Int {
+  let k = ctx.types[ty].kind
+  if k == 1 || k == 2 || k == 3 { return k }
+  return 0
+}
+fn ag_field_kind(ctx: Ctx, ty: Int) -> Int {
+  let t = ctx.types[ty]
+  if t.kind == 1 { return 0 }
+  if t.kind == 2 { return 1 }
+  if t.kind == 3 { return 2 }
+  if t.kind == 6 { return 3 }
+  if t.kind == 4 { return 4 }
+  if t.kind == 5 { return 16 }
+  if t.kind == 7 { return 8 }
+  if t.kind == 8 { return 9 }
+  if t.kind == 9 { return 10 }
+  if t.kind == 10 { return 11 }
+  if t.kind == 11 {
+    if t.name == "Err" { return 5 }
+    if t.name == "Response" { return 6 }
+    if t.name == "Caps" { return 13 }
+    if t.name == "ProcResult" { return 14 }
+    if t.name == "Json" { return 15 }
+    if cx_find_struct(ctx, t.name) >= 0 { return 12 }
+    return 7
+  }
+  return 0
+}
+fn ag_field_size(kind: Int) -> Int {
+  let sizes = [8, 8, 8, 8, 16, 32, 24, 16, 16, 16, 16, 16, 16, 16,
+               16, 40, 16]
+  return sizes[kind]
+}
+fn ag_field_tag(kind: Int) -> Int {
+  let tags = [1, 2, 3, 0, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 0, 4]
+  return tags[kind]
+}
+fn ag_struct_field_off(ctx: Ctx, sidx: Int, fidx: Int) -> Int {
+  let st = ctx.structs[sidx]
+  mut off = 0
+  mut j = 0
+  while j < fidx {
+    off = off + ag_field_size(ag_field_kind(ctx, st.ftypes[j]))
+    j = j + 1
+  }
+  return off
+}
+fn ag_struct_size(ctx: Ctx, sidx: Int) -> Int {
+  let st = ctx.structs[sidx]
+  return ag_struct_field_off(ctx, sidx, st.fnames.len)
+}
+fn ag_diag_site(ctx: Ctx, a: AS, node: Int) -> AS {
+  let n = ctx.nodes[node]
+  let ir = ag_intern_str(a, n.file)
+  mut cur = ag_emit(ir.a, "    leaq .Lstr" + ir.id.str +
+                    "(%rip), %rax\n")
+  cur = ag_emit(cur, "    movq %rax, mou_diag_file(%rip)\n")
+  cur = ag_emit(cur, "    movq $" + n.line.str +
+                ", mou_diag_line(%rip)\n")
+  return ag_emit(cur, "    movq $" + n.col.str +
+                 ", mou_diag_col(%rip)\n")
+}
 fn ag_temp_claim(a: AS, n: Int) -> AR {
   let base = a.temp_top
   mut cur = ag_with_temp_top(a, base + n)
@@ -86,36 +156,34 @@ fn ag_temp_release(a: AS, n: Int) -> AS {
   return ag_with_temp_top(a, a.temp_top - n)
 }
 fn ag_temp_off(a: AS, idx: Int) -> Int {
-  return a.temp_cursor + (idx + 1) * 128
+  return a.temp_cursor + (idx + 1) * 48
 }
 fn ag_disp(off: Int, f: Int) -> Int { return 0 - (off - f) }
 fn ag_zero_slot(a: AS, off: Int) -> AS {
   mut cur = ag_emit(a, "    leaq " + (0 - off).str + "(%rbp), %rdi\n")
   cur = ag_emit(cur, "    xorl %eax, %eax\n")
-  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    movl $5, %ecx\n")
   return ag_emit(cur, "    rep stosq\n")
 }
 fn ag_copy_slot(a: AS, dst: Int, src: Int) -> AS {
   if dst == src { return a }
   mut cur = ag_emit(a, "    leaq " + (0 - src).str + "(%rbp), %rsi\n")
   cur = ag_emit(cur, "    leaq " + (0 - dst).str + "(%rbp), %rdi\n")
-  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    movl $5, %ecx\n")
   return ag_emit(cur, "    rep movsq\n")
 }
 fn ag_store_int(a: AS, dest: Int, tag: Int) -> AS {
-  mut cur = ag_zero_slot(a, dest)
-  cur = ag_emit(cur, "    movl $" + tag.str + ", " +
+  mut cur = ag_emit(a, "    movq $" + tag.str + ", " +
                 ag_disp(dest, 0).str + "(%rbp)\n")
   return ag_emit(cur, "    movq %r10, " + ag_disp(dest, 8).str +
                  "(%rbp)\n")
 }
 fn ag_store_str(a: AS, dest: Int) -> AS {
-  mut cur = ag_zero_slot(a, dest)
-  cur = ag_emit(cur, "    movl $4, " + ag_disp(dest, 0).str +
+  mut cur = ag_emit(a, "    movq $4, " + ag_disp(dest, 0).str +
                 "(%rbp)\n")
-  cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 24).str +
+  cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 8).str +
                 "(%rbp)\n")
-  return ag_emit(cur, "    movq %r11, " + ag_disp(dest, 32).str +
+  return ag_emit(cur, "    movq %r11, " + ag_disp(dest, 16).str +
                  "(%rbp)\n")
 }
 fn ag_call(a: AS, sym: Str) -> AS {
@@ -145,16 +213,17 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   let callee = n.kids[0]
   let nargs = n.kids.len - 1
   if ctx.nodes[callee].kind == 25 {
+    mut aa = ag_diag_site(ctx, a, node)
     let base = ctx.nodes[callee].kids[0]
     let m = ctx.nodes[callee].text
     if ctx.nodes[base].kind == 21 && ctx.uid_of[base] == 0 &&
        sm_is_module(ctx.nodes[base].text) {
       let mod = ctx.nodes[base].text
       if mod == "map" && m == "empty" {
-        mut cur = ag_lea_slot(a, "%rdi", dest)
+        mut cur = ag_lea_slot(aa, "%rdi", dest)
         return ag_call(cur, "mou_asm_map_new")
       }
-      let tr = ag_temp_claim(a, nargs)
+      let tr = ag_temp_claim(aa, nargs)
       mut cur = tr.a
       mut i = 0
       while i < nargs {
@@ -198,6 +267,9 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         helper = "mou_asm_cap_io_read_dir_realpath"
       }
       if m == "stat" { helper = "mou_asm_cap_io_read_dir_stat" }
+      if m == "list_dir" {
+        helper = "mou_asm_cap_io_read_dir_list_dir"
+      }
       helper_args = 1
     }
     if bkind == 11 && bname == "IoWriteDir" {
@@ -215,7 +287,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       helper = "mou_asm_map_get" helper_args = 1
     }
     if helper.len > 0 {
-      let tr = ag_temp_claim(a, 1 + helper_args)
+      let tr = ag_temp_claim(aa, 1 + helper_args)
       mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
       mut i = 0
       while i < helper_args {
@@ -235,7 +307,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       return ag_temp_release(cur, 1 + helper_args)
     }
     if bkind == 7 {
-      let tr = ag_temp_claim(a, 2)
+      let tr = ag_temp_claim(aa, 2)
       mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
       cur = ag_gen_expr(ctx, cur, n.kids[1],
                         ag_temp_off(cur, tr.id + 1))
@@ -249,16 +321,16 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     if bkind == 11 && (bname == "Clock" || bname == "Rand") {
       mut is_rand = 0
       if bname == "Rand" { is_rand = 1 }
-      let tr = ag_temp_claim(a, 1 + is_rand)
+      let tr = ag_temp_claim(aa, 1 + is_rand)
       mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
       if is_rand == 1 {
         cur = ag_gen_expr(ctx, cur, n.kids[1],
                           ag_temp_off(cur, tr.id + 1))
       }
       cur = ag_emit(cur, "    movq " +
-        ag_disp(ag_temp_off(cur, tr.id), 96).str + "(%rbp), %rdi\n")
+        ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp), %rdi\n")
       cur = ag_emit(cur, "    movq " +
-        ag_disp(ag_temp_off(cur, tr.id), 104).str + "(%rbp), %rsi\n")
+        ag_disp(ag_temp_off(cur, tr.id), 16).str + "(%rbp), %rsi\n")
       if is_rand == 1 {
         cur = ag_emit(cur, "    movq " +
           ag_disp(ag_temp_off(cur, tr.id + 1), 8).str +
@@ -273,7 +345,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       cur = ag_store_int(cur, dest, 1)
       return ag_temp_release(cur, 1 + is_rand)
     }
-    let tr = ag_temp_claim(a, 1 + nargs)
+    let tr = ag_temp_claim(aa, 1 + nargs)
     mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
     mut i = 0
     while i < nargs {
@@ -379,37 +451,35 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       if ctx.capstab[i].name == n.text { idx = i }
       i = i + 1
     }
-    cur = ag_emit(cur, "    movq " + ag_disp(boff, 112).str +
+    cur = ag_emit(cur, "    movq " + ag_disp(boff, 8).str +
                   "(%rbp), %rax\n")
     cur = ag_emit(cur, "    movq " + (idx * 16).str +
                   "(%rax), %r10\n")
     cur = ag_emit(cur, "    movq " + (idx * 16 + 8).str +
                   "(%rax), %r11\n")
-    cur = ag_zero_slot(cur, dest)
-    cur = ag_emit(cur, "    movl $7, " + ag_disp(dest, 0).str +
+    cur = ag_emit(cur, "    movq $7, " + ag_disp(dest, 0).str +
                   "(%rbp)\n")
-    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 96).str +
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 8).str +
                   "(%rbp)\n")
-    cur = ag_emit(cur, "    movq %r11, " + ag_disp(dest, 104).str +
+    cur = ag_emit(cur, "    movq %r11, " + ag_disp(dest, 16).str +
                   "(%rbp)\n")
   } else {
     if n.text == "len" && (bkind == 4 || bkind == 5) {
-      cur = ag_emit(cur, "    movq " + ag_disp(boff, 32).str +
+      cur = ag_emit(cur, "    movq " + ag_disp(boff, 16).str +
                     "(%rbp), %r10\n")
       cur = ag_store_int(cur, dest, 1)
     } else {
       if n.text == "len" && (bkind == 7 || bkind == 8) {
-        cur = ag_emit(cur, "    movq " + ag_disp(boff, 112).str +
+        cur = ag_emit(cur, "    movq " + ag_disp(boff, 8).str +
                       "(%rbp), %rax\n")
-        mut foff = 16
-        if bkind == 7 { foff = 8 }
+        mut foff = 8
         cur = ag_emit(cur, "    movq " + foff.str +
                       "(%rax), %r10\n")
         cur = ag_store_int(cur, dest, 1)
       } else {
         if n.text == "str" {
           if bkind == 2 {
-            cur = ag_emit(cur, "    movsd " + ag_disp(boff, 16).str +
+            cur = ag_emit(cur, "    movsd " + ag_disp(boff, 8).str +
                           "(%rbp), %xmm0\n")
             cur = ag_call(cur, "mou_float_str")
           } else {
@@ -427,20 +497,20 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         } else {
           if bkind == 11 && bname == "Response" {
             if n.text == "status" {
-              cur = ag_emit(cur, "    movq " + ag_disp(boff, 88).str +
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 24).str +
                             "(%rbp), %r10\n")
               cur = ag_store_int(cur, dest, 1)
             } else {
-              cur = ag_emit(cur, "    movq " + ag_disp(boff, 72).str +
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 8).str +
                             "(%rbp), %r10\n")
-              cur = ag_emit(cur, "    movq " + ag_disp(boff, 80).str +
+              cur = ag_emit(cur, "    movq " + ag_disp(boff, 16).str +
                             "(%rbp), %r11\n")
               cur = ag_store_str(cur, dest)
             }
           } else {
             if bkind == 11 && bname == "Err" {
-              mut foff = 56
-              if n.text == "code" { foff = 40 }
+              mut foff = 24
+              if n.text == "code" { foff = 8 }
               cur = ag_emit(cur, "    movq " + ag_disp(boff, foff).str +
                             "(%rbp), %r10\n")
               cur = ag_emit(cur, "    movq " +
@@ -449,7 +519,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
             } else {
               if bkind == 11 && bname == "ProcResult" {
                 cur = ag_emit(cur, "    movq " +
-                  ag_disp(boff, 112).str + "(%rbp), %rax\n")
+                  ag_disp(boff, 8).str + "(%rbp), %rax\n")
                 if n.text == "exit_code" {
                   cur = ag_emit(cur, "    movq 0(%rax), %r10\n")
                   cur = ag_store_int(cur, dest, 1)
@@ -472,13 +542,30 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
                     if s.fnames[i] == n.text { idx = i }
                     i = i + 1
                   }
+                  let sidx = cx_find_struct(ctx, bname)
+                  let fkind = ag_field_kind(ctx, s.ftypes[idx])
+                  let foff2 = ag_struct_field_off(ctx, sidx, idx)
                   cur = ag_emit(cur, "    movq " +
-                    ag_disp(boff, 112).str + "(%rbp), %rax\n")
-                  cur = ag_emit(cur, "    leaq " + (idx * 128).str +
-                                "(%rax), %rsi\n")
-                  cur = ag_lea_slot(cur, "%rdi", dest)
-                  cur = ag_emit(cur, "    movl $16, %ecx\n")
-                  cur = ag_emit(cur, "    rep movsq\n")
+                    ag_disp(boff, 8).str + "(%rbp), %rax\n")
+                  if fkind == 15 {
+                    cur = ag_emit(cur, "    leaq " + foff2.str +
+                                  "(%rax), %rsi\n")
+                    cur = ag_lea_slot(cur, "%rdi", dest)
+                    cur = ag_emit(cur, "    movl $5, %ecx\n")
+                    cur = ag_emit(cur, "    rep movsq\n")
+                  } else {
+                    cur = ag_emit(cur, "    movq $" +
+                      ag_field_tag(fkind).str + ", " +
+                      ag_disp(dest, 0).str + "(%rbp)\n")
+                    mut q = 0
+                    while q * 8 < ag_field_size(fkind) {
+                      cur = ag_emit(cur, "    movq " +
+                        (foff2 + q * 8).str + "(%rax), %rcx\n")
+                      cur = ag_emit(cur, "    movq %rcx, " +
+                        ag_disp(dest, 8 + q * 8).str + "(%rbp)\n")
+                      q = q + 1
+                    }
+                  }
                 } else {
                   cur = ag_zero_slot(cur, dest)
                 }
@@ -541,13 +628,52 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], loff)
   cur = ag_gen_expr(ctx, cur, n.kids[1], roff)
   if op == "==" || op == "!=" {
-    cur = ag_lea_slot(cur, "%rdi", loff)
-    cur = ag_lea_slot(cur, "%rsi", roff)
-    if lkind == 11 && cx_find_struct(ctx, ctx.types[lt].name) >= 0 {
-      cur = ag_emit(cur, "    call mou_asm_eq_" + ctx.types[lt].name +
-                    "\n")
+    if lkind == 1 || lkind == 3 {
+      cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
+                    "(%rbp), %rax\n")
+      cur = ag_emit(cur, "    cmpq " + ag_disp(roff, 8).str +
+                    "(%rbp), %rax\n")
+      cur = ag_emit(cur, "    sete %al\n")
+      cur = ag_emit(cur, "    movzbl %al, %eax\n")
     } else {
-      cur = ag_call(cur, "mou_asm_val_eq_i")
+      if lkind == 2 {
+        let lr1 = ag_new_label(cur)
+        let lr2 = ag_new_label(lr1.a)
+        cur = lr2.a
+        cur = ag_emit(cur, "    movsd " + ag_disp(loff, 8).str +
+                      "(%rbp), %xmm0\n")
+        cur = ag_emit(cur, "    movsd " + ag_disp(roff, 8).str +
+                      "(%rbp), %xmm1\n")
+        cur = ag_emit(cur, "    ucomisd %xmm1, %xmm0\n")
+        cur = ag_emit(cur, "    jp .L" + lr1.id.str + "\n")
+        cur = ag_emit(cur, "    jne .L" + lr1.id.str + "\n")
+        cur = ag_emit(cur, "    movl $1, %eax\n")
+        cur = ag_emit(cur, "    jmp .L" + lr2.id.str + "\n")
+        cur = ag_emit(cur, ".L" + lr1.id.str + ":\n")
+        cur = ag_emit(cur, "    xorl %eax, %eax\n")
+        cur = ag_emit(cur, ".L" + lr2.id.str + ":\n")
+      } else {
+        if lkind == 4 || lkind == 5 {
+          cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
+                        "(%rbp), %rdi\n")
+          cur = ag_emit(cur, "    movq " + ag_disp(loff, 16).str +
+                        "(%rbp), %rsi\n")
+          cur = ag_emit(cur, "    movq " + ag_disp(roff, 8).str +
+                        "(%rbp), %rdx\n")
+          cur = ag_emit(cur, "    movq " + ag_disp(roff, 16).str +
+                        "(%rbp), %rcx\n")
+          cur = ag_call(cur, "mou_str_eq")
+        } else {
+          cur = ag_lea_slot(cur, "%rdi", loff)
+          cur = ag_lea_slot(cur, "%rsi", roff)
+          if lkind == 11 &&
+             cx_find_struct(ctx, ctx.types[lt].name) >= 0 {
+            cur = ag_call(cur, "mou_asm_struct_eq")
+          } else {
+            cur = ag_call(cur, "mou_asm_val_eq_i")
+          }
+        }
+      }
     }
     if op == "!=" {
       cur = ag_emit(cur, "    xorl $1, %eax\n")
@@ -562,13 +688,13 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       cur = ag_call(cur, "mou_asm_str_concat")
     } else {
       if lkind == 4 {
-        cur = ag_emit(cur, "    movq " + ag_disp(loff, 24).str +
+        cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
                       "(%rbp), %rdi\n")
-        cur = ag_emit(cur, "    movq " + ag_disp(loff, 32).str +
+        cur = ag_emit(cur, "    movq " + ag_disp(loff, 16).str +
                       "(%rbp), %rsi\n")
-        cur = ag_emit(cur, "    movq " + ag_disp(roff, 24).str +
+        cur = ag_emit(cur, "    movq " + ag_disp(roff, 8).str +
                       "(%rbp), %rdx\n")
-        cur = ag_emit(cur, "    movq " + ag_disp(roff, 32).str +
+        cur = ag_emit(cur, "    movq " + ag_disp(roff, 16).str +
                       "(%rbp), %rcx\n")
         cur = ag_call(cur, "mou_str_cmp")
         cur = ag_emit(cur, "    cmpl $0, %eax\n")
@@ -581,9 +707,9 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         cur = ag_store_int(cur, dest, 3)
       } else {
         if lkind == 2 {
-          cur = ag_emit(cur, "    movsd " + ag_disp(loff, 16).str +
+          cur = ag_emit(cur, "    movsd " + ag_disp(loff, 8).str +
                         "(%rbp), %xmm0\n")
-          cur = ag_emit(cur, "    movsd " + ag_disp(roff, 16).str +
+          cur = ag_emit(cur, "    movsd " + ag_disp(roff, 8).str +
                         "(%rbp), %xmm1\n")
           if op == "+" || op == "-" || op == "*" || op == "/" {
             mut ins = "divsd"
@@ -591,11 +717,10 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
             if op == "-" { ins = "subsd" }
             if op == "*" { ins = "mulsd" }
             cur = ag_emit(cur, "    " + ins + " %xmm1, %xmm0\n")
-            cur = ag_zero_slot(cur, dest)
-            cur = ag_emit(cur, "    movl $2, " +
+            cur = ag_emit(cur, "    movq $2, " +
                           ag_disp(dest, 0).str + "(%rbp)\n")
             cur = ag_emit(cur, "    movsd %xmm0, " +
-                          ag_disp(dest, 16).str + "(%rbp)\n")
+                          ag_disp(dest, 8).str + "(%rbp)\n")
           } else {
             let lr1 = ag_new_label(cur)
             let lr2 = ag_new_label(lr1.a)
@@ -624,15 +749,44 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           }
         } else {
           if op == "/" || op == "%" {
+            cur = ag_diag_site(ctx, cur, node)
+            let lr1 = ag_new_label(cur)
+            let lr2 = ag_new_label(lr1.a)
+            let lr3 = ag_new_label(lr2.a)
+            cur = lr3.a
             cur = ag_emit(cur, "    movq " + ag_disp(loff, 8).str +
-                          "(%rbp), %rdi\n")
-            cur = ag_emit(cur, "    movq " + ag_disp(roff, 8).str +
-                          "(%rbp), %rsi\n")
-            if op == "/" {
-              cur = ag_call(cur, "mou_idiv")
-            } else {
-              cur = ag_call(cur, "mou_imod")
+                          "(%rbp), %rax\n")
+            cur = ag_emit(cur, "    cmpq $0, " + ag_disp(roff, 8).str +
+                          "(%rbp)\n")
+            cur = ag_emit(cur, "    je .L" + lr1.id.str + "\n")
+            cur = ag_emit(cur, "    cmpq $-1, " +
+                          ag_disp(roff, 8).str + "(%rbp)\n")
+            cur = ag_emit(cur, "    je .L" + lr2.id.str + "\n")
+            cur = ag_emit(cur, "    cqto\n")
+            cur = ag_emit(cur, "    idivq " + ag_disp(roff, 8).str +
+                          "(%rbp)\n")
+            if op == "%" {
+              cur = ag_emit(cur, "    movq %rdx, %rax\n")
             }
+            cur = ag_emit(cur, "    jmp .L" + lr3.id.str + "\n")
+            cur = ag_emit(cur, ".L" + lr2.id.str + ":\n")
+            if op == "/" {
+              cur = ag_emit(cur, "    negq %rax\n")
+            } else {
+              cur = ag_emit(cur, "    xorl %eax, %eax\n")
+            }
+            cur = ag_emit(cur, "    jmp .L" + lr3.id.str + "\n")
+            cur = ag_emit(cur, ".L" + lr1.id.str + ":\n")
+            let rc = ag_intern_str(cur, "E_ARITH_001")
+            cur = ag_emit(rc.a, "    leaq .Lstr" + rc.id.str +
+                          "(%rip), %rdi\n")
+            mut dmsg = "integer division by zero"
+            if op == "%" { dmsg = "integer remainder by zero" }
+            let rm = ag_intern_str(cur, dmsg)
+            cur = ag_emit(rm.a, "    leaq .Lstr" + rm.id.str +
+                          "(%rip), %rsi\n")
+            cur = ag_call(cur, "mou_panic")
+            cur = ag_emit(cur, ".L" + lr3.id.str + ":\n")
             cur = ag_emit(cur, "    movq %rax, %r10\n")
             cur = ag_store_int(cur, dest, 1)
           } else {
@@ -678,23 +832,22 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     let fr = ag_intern_float(a, cm_float_bits_hex(n.text))
     mut cur = ag_emit(fr.a, "    movsd .Lf" + fr.id.str +
                       "(%rip), %xmm0\n")
-    cur = ag_zero_slot(cur, dest)
-    cur = ag_emit(cur, "    movl $2, " + ag_disp(dest, 0).str +
+    cur = ag_emit(cur, "    movq $2, " + ag_disp(dest, 0).str +
                   "(%rbp)\n")
-    return ag_emit(cur, "    movsd %xmm0, " + ag_disp(dest, 16).str +
+    return ag_emit(cur, "    movsd %xmm0, " + ag_disp(dest, 8).str +
                    "(%rbp)\n")
   }
   if n.kind == 19 {
     let sr = ag_intern_str(a, n.text)
-    mut cur = ag_zero_slot(sr.a, dest)
-    cur = ag_emit(cur, "    movl $4, " + ag_disp(dest, 0).str +
+    mut cur = sr.a
+    cur = ag_emit(cur, "    movq $4, " + ag_disp(dest, 0).str +
                   "(%rbp)\n")
     cur = ag_emit(cur, "    leaq .Lstr" + sr.id.str +
                   "(%rip), %rax\n")
-    cur = ag_emit(cur, "    movq %rax, " + ag_disp(dest, 24).str +
+    cur = ag_emit(cur, "    movq %rax, " + ag_disp(dest, 8).str +
                   "(%rbp)\n")
     return ag_emit(cur, "    movq $" + n.text.len.str + ", " +
-                   ag_disp(dest, 32).str + "(%rbp)\n")
+                   ag_disp(dest, 16).str + "(%rbp)\n")
   }
   if n.kind == 20 {
     mut v = 0
@@ -704,14 +857,29 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   }
   if n.kind == 21 {
     if n.text == "unit" { return ag_zero_slot(a, dest) }
-    return ag_copy_slot(a, dest, ag_slot_off(a, ctx.uid_of[node]))
+    let uid = ctx.uid_of[node]
+    let kind = ag_slot_kind(a, uid)
+    if kind == 2 {
+      mut cur = ag_emit(a, "    movsd " +
+        (0 - ag_slot_off(a, uid)).str + "(%rbp), %xmm0\n")
+      cur = ag_emit(cur, "    movq $2, " + ag_disp(dest, 0).str +
+                    "(%rbp)\n")
+      return ag_emit(cur, "    movsd %xmm0, " + ag_disp(dest, 8).str +
+                     "(%rbp)\n")
+    }
+    if kind != 0 {
+      mut cur = ag_emit(a, "    movq " +
+        (0 - ag_slot_off(a, uid)).str + "(%rbp), %r10\n")
+      return ag_store_int(cur, dest, kind)
+    }
+    return ag_copy_slot(a, dest, ag_slot_off(a, uid))
   }
   if n.kind == 28 {
     if n.kids.len == 0 {
       mut cur = ag_lea_slot(a, "%rdi", dest)
       return ag_call(cur, "mou_asm_list_new")
     }
-    let tr = ag_temp_claim(a, 2 * n.kids.len)
+    let tr = ag_temp_claim(a, n.kids.len)
     mut cur = tr.a
     mut i = 0
     while i < n.kids.len {
@@ -719,19 +887,11 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
                         ag_temp_off(cur, tr.id + i))
       i = i + 1
     }
-    i = 0
-    while i < n.kids.len {
-      cur = ag_copy_slot(cur,
-        ag_temp_off(cur, tr.id + n.kids.len + (n.kids.len - 1 - i)),
-        ag_temp_off(cur, tr.id + i))
-      i = i + 1
-    }
     cur = ag_lea_slot(cur, "%rdi", dest)
-    cur = ag_lea_slot(cur, "%rsi",
-                      ag_temp_off(cur, tr.id + 2 * n.kids.len - 1))
+    cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id))
     cur = ag_emit(cur, "    movq $" + n.kids.len.str + ", %rdx\n")
-    cur = ag_call(cur, "mou_asm_list_of")
-    return ag_temp_release(cur, 2 * n.kids.len)
+    cur = ag_call(cur, "mou_asm_list_of_slots")
+    return ag_temp_release(cur, n.kids.len)
   }
   if n.kind == 29 {
     let si = cx_find_struct(ctx, n.text)
@@ -754,34 +914,53 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         j = j + 1
       }
     }
-    mut size = 4
-    if nfields > 0 { size = nfields * 128 }
-    cur = ag_emit(cur, "    movq $" + size.str + ", %rdi\n")
+    mut csize = 0
+    if si >= 0 { csize = ag_struct_size(ctx, si) }
+    cur = ag_emit(cur, "    movq $" + (16 + csize).str + ", %rdi\n")
     cur = ag_call(cur, "mou_alloc")
     cur = ag_emit(cur, "    movq %rax, %r10\n")
-    mut j = 0
-    while j < nfields {
-      cur = ag_lea_slot(cur, "%rsi", ag_temp_off(cur, tr.id + j))
-      cur = ag_emit(cur, "    leaq " + (j * 128).str +
-                    "(%r10), %rdi\n")
-      cur = ag_emit(cur, "    movl $16, %ecx\n")
-      cur = ag_emit(cur, "    rep movsq\n")
-      j = j + 1
+    cur = ag_emit(cur, "    leaq .Lstructdesc_" + n.text +
+                  "(%rip), %rax\n")
+    cur = ag_emit(cur, "    movq %rax, 0(%r10)\n")
+    cur = ag_emit(cur, "    leaq 16(%r10), %r10\n")
+    if si >= 0 {
+      let s = ctx.structs[si]
+      mut j = 0
+      while j < nfields {
+        let fkind = ag_field_kind(ctx, s.ftypes[j])
+        let foff = ag_struct_field_off(ctx, si, j)
+        let toff = ag_temp_off(cur, tr.id + j)
+        mut q = 0
+        while q * 8 < ag_field_size(fkind) {
+          mut srcoff = 8 + q * 8
+          if fkind == 15 { srcoff = q * 8 }
+          cur = ag_emit(cur, "    movq " + ag_disp(toff, srcoff).str +
+                        "(%rbp), %rax\n")
+          cur = ag_emit(cur, "    movq %rax, " + (foff + q * 8).str +
+                        "(%r10)\n")
+          q = q + 1
+        }
+        j = j + 1
+      }
     }
-    cur = ag_zero_slot(cur, dest)
-    cur = ag_emit(cur, "    movl $13, " + ag_disp(dest, 0).str +
+    cur = ag_emit(cur, "    movq $13, " + ag_disp(dest, 0).str +
                   "(%rbp)\n")
-    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 112).str +
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(dest, 8).str +
                   "(%rbp)\n")
-    cur = ag_emit(cur, "    movq $" + size.str + ", " +
-                  ag_disp(dest, 120).str + "(%rbp)\n")
+    cur = ag_emit(cur, "    movq $" + csize.str + ", " +
+                  ag_disp(dest, 16).str + "(%rbp)\n")
+    cur = ag_emit(cur,
+      "    movabsq $0x8000000000000000, %rax\n")
+    cur = ag_emit(cur, "    orq %rax, " + ag_disp(dest, 16).str +
+                  "(%rbp)\n")
     return ag_temp_release(cur, nfields)
   }
   if n.kind == 25 { return ag_gen_member(ctx, a, node, dest) }
   if n.kind == 24 { return ag_gen_call(ctx, a, node, dest) }
   if n.kind == 26 {
     let bt = ctx.ty_of[n.kids[0]]
-    let tr = ag_temp_claim(a, 2)
+    mut aa = ag_diag_site(ctx, a, node)
+    let tr = ag_temp_claim(aa, 2)
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
                           ag_temp_off(tr.a, tr.id))
     cur = ag_gen_expr(ctx, cur, n.kids[1],
@@ -804,7 +983,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
     let lr = ag_new_label(cur)
     cur = lr.a
-    cur = ag_emit(cur, "    movq " + ag_disp(toff, 112).str +
+    cur = ag_emit(cur, "    movq " + ag_disp(toff, 8).str +
                   "(%rbp), %rax\n")
     cur = ag_emit(cur, "    cmpl $0, 0(%rax)\n")
     cur = ag_emit(cur, "    jne .L" + lr.id.str + "\n")
@@ -813,7 +992,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     cur = ag_emit(cur, ".L" + lr.id.str + ":\n")
     cur = ag_emit(cur, "    leaq 8(%rax), %rsi\n")
     cur = ag_lea_slot(cur, "%rdi", dest)
-    cur = ag_emit(cur, "    movl $16, %ecx\n")
+    cur = ag_emit(cur, "    movl $5, %ecx\n")
     cur = ag_emit(cur, "    rep movsq\n")
     return ag_temp_release(cur, 1)
   }
@@ -829,16 +1008,15 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       cur = ag_store_int(cur, dest, 3)
     } else {
       if ctx.types[ctx.ty_of[n.kids[0]]].kind == 2 {
-        cur = ag_emit(cur, "    movsd " + ag_disp(toff, 16).str +
+        cur = ag_emit(cur, "    movsd " + ag_disp(toff, 8).str +
                       "(%rbp), %xmm0\n")
         let fr = ag_intern_float(cur, "8000000000000000")
         cur = ag_emit(fr.a, "    xorpd .Lf" + fr.id.str +
                       "(%rip), %xmm0\n")
-        cur = ag_zero_slot(cur, dest)
-        cur = ag_emit(cur, "    movl $2, " + ag_disp(dest, 0).str +
+        cur = ag_emit(cur, "    movq $2, " + ag_disp(dest, 0).str +
                       "(%rbp)\n")
         cur = ag_emit(cur, "    movsd %xmm0, " +
-                      ag_disp(dest, 16).str + "(%rbp)\n")
+                      ag_disp(dest, 8).str + "(%rbp)\n")
       } else {
         cur = ag_emit(cur, "    movq " + ag_disp(toff, 8).str +
                       "(%rbp), %rax\n")
@@ -873,7 +1051,9 @@ fn ag_collect_locals(ctx: Ctx, node: Int, uids: List<Int>)
   let n = ctx.nodes[node]
   mut cur = uids
   if n.kind == 9 {
-    cur = list.push(cur, ctx.uid_of[node])
+    let init = n.kids[n.kids.len - 1]
+    let sk = ag_scalar_kind(ctx, ctx.ty_of[init])
+    cur = list.push(cur, ctx.uid_of[node] * 16 + sk)
   }
   mut i = 0
   while i < n.kids.len {
@@ -887,7 +1067,7 @@ fn ag_collect_aux(ctx: Ctx, a: AS, node: Int) -> AS {
   mut cur = a
   if n.kind == 12 && ctx.aux_of[node] != 0 {
     cur = ag_with_slots(cur, list.push(cur.slots,
-      Slot { uid: ctx.aux_of[node], off: cur.result_off }))
+      Slot { uid: ctx.aux_of[node], off: cur.result_off, kind: 0 }))
   }
   mut i = 0
   while i < n.kids.len {
@@ -897,6 +1077,26 @@ fn ag_collect_aux(ctx: Ctx, a: AS, node: Int) -> AS {
   return cur
 }
 
+fn ag_gen_assign(ctx: Ctx, a: AS, expr: Int, uid: Int) -> AS {
+  let off = ag_slot_off(a, uid)
+  let kind = ag_slot_kind(a, uid)
+  if kind == 0 { return ag_gen_expr(ctx, a, expr, off) }
+  let tr = ag_temp_claim(a, 1)
+  mut cur = ag_gen_expr(ctx, tr.a, expr, ag_temp_off(tr.a, tr.id))
+  let toff = ag_temp_off(cur, tr.id)
+  if kind == 2 {
+    cur = ag_emit(cur, "    movsd " + ag_disp(toff, 8).str +
+                  "(%rbp), %xmm0\n")
+    cur = ag_emit(cur, "    movsd %xmm0, " + (0 - off).str +
+                  "(%rbp)\n")
+  } else {
+    cur = ag_emit(cur, "    movq " + ag_disp(toff, 8).str +
+                  "(%rbp), %rax\n")
+    cur = ag_emit(cur, "    movq %rax, " + (0 - off).str +
+                  "(%rbp)\n")
+  }
+  return ag_temp_release(cur, 1)
+}
 fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
   let n = ctx.nodes[node]
   if n.kind == 9 {
@@ -909,8 +1109,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 8 {
       idx = idx + 1
     }
-    return ag_gen_expr(ctx, a, n.kids[idx],
-                       ag_slot_off(a, ctx.uid_of[node]))
+    return ag_gen_assign(ctx, a, n.kids[idx], ctx.uid_of[node])
   }
   if n.kind == 10 {
     mut cur = a
@@ -929,18 +1128,28 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
       let caps_list = df_captures(ctx, n.kids[0], ctx.aux_of[node])
       mut nc = caps_list.len
       if nc == 0 { nc = 1 }
-      mut cur = ag_emit(a, "    movq $" + (nc * 128).str +
+      mut cur = ag_emit(a, "    movq $" + (nc * 40).str +
                         ", %rdi\n")
       cur = ag_call(cur, "mou_alloc")
       cur = ag_emit(cur, "    movq %rax, %r10\n")
       mut j = 0
       while j < caps_list.len {
-        cur = ag_lea_slot(cur, "%rsi",
-                          ag_slot_off(cur, ctx.uid_of[caps_list[j]]))
-        cur = ag_emit(cur, "    leaq " + (j * 128).str +
-                      "(%r10), %rdi\n")
-        cur = ag_emit(cur, "    movl $16, %ecx\n")
-        cur = ag_emit(cur, "    rep movsq\n")
+        let cuid = ctx.uid_of[caps_list[j]]
+        let ckind = ag_slot_kind(cur, cuid)
+        if ckind != 0 {
+          cur = ag_emit(cur, "    movq $" + ckind.str + ", " +
+                        (j * 40).str + "(%r10)\n")
+          cur = ag_emit(cur, "    movq " +
+            (0 - ag_slot_off(cur, cuid)).str + "(%rbp), %rax\n")
+          cur = ag_emit(cur, "    movq %rax, " + (j * 40 + 8).str +
+                        "(%r10)\n")
+        } else {
+          cur = ag_lea_slot(cur, "%rsi", ag_slot_off(cur, cuid))
+          cur = ag_emit(cur, "    leaq " + (j * 40).str +
+                        "(%r10), %rdi\n")
+          cur = ag_emit(cur, "    movl $5, %ecx\n")
+          cur = ag_emit(cur, "    rep movsq\n")
+        }
         j = j + 1
       }
       cur = ag_emit(cur, "    leaq mou_asm_deferred_" +
@@ -1006,6 +1215,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
       ag_disp(ag_temp_off(cur, tr.id), 8).str + "(%rbp)\n")
     cur = ag_temp_release(cur, 1)
     cur = ag_emit(cur, "    je .L" + lr2.id.str + "\n")
+    cur = ag_diag_site(ctx, cur, node)
     cur = ag_call(cur, "mou_budget_checkpoint")
     let bodynode = ctx.nodes[n.kids[1]]
     mut i = 0
@@ -1017,8 +1227,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     return ag_emit(cur, ".L" + lr2.id.str + ":\n")
   }
   if n.kind == 15 {
-    return ag_gen_expr(ctx, a, n.kids[1],
-                       ag_slot_off(a, ctx.uid_of[n.kids[0]]))
+    return ag_gen_assign(ctx, a, n.kids[1], ctx.uid_of[n.kids[0]])
   }
   if n.kind == 16 {
     if n.has_text == 1 && n.text == "block" {
@@ -1065,15 +1274,16 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   cursor = cursor + 8
   let mark_off = cursor
   cursor = ag_align16(cursor)
-  cursor = cursor + 128
+  cursor = cursor + 48
   cur = ag_with_result_off(cur, cursor)
   mut param_off: List<Int> = []
   j = 0
   while j < f.pnames.len {
-    cursor = cursor + 128
+    let sk = ag_scalar_kind(ctx, f.ptypes[j])
+    if sk != 0 { cursor = cursor + 8 } else { cursor = cursor + 48 }
     param_off = list.push(param_off, cursor)
     cur = ag_with_slots(cur, list.push(cur.slots,
-      Slot { uid: puids[j], off: cursor }))
+      Slot { uid: puids[j], off: cursor, kind: sk }))
     j = j + 1
   }
   let fnnode = ctx.nodes[f.node]
@@ -1089,9 +1299,10 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   if body >= 0 { local_uids = ag_collect_locals(ctx, body, []) }
   j = 0
   while j < local_uids.len {
-    cursor = cursor + 128
+    let sk = local_uids[j] % 16
+    if sk != 0 { cursor = cursor + 8 } else { cursor = cursor + 48 }
     cur = ag_with_slots(cur, list.push(cur.slots,
-      Slot { uid: local_uids[j], off: cursor }))
+      Slot { uid: local_uids[j] / 16, off: cursor, kind: sk }))
     j = j + 1
   }
   j = 0
@@ -1100,7 +1311,7 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     if k.kind == 12 && ctx.aux_of[fnnode.kids[j]] != 0 {
       cur = ag_with_slots(cur, list.push(cur.slots,
         Slot { uid: ctx.aux_of[fnnode.kids[j]],
-               off: cur.result_off }))
+               off: cur.result_off, kind: 0 }))
     }
     j = j + 1
   }
@@ -1110,6 +1321,7 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   // body into a fresh chunk list first (frame size needs temp_max)
   let saved = cur.chunks
   cur = ag_with_chunks(cur, [])
+  cur = ag_diag_site(ctx, cur, f.node)
   let r1 = ag_intern_str(cur, f.name)
   cur = ag_emit(r1.a, "    leaq .Lstr" + r1.id.str +
                 "(%rip), %rdi\n")
@@ -1170,13 +1382,15 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   cur = ag_lea_slot(cur, "%rsi", cur.result_off)
   cur = ag_emit(cur, "    movq " + (0 - out_off).str +
                 "(%rbp), %rdi\n")
-  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    movl $5, %ecx\n")
   cur = ag_emit(cur, "    rep movsq\n")
   let body_chunks = cur.chunks
   cur = ag_with_chunks(cur, saved)
-  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 128)
+  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 48)
   mut sym = "mou_fn_" + f.name
   if f.name == "main" { sym = "mou_user_main" }
+  cur = ag_emit(cur, "    .section .text." + sym +
+                ",\"ax\",@progbits\n")
   cur = ag_emit(cur, "    .globl " + sym + "\n")
   cur = ag_emit(cur, "    .type " + sym + ", @function\n")
   cur = ag_emit(cur, sym + ":\n")
@@ -1204,11 +1418,20 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   }
   j = 0
   while j < f.pnames.len {
-    cur = ag_emit(cur, "    movq " + (0 - argptr_off[j]).str +
-                  "(%rbp), %rsi\n")
-    cur = ag_lea_slot(cur, "%rdi", param_off[j])
-    cur = ag_emit(cur, "    movl $16, %ecx\n")
-    cur = ag_emit(cur, "    rep movsq\n")
+    let sk = ag_scalar_kind(ctx, f.ptypes[j])
+    if sk != 0 {
+      cur = ag_emit(cur, "    movq " + (0 - argptr_off[j]).str +
+                    "(%rbp), %rax\n")
+      cur = ag_emit(cur, "    movq 8(%rax), %rax\n")
+      cur = ag_emit(cur, "    movq %rax, " + (0 - param_off[j]).str +
+                    "(%rbp)\n")
+    } else {
+      cur = ag_emit(cur, "    movq " + (0 - argptr_off[j]).str +
+                    "(%rbp), %rsi\n")
+      cur = ag_lea_slot(cur, "%rdi", param_off[j])
+      cur = ag_emit(cur, "    movl $5, %ecx\n")
+      cur = ag_emit(cur, "    rep movsq\n")
+    }
     j = j + 1
   }
   cur = ag_zero_slot(cur, cur.result_off)
@@ -1235,17 +1458,18 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   mut cursor = 8
   let caps_off = cursor
   cursor = ag_align16(cursor)
-  cursor = cursor + 128
+  cursor = cursor + 48
   cur = ag_with_result_off(cur, cursor)
   cur = ag_with_slots(cur, list.push(cur.slots,
-    Slot { uid: ctx.aux_of[site.node], off: cursor }))
+    Slot { uid: ctx.aux_of[site.node], off: cursor, kind: 0 }))
   mut cap_off: List<Int> = []
   mut j = 0
   while j < caps_list.len {
-    cursor = cursor + 128
+    let sk = ag_scalar_kind(ctx, ctx.ty_of[caps_list[j]])
+    if sk != 0 { cursor = cursor + 8 } else { cursor = cursor + 48 }
     cap_off = list.push(cap_off, cursor)
     cur = ag_with_slots(cur, list.push(cur.slots,
-      Slot { uid: ctx.uid_of[caps_list[j]], off: cursor }))
+      Slot { uid: ctx.uid_of[caps_list[j]], off: cursor, kind: sk }))
     j = j + 1
   }
   cursor = ag_align16(cursor)
@@ -1259,9 +1483,11 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   cur = ag_temp_release(cur, 1)
   let body_chunks = cur.chunks
   cur = ag_with_chunks(cur, saved)
-  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 128)
+  let frame = ag_align16(cur.temp_cursor + cur.temp_max * 48)
   let sym = "mou_asm_deferred_" + ctx.fns[site.fnidx].name + "_" +
     site.index.str
+  cur = ag_emit(cur, "    .section .text." + sym +
+                ",\"ax\",@progbits\n")
   cur = ag_emit(cur, "    .type " + sym + ", @function\n")
   cur = ag_emit(cur, sym + ":\n")
   cur = ag_emit(cur, "    pushq %rbp\n")
@@ -1273,17 +1499,25 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
                 "(%rbp)\n")
   cur = ag_emit(cur, "    leaq 16(%rbp), %rsi\n")
   cur = ag_lea_slot(cur, "%rdi", cur.result_off)
-  cur = ag_emit(cur, "    movl $16, %ecx\n")
+  cur = ag_emit(cur, "    movl $5, %ecx\n")
   cur = ag_emit(cur, "    rep movsq\n")
   j = 0
   while j < caps_list.len {
+    let sk = ag_scalar_kind(ctx, ctx.ty_of[caps_list[j]])
     cur = ag_emit(cur, "    movq " + (0 - caps_off).str +
                   "(%rbp), %rax\n")
-    cur = ag_emit(cur, "    leaq " + (j * 128).str +
-                  "(%rax), %rsi\n")
-    cur = ag_lea_slot(cur, "%rdi", cap_off[j])
-    cur = ag_emit(cur, "    movl $16, %ecx\n")
-    cur = ag_emit(cur, "    rep movsq\n")
+    if sk != 0 {
+      cur = ag_emit(cur, "    movq " + (j * 40 + 8).str +
+                    "(%rax), %rax\n")
+      cur = ag_emit(cur, "    movq %rax, " + (0 - cap_off[j]).str +
+                    "(%rbp)\n")
+    } else {
+      cur = ag_emit(cur, "    leaq " + (j * 40).str +
+                    "(%rax), %rsi\n")
+      cur = ag_lea_slot(cur, "%rdi", cap_off[j])
+      cur = ag_emit(cur, "    movl $5, %ecx\n")
+      cur = ag_emit(cur, "    rep movsq\n")
+    }
     j = j + 1
   }
   j = 0
@@ -1297,64 +1531,24 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   return ag_with_gen_fn(cur, -1)
 }
 
-fn ag_gen_struct_eq(ctx: Ctx, a: AS, sidx: Int) -> AS {
-  let s = ctx.structs[sidx]
-  let lr = ag_new_label(a)
-  mut cur = lr.a
-  cur = ag_emit(cur, "    .type mou_asm_eq_" + s.name +
-                ", @function\n")
-  cur = ag_emit(cur, "mou_asm_eq_" + s.name + ":\n")
-  cur = ag_emit(cur, "    pushq %rbp\n")
-  cur = ag_emit(cur, "    movq %rsp, %rbp\n")
-  cur = ag_emit(cur, "    subq $16, %rsp\n")
-  cur = ag_emit(cur, "    movq 112(%rdi), %rax\n")
-  cur = ag_emit(cur, "    movq %rax, -8(%rbp)\n")
-  cur = ag_emit(cur, "    movq 112(%rsi), %rax\n")
-  cur = ag_emit(cur, "    movq %rax, -16(%rbp)\n")
+fn ag_gen_struct_desc(ctx: Ctx, a: AS, sidx: Int) -> AS {
+  let st = ctx.structs[sidx]
+  mut cur = ag_emit(a, "    .align 8\n")
+  cur = ag_emit(cur, ".Lstructdesc_" + st.name + ":\n")
+  cur = ag_emit(cur, "    .quad " + st.fnames.len.str + "\n")
   mut j = 0
-  while j < s.fnames.len {
-    let ft = ctx.types[s.ftypes[j]]
-    let foff = j * 128
-    if ft.kind == 4 || ft.kind == 5 {
-      cur = ag_emit(cur, "    movq -8(%rbp), %rax\n")
-      cur = ag_emit(cur, "    movq " + (foff + 24).str +
-                    "(%rax), %rdi\n")
-      cur = ag_emit(cur, "    movq " + (foff + 32).str +
-                    "(%rax), %rsi\n")
-      cur = ag_emit(cur, "    movq -16(%rbp), %rax\n")
-      cur = ag_emit(cur, "    movq " + (foff + 24).str +
-                    "(%rax), %rdx\n")
-      cur = ag_emit(cur, "    movq " + (foff + 32).str +
-                    "(%rax), %rcx\n")
-      cur = ag_call(cur, "mou_str_eq")
-    } else {
-      cur = ag_emit(cur, "    movq -8(%rbp), %rax\n")
-      cur = ag_emit(cur, "    leaq " + foff.str + "(%rax), %rdi\n")
-      cur = ag_emit(cur, "    movq -16(%rbp), %rax\n")
-      cur = ag_emit(cur, "    leaq " + foff.str + "(%rax), %rsi\n")
-      if ft.kind == 11 && cx_find_struct(ctx, ft.name) >= 0 {
-        cur = ag_emit(cur, "    call mou_asm_eq_" + ft.name + "\n")
-      } else {
-        cur = ag_call(cur, "mou_asm_val_eq_i")
-      }
-    }
-    cur = ag_emit(cur, "    testl %eax, %eax\n")
-    cur = ag_emit(cur, "    je .L" + lr.id.str + "\n")
+  while j < st.fnames.len {
+    cur = ag_emit(cur, "    .quad " +
+      ag_field_kind(ctx, st.ftypes[j]).str + ", " +
+      ag_struct_field_off(ctx, sidx, j).str + "\n")
     j = j + 1
   }
-  cur = ag_emit(cur, "    movl $1, %eax\n")
-  cur = ag_emit(cur, "    leave\n")
-  cur = ag_emit(cur, "    ret\n")
-  cur = ag_emit(cur, ".L" + lr.id.str + ":\n")
-  cur = ag_emit(cur, "    xorl %eax, %eax\n")
-  cur = ag_emit(cur, "    leave\n")
-  cur = ag_emit(cur, "    ret\n")
-  return ag_emit(cur, "    .size mou_asm_eq_" + s.name +
-                 ", .-mou_asm_eq_" + s.name + "\n\n")
+  return cur
 }
 
 fn ag_gen_entry(ctx: Ctx, a: AS, main_idx: Int) -> AS {
-  mut cur = ag_emit(a, "    .globl main\n")
+  mut cur = ag_emit(a, "    .section .text.main,\"ax\",@progbits\n")
+  cur = ag_emit(cur, "    .globl main\n")
   cur = ag_emit(cur, "    .type main, @function\n")
   cur = ag_emit(cur, "main:\n")
   cur = ag_emit(cur, "    pushq %rbp\n")
@@ -1393,12 +1587,12 @@ fn ag_gen_entry(ctx: Ctx, a: AS, main_idx: Int) -> AS {
       i = i + 1
     }
     cur = ag_zero_slot(cur, 256)
-    cur = ag_emit(cur, "    movl $14, " + ag_disp(256, 0).str +
+    cur = ag_emit(cur, "    movq $14, " + ag_disp(256, 0).str +
                   "(%rbp)\n")
-    cur = ag_emit(cur, "    movq %r10, " + ag_disp(256, 112).str +
+    cur = ag_emit(cur, "    movq %r10, " + ag_disp(256, 8).str +
                   "(%rbp)\n")
     cur = ag_emit(cur, "    movq $" + size.str + ", " +
-                  ag_disp(256, 120).str + "(%rbp)\n")
+                  ag_disp(256, 16).str + "(%rbp)\n")
   }
   cur = ag_lea_slot(cur, "%rdi", 128)
   if ctx.fns[main_idx].pnames.len == 1 {
@@ -1439,11 +1633,6 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     cur = ag_gen_deferred(ctx, cur, i)
     i = i + 1
   }
-  i = 0
-  while i < ctx.structs.len {
-    cur = ag_gen_struct_eq(ctx, cur, i)
-    i = i + 1
-  }
   cur = ag_gen_entry(ctx, cur, main_idx)
   cur = ag_emit(cur, "    .section .rodata\n")
   i = 0
@@ -1472,6 +1661,11 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     cur = ag_emit(cur, "    .align 16\n")
     cur = ag_emit(cur, ".Lf" + i.str + ":\n")
     cur = ag_emit(cur, "    .quad 0x" + cur.floats[i] + "\n")
+    i = i + 1
+  }
+  i = 0
+  while i < ctx.structs.len {
+    cur = ag_gen_struct_desc(ctx, cur, i)
     i = i + 1
   }
   cur = ag_emit(cur,

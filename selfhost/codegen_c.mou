@@ -51,6 +51,7 @@ fn cg_ctype(ctx: Ctx, ty: Int) -> Str {
     if t.name == "Response" { return "MouResponse" }
     if t.name == "Caps" { return "MouCapsGen" }
     if t.name == "ProcResult" { return "MouProcResult" }
+    if t.name == "Json" { return "MouJson" }
     if t.name == "Net" || t.name == "IoRead" || t.name == "IoWrite" ||
        t.name == "IoReadDir" || t.name == "IoWriteDir" ||
        t.name == "Clock" || t.name == "Rand" || t.name == "Proc" ||
@@ -139,7 +140,11 @@ fn cg_box_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       if t.name == "Response" {
         fnname = "mou_box_response"
       } else {
-        fnname = "mou_box_cap"
+        if t.name == "Json" {
+          fnname = "mou_box_json"
+        } else {
+          fnname = "mou_box_cap"
+        }
       }
     }
   }
@@ -200,7 +205,11 @@ fn cg_box_var(ctx: Ctx, cs: CS, name: Str, ty: Int) -> CS {
       if t.name == "Response" {
         fnname = "mou_box_response"
       } else {
-        fnname = "mou_box_cap"
+        if t.name == "Json" {
+          fnname = "mou_box_json"
+        } else {
+          fnname = "mou_box_cap"
+        }
       }
     }
   }
@@ -236,6 +245,9 @@ fn cg_unbox_var(ctx: Ctx, cs: CS, val: Str, ty: Int) -> CS {
   if cg_is_ptr_boxed(ctx, ty) {
     return cg_emit(cs, "(*(" + cg_ctype(ctx, ty) + " *)(" + val +
                    ").ptr)")
+  }
+  if t.kind == 11 && t.name == "Json" {
+    return cg_emit(cs, "(" + val + ")")
   }
   mut field = "i"
   if t.kind == 2 { field = "f" }
@@ -285,7 +297,23 @@ fn cg_eq_expr(ctx: Ctx, cs: CS, l: Int, r: Int) -> CS {
   return cg_emit(cur, ")")
 }
 
+fn cg_diag_site(ctx: Ctx, cs: CS, node: Int) -> CS {
+  let n = ctx.nodes[node]
+  return cg_emit(cs, "mou_diag_file = " + cg_c_string(n.file) +
+    "; mou_diag_line = " + n.line.str + "; mou_diag_col = " +
+    n.col.str + "; ")
+}
 fn cg_call(ctx: Ctx, cs: CS, node: Int) -> CS {
+  let n = ctx.nodes[node]
+  if ctx.nodes[n.kids[0]].kind == 25 {
+    mut cur = cg_emit(cs, "({ ")
+    cur = cg_diag_site(ctx, cur, node)
+    cur = cg_call_inner(ctx, cur, node)
+    return cg_emit(cur, "; })")
+  }
+  return cg_call_inner(ctx, cs, node)
+}
+fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
   let n = ctx.nodes[node]
   let callee = n.kids[0]
   if ctx.nodes[callee].kind == 25 {
@@ -296,9 +324,12 @@ fn cg_call(ctx: Ctx, cs: CS, node: Int) -> CS {
       let mod = ctx.nodes[base].text
       if mod == "json" {
         mut cur = cg_emit(cs, "mou_json_" + m + "(")
-        cur = cg_expr(ctx, cur, n.kids[1])
-        cur = cg_emit(cur, ", ")
-        cur = cg_expr(ctx, cur, n.kids[2])
+        mut i = 1
+        while i < n.kids.len {
+          if i > 1 { cur = cg_emit(cur, ", ") }
+          cur = cg_expr(ctx, cur, n.kids[i])
+          i = i + 1
+        }
         return cg_emit(cur, ")")
       }
       if mod == "map" && m == "empty" {
@@ -348,6 +379,7 @@ fn cg_call(ctx: Ctx, cs: CS, node: Int) -> CS {
       if m == "read" { helper = "mou_cap_io_read_dir" }
       if m == "realpath" { helper = "mou_cap_io_read_dir_realpath" }
       if m == "stat" { helper = "mou_cap_io_read_dir_stat" }
+      if m == "list_dir" { helper = "mou_cap_io_read_dir_list_dir" }
       helper_args = 1
     }
     if bkind == 11 && bname == "IoWriteDir" {
@@ -539,7 +571,9 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
   if n.kind == 26 {
     let bt = ctx.ty_of[n.kids[0]]
     let tr = cg_tmp(cs)
-    mut cur = cg_emit(tr.cs, "({ MouVal _ix" + tr.id.str + " = ")
+    mut cur = cg_emit(tr.cs, "({ ")
+    cur = cg_diag_site(ctx, cur, node)
+    cur = cg_emit(cur, "MouVal _ix" + tr.id.str + " = ")
     if ctx.types[bt].kind == 8 {
       cur = cg_emit(cur, "mou_map_get_val(")
     } else {
@@ -590,11 +624,13 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     if (op == "/" || op == "%") && lkind == 1 {
       mut fnname = "mou_imod"
       if op == "/" { fnname = "mou_idiv" }
-      mut cur = cg_emit(cs, fnname + "(")
+      mut cur = cg_emit(cs, "({ ")
+      cur = cg_diag_site(ctx, cur, node)
+      cur = cg_emit(cur, fnname + "(")
       cur = cg_expr(ctx, cur, n.kids[0])
       cur = cg_emit(cur, ", ")
       cur = cg_expr(ctx, cur, n.kids[1])
-      return cg_emit(cur, ")")
+      return cg_emit(cur, "); })")
     }
     if lkind == 4 && (op == "<" || op == "<=" || op == ">" ||
        op == ">=") {
@@ -741,7 +777,9 @@ fn cg_stmt(ctx: Ctx, cs: CS, node: Int) -> CS {
   if n.kind == 14 {
     mut cur = cg_emit(cs, "while (")
     cur = cg_expr(ctx, cur, n.kids[0])
-    cur = cg_emit(cur, ") {\nmou_budget_checkpoint();\n")
+    cur = cg_emit(cur, ") {\n")
+    cur = cg_diag_site(ctx, cur, node)
+    cur = cg_emit(cur, "\nmou_budget_checkpoint();\n")
     let body = ctx.nodes[n.kids[1]]
     mut i = 0
     while i < body.kids.len {
@@ -832,6 +870,9 @@ fn cg_eq_field(ctx: Ctx, cs: CS, ty: Int, a: Str, b: Str) -> CS {
   if t.kind == 11 && t.name == "Response" {
     return cg_emit(cs, "mou_val_eq(mou_box_response(" + a +
                    "), mou_box_response(" + b + "))")
+  }
+  if t.kind == 11 && t.name == "Json" {
+    return cg_emit(cs, "mou_val_eq(" + a + ", " + b + ")")
   }
   if t.kind == 11 {
     return cg_emit(cs, "mou_val_eq(mou_box_cap(" + a +
@@ -956,6 +997,8 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     cur = cg_emit(cur, cg_ctype(ctx, f.ret) + " _mou_result = ")
     cur = cg_default(ctx, cur, f.ret)
     cur = cg_emit(cur, ";\n")
+    cur = cg_diag_site(ctx, cur, f.node)
+    cur = cg_emit(cur, "\n")
     cur = cg_emit(cur, "mou_depth_enter(" + cg_c_string(f.name) +
                   ");\n")
     mut nlimits = 0

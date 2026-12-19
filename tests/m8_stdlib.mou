@@ -1,0 +1,103 @@
+program m8_stdlib {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    out: io.write("/dev/stdout"),
+    dir_in: io.read_dir(".")
+  }
+}
+
+struct Wrap { j: Json, n: Int }
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read]
+  requires true
+{
+  mut log: Str = ""
+  // str.split / trim / contains / join
+  let parts = str.split("a,bb,,c,", ",")
+  log = log + parts.len.str + ":" + str.join(parts, "|") + "\n"
+  log = log + str.join(str.split("abc", ""), "|") + ":"
+  log = log + str.join(str.split("", ","), "|") + ":"
+  log = log + str.split("a--b--c", "--").len.str + "\n"
+  log = log + "[" + str.trim("  hi there \t\r\n") + "]"
+  log = log + "[" + str.trim("   ") + "]\n"
+  log = log + str.contains("hello", "ell").str
+  log = log + str.contains("hello", "z").str
+  log = log + str.contains("hello", "").str + "\n"
+  log = log + str.join([], ",") + ":" + str.join(["x"], ",") + "\n"
+  // str.to_float / int.to_float / float.to_int / float.format_fixed
+  log = log + str.to_float("3.5")?.str + ","
+  log = log + str.to_float("-2e3")?.str + ","
+  log = log + str.to_float("42")?.str + "\n"
+  log = log + result.is_ok(str.to_float("1.2.3")).str
+  log = log + result.is_ok(str.to_float("inf")).str
+  log = log + result.is_ok(str.to_float(" 1")).str
+  log = log + result.is_ok(str.to_float("1e999")).str + "\n"
+  log = log + int.to_float(7).str + ","
+  log = log + float.to_int(3.9).str + ","
+  log = log + float.to_int(0.0 - 3.9).str + ","
+  log = log + float.to_int(1.0 / 0.0).str + ","
+  log = log + float.to_int(0.0 / 0.0).str + "\n"
+  log = log + float.format_fixed(3.14159, 2) + ","
+  log = log + float.format_fixed(2.5, 0) + ","
+  log = log + float.format_fixed(0.0 - 1.005, 2) + ","
+  log = log + float.format_fixed(1.5, 99) + "\n"
+  // list.sort_by: Int keys descending via negation, Str keys, stable
+  let names = ["bob", "amy", "cy", "amy2"]
+  let scores = [30, 50, 10, 50]
+  mut neg: List<Int> = []
+  mut i = 0
+  while i < scores.len {
+    neg = list.push(neg, 0 - scores[i])
+    i = i + 1
+  }
+  let ranked = list.sort_by(names, neg)
+  log = log + str.join(ranked, ",") + "\n"
+  let by_name = list.sort_by(scores, names)
+  log = log + by_name[0].str + "," + by_name[3].str + "\n"
+  // JSON tree: nested object/array, keys sorted, len, extractors
+  let doc = json.parse("{\"b\": [1, 2.5, \"x\", true, null], \"a\": {\"n\": 7}}")?
+  log = log + str.join(json.keys(doc), ",") + ":" + json.len(doc).str + "\n"
+  let arr = json.get(doc, "b")?
+  log = log + json.len(arr).str + ","
+  log = log + json.as_int(json.get(arr, "0")?)?.str + ","
+  log = log + json.as_float(json.get(arr, "1")?)?.str + ","
+  log = log + json.as_str(json.get(arr, "2")?)? + ","
+  log = log + json.as_bool(json.get(arr, "3")?)?.str + ","
+  log = log + json.as_float(json.get(arr, "0")?)?.str + "\n"
+  let inner = json.get(doc, "a")?
+  log = log + json.as_int(json.get(inner, "n")?)?.str + ","
+  log = log + result.is_ok(json.get(doc, "missing")).str
+  log = log + result.is_ok(json.as_int(json.get(arr, "2")?)).str + "\n"
+  // duplicate keys last-wins, escapes, deep equality, Json in struct/list
+  let dup = json.parse("{\"k\": 1, \"k\": 2}")?
+  log = log + json.as_int(json.get(dup, "k")?)?.str + ","
+  let esc = json.parse("\"a\\nb\\u0041\"")?
+  log = log + json.as_str(esc)? + "," + json.len(esc).str + "\n"
+  log = log + (doc == json.parse("{\"a\": {\"n\": 7}, \"b\": [1, 2.5, \"x\", true, null]}")?).str
+  let wraps = [Wrap { j: doc, n: 1 }, Wrap { j: esc, n: 2 }]
+  log = log + (wraps[0].j == doc).str + wraps[1].n.str + "\n"
+  log = log + result.is_ok(json.parse("{bad")).str
+  log = log + result.is_ok(json.parse("[1,2] extra")).str
+  log = log + result.is_ok(json.parse("")).str + "\n"
+  // io.list_dir: sorted names of the scope root; escape is rejected
+  let entries = caps.dir_in.list_dir(".")?
+  mut sorted_ok = true
+  i = 1
+  while i < entries.len {
+    if entries[i - 1] > entries[i] { sorted_ok = false }
+    i = i + 1
+  }
+  log = log + "list_dir_sorted=" + sorted_ok.str + "\n"
+  log = log + result.is_ok(caps.dir_in.list_dir("../")).str + "\n"
+  // Map persistence: older header and branches stay independent
+  mut m: Map<Str, Int> = map.empty()
+  m = map.put(m, "x", 1)
+  let branch_a = map.put(m, "y", 2)
+  let branch_b = map.put(m, "z", 3)
+  log = log + m.len.str + branch_a.len.str + branch_b.len.str
+  log = log + option.or(branch_a.get("z"), 0 - 1).str
+  log = log + option.or(branch_b.get("y"), 0 - 1).str
+  log = log + str.join(map.keys(branch_b), ",") + "\n"
+  caps.out.write(log)?
+  return ok(unit)
+}

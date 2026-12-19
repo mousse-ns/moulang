@@ -1,13 +1,7 @@
-// Bench task B: batch log analysis (M7 comparison vs task.py).
-// Same input, same output as task.py. Run from the repo root:
-//   ./mouc build --backend=asm bench/tasks/logstats/task.mou -o bench/work/logstats/task_mou
-//   ./bench/work/logstats/task_mou [n_files] [top_n]     defaults: 20 5
-// Input: bench/work/logstats/input/log-00.txt .. log-(n-1).txt, lines
-// like "2026-12-20T00:00:01 level=ERROR code=E500 msg=...". There is
-// no list-directory capability, so the file names are constructed
-// from the naming convention and n_files (Python side globs instead;
-// the contract fixes the same set either way). Writes
-// bench/work/logstats/summary.md and prints the same text.
+// Bench task B: batch log analysis (M8 version; M7 data in BENCH.md).
+// Same input/output as task.py: list bench/work/logstats/input via
+// io.list_dir, split lines, rank error codes with list.sort_by.
+// Run: task_mou [n_files] [top_n]  (defaults 20 5) from repo root.
 
 program logstats_bench {
   budget { cpu_ms: 60000, mem_mb: 512, net_bytes: 0 }
@@ -21,55 +15,27 @@ program logstats_bench {
 
 struct Stats { total: Int, errors: Int, counts: Map<Str, Int> }
 
-fn pad2(i: Int) -> Str {
-  if i < 10 {
-    return "0" + i.str
-  } else {
-    return i.str
-  }
-}
-
-// scan one file body line by line; no split/trim in the stdlib, so
-// lines and the code= field are cut out with find+slice by hand
 fn count_body(body: Str, stats: Stats) -> Stats {
   mut total = stats.total
   mut errors = stats.errors
   mut counts = stats.counts
-  mut pos = 0
-  while pos < body.len {
-    mut end = str.find(body, "\n", pos)
-    if end < 0 {
-      end = body.len
-    } else {
-      end = end
-    }
-    if end > pos {
-      let line = str.slice(body, pos, end)
+  let lines = str.split(body, "\n")
+  mut i = 0
+  while i < lines.len {
+    let line = lines[i]
+    if line.len > 0 {
       total = total + 1
-      if str.find(line, "level=ERROR", 0) >= 0 {
+      if str.contains(line, "level=ERROR") {
         errors = errors + 1
-        let at = str.find(line, "code=", 0)
-        if at >= 0 {
-          let start = at + 5
-          mut stop = str.find(line, " ", start)
-          if stop < 0 {
-            stop = line.len
-          } else {
-            stop = stop
-          }
-          let code = str.slice(line, start, stop)
-          let prev = option.or(counts.get(code), 0)
-          counts = map.put(counts, code, prev + 1)
-        } else {
-          errors = errors
+        let fields = str.split(line, "code=")
+        if fields.len > 1 {
+          let code = str.split(fields[1], " ")[0]
+          counts = map.put(counts, code,
+                           option.or(counts.get(code), 0) + 1)
         }
-      } else {
-        total = total
       }
-    } else {
-      total = total
     }
-    pos = end + 1
+    i = i + 1
   }
   return Stats { total: total, errors: errors, counts: counts }
 }
@@ -82,23 +48,25 @@ fn main(caps: Caps) -> Result<Unit, Err>
   let argv = caps.args.list()
   mut n_files = 20
   mut top_n = 5
-  if argv.len > 0 {
-    n_files = str.to_int(argv[0])?
-  } else {
-    n_files = 20
-  }
-  if argv.len > 1 {
-    top_n = str.to_int(argv[1])?
-  } else {
-    top_n = 5
+  if argv.len > 0 { n_files = str.to_int(argv[0])? }
+  if argv.len > 1 { top_n = str.to_int(argv[1])? }
+  let entries = caps.inp.list_dir(".")?
+  mut names: List<Str> = []
+  mut i = 0
+  while i < entries.len && names.len < n_files {
+    let entry = entries[i]
+    if str.slice(entry, 0, 4) == "log-" &&
+       str.slice(entry, entry.len - 4, entry.len) == ".txt" {
+      names = list.push(names, entry)
+    }
+    i = i + 1
   }
   mut empty: Map<Str, Int> = map.empty()
   mut stats = Stats { total: 0, errors: 0, counts: empty }
-  mut i = 0
-  while i < n_files {
-    let name = "log-" + pad2(i) + ".txt"
-    let body = caps.inp.read(name)?
-    stats = count_body(body, stats)
+  i = 0
+  while i < names.len {
+    let name = names[i]
+    stats = count_body(caps.inp.read(name)?, stats)
     i = i + 1
   }
   let counts = stats.counts
@@ -108,32 +76,20 @@ fn main(caps: Caps) -> Result<Unit, Err>
   report = report + "error_lines: " + stats.errors.str + "\n"
   report = report + "distinct_codes: " + counts.len.str + "\n\n"
   report = report + "## Top " + top_n.str + " error codes\n\n"
-  // no sort-by-key: selection loop over map.keys (ascending), strict
-  // > keeps the alphabetically first code on ties, used-set marks picks
+  // keys asc + stable sort_by(negated counts): count desc, code asc
   let keys = map.keys(counts)
-  mut used: Map<Str, Int> = map.empty()
+  mut neg: List<Int> = []
+  i = 0
+  while i < keys.len {
+    neg = list.push(neg, 0 - option.or(counts.get(keys[i]), 0))
+    i = i + 1
+  }
+  let ranked = list.sort_by(keys, neg)
   mut rank = 0
-  while rank < top_n && rank < keys.len {
-    mut best = ""
-    mut best_count = 0 - 1
-    mut j = 0
-    while j < keys.len {
-      let code = keys[j]
-      if option.or(used.get(code), 0) == 0 {
-        let n = option.or(counts.get(code), 0)
-        if n > best_count {
-          best = code
-          best_count = n
-        } else {
-          best = best
-        }
-      } else {
-        best = best
-      }
-      j = j + 1
-    }
-    used = map.put(used, best, 1)
-    report = report + "- " + best + ": " + best_count.str + "\n"
+  while rank < top_n && rank < ranked.len {
+    let code = ranked[rank]
+    report = report + "- " + code + ": " +
+      option.or(counts.get(code), 0).str + "\n"
     rank = rank + 1
   }
   caps.out_dir.write("summary.md", report)?

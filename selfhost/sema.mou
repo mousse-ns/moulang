@@ -376,7 +376,7 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
   }
   let named = ["Err", "Net", "IoRead", "IoWrite", "IoReadDir",
     "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps", "Response",
-    "ProcResult", "Sys"]
+    "ProcResult", "Sys", "Json"]
   mut is_named = false
   mut i = 0
   while i < named.len {
@@ -399,7 +399,7 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
   mut pool = ["Int", "Float", "Bool", "Str", "Bytes", "Unit", "List",
     "Map", "Option", "Result", "Err", "Net", "IoRead", "IoWrite",
     "IoReadDir", "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps",
-    "Response", "ProcResult", "Sys"]
+    "Response", "ProcResult", "Sys", "Json"]
   i = 0
   while i < ss.structs.len && pool.len < 128 {
     pool = list.push(pool, ss.structs[i].name)
@@ -429,7 +429,7 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
     i = i + 1
   }
   let bi = ["ok", "err", "some", "none", "unit", "json", "map", "str",
-            "list", "err", "option", "result"]
+            "list", "err", "option", "result", "int", "float"]
   i = 0
   while i < bi.len && pool.len < 256 {
     pool = list.push(pool, bi[i])
@@ -443,7 +443,7 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
 fn sm_is_module(name: Str) -> Bool {
   return name == "json" || name == "map" || name == "str" ||
     name == "list" || name == "err" || name == "option" ||
-    name == "result"
+    name == "result" || name == "int" || name == "float"
 }
 
 fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
@@ -619,6 +619,14 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_require_effect(caps, nodes, cur, "io.read", node,
                               "IoReadDir.read")
       return sm_result_ty(cur, 4)
+    }
+    if bkind == 11 && bname == "IoReadDir" && m == "list_dir" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4],
+                          "IoReadDir.list_dir")
+      cur = sm_require_effect(caps, nodes, cur, "io.read", node,
+                              "IoReadDir.list_dir")
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      return sm_result_ty(lt.ss, lt.ty)
     }
     if bkind == 11 && bname == "IoWriteDir" && m == "write" {
       cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4],
@@ -812,6 +820,33 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
       return sm_result_ty(cur, inner)
     }
+    let jr = sm_named_ty(cur, "Json")
+    cur = jr.ss
+    if m == "parse" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return sm_result_ty(cur, jr.ty)
+    }
+    if m == "get" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty, 4], what)
+      return sm_result_ty(cur, jr.ty)
+    }
+    if m == "keys" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return sm_ty_make(cur, 7, "List", 4, -1)
+    }
+    if m == "len" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return CR { ss: cur, ty: 1 }
+    }
+    mut ainner = -1
+    if m == "as_int" { ainner = 1 }
+    if m == "as_str" { ainner = 4 }
+    if m == "as_float" { ainner = 2 }
+    if m == "as_bool" { ainner = 3 }
+    if ainner >= 0 {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return sm_result_ty(cur, ainner)
+    }
   }
   if mod == "str" {
     if m == "find" {
@@ -835,10 +870,47 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       return sm_result_ty(cur, 1)
     }
   }
-  if mod == "list" && (m == "push" || m == "sort") {
+  if mod == "str" {
+    if m == "split" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      return sm_ty_make(cur, 7, "List", 4, -1)
+    }
+    if m == "trim" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "contains" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      return CR { ss: cur, ty: 3 }
+    }
+    if m == "to_float" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return sm_result_ty(cur, 2)
+    }
+    if m == "join" {
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty, 4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+  }
+  if mod == "int" && m == "to_float" {
+    cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
+    return CR { ss: cur, ty: 2 }
+  }
+  if mod == "float" {
+    if m == "to_int" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [2], what)
+      return CR { ss: cur, ty: 1 }
+    }
+    if m == "format_fixed" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [2, 1], what)
+      return CR { ss: cur, ty: 4 }
+    }
+  }
+  if mod == "list" && (m == "push" || m == "sort" || m == "sort_by") {
     if n.kids.len < 2 {
       mut want: List<Int> = [0]
-      if m == "push" { want = [0, 0] }
+      if m != "sort" { want = [0, 0] }
       cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
       return CR { ss: cur, ty: 0 }
     }
@@ -847,8 +919,50 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     let lt = lr.ty
     if cur.types[lt].kind != 7 && cur.types[lt].kind != 0 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
-        "List", "list.push/list.sort take a List as first argument",
+        "List",
+        "list.push/list.sort/list.sort_by take a List as first argument",
         "[]", "", 0, what + ": expected List, found non-List")
+    }
+    if m == "sort_by" {
+      if n.kids.len != 3 {
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
+          "two arguments",
+          "list.sort_by(xs, keys) sorts xs by parallel Int/Str keys",
+          "[]", "", 0, "list.sort_by takes 2 argument(s), found " +
+            (n.kids.len - 1).str)
+      }
+      if n.kids.len > 2 {
+        let kr = sm_check_expr(caps, nodes, cur, n.kids[2])
+        cur = kr.ss
+        let kt = kr.ty
+        if cur.types[kt].kind != 7 && cur.types[kt].kind != 0 {
+          cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002",
+            n.kids[2], "List<Int> or List<Str>",
+            "list.sort_by keys must be a List<Int> or List<Str>",
+            "[]", "", 0,
+            "list.sort_by: expected List keys, found non-List")
+        } else {
+          if cur.types[kt].kind == 7 {
+            let ek = cur.types[cur.types[kt].a].kind
+            if ek != 1 && ek != 4 && ek != 0 {
+              let es = sm_type_str(cur.types, cur.types[kt].a, 160)
+              cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002",
+                n.kids[2], "List<Int> or List<Str>",
+                "list.sort_by keys must be Int or Str",
+                "[]", "", 0,
+                "list.sort_by does not sort by List<" + es + ">")
+            }
+          }
+        }
+      }
+      mut i = 3
+      while i < n.kids.len {
+        let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+        cur = r.ss
+        i = i + 1
+      }
+      if cur.types[lt].kind == 7 { return CR { ss: cur, ty: lt } }
+      return sm_ty_make(cur, 7, "List", 0, -1)
     }
     if m == "push" {
       if n.kids.len != 3 {
@@ -1039,10 +1153,12 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
   }
   let pool = ["int", "str", "float", "bool", "empty", "put", "keys",
     "find", "slice", "byte_at", "intern", "to_int", "push", "sort",
-    "make", "or", "is_ok"]
+    "make", "or", "is_ok", "split", "trim", "contains", "join",
+    "to_float", "sort_by", "parse", "get", "len", "as_int", "as_str",
+    "as_float", "as_bool", "format_fixed"]
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", callee,
     "known module function",
-    "json: int/str/float/bool; str: find/slice/byte_at/intern/to_int; list: push/sort; map: empty/put/keys; err: make; option: or; result: is_ok",
+    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join; list: push/sort/sort_by; map: empty/put/keys; err: make; option: or; result: is_ok; int: to_float; float: to_int/format_fixed",
     sm_candidates(m, pool), "", 0,
     "unknown function '" + mod + "." + m + "'")
   mut i = 1

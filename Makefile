@@ -20,7 +20,7 @@ mouc: bootstrap/mouc runtime/mou_rt.o selfhost/main.mou selfhost/common.mou \
 runtime: runtime/mou_rt.o
 
 runtime/mou_rt.o: runtime/mou_rt.c runtime/mou_rt.h
-	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -c $< -o $@
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -ffunction-sections -fdata-sections -c $< -o $@
 
 mouc_asan: bootstrap/main.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -o $@ $<
@@ -34,7 +34,8 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_effects.mou tests/ok_return_path.mou tests/ok_shadow.mou \
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
-	         tests/m5_mod/main.mou tests/m6_sys.mou apps/ssd_watch.mou; do \
+	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
+	         apps/ssd_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
 	done; \
@@ -93,8 +94,8 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	   grep -q 'hello moulang' build/hello_out.txt && grep -q 'hello moulang' build/hello.txt; then \
 	  echo "PASS build+run hello"; else echo "FAIL build+run hello"; cat "$$TMP/err"; fail=1; fi; \
 	if ./mouc build tests/err_cap_scope.mou -o build/cap_scope 2>"$$TMP/err" && \
-	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err"; then \
-	  echo "PASS runtime cap-scope intercept"; else echo "FAIL runtime cap-scope intercept"; cat "$$TMP/err"; fail=1; fi; \
+	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err" && grep -q '"file":"tests/err_cap_scope.mou","line":7' "$$TMP/err" && grep -q 'evil.example.net' "$$TMP/err" && grep -q 'api.example.com' "$$TMP/err" && grep -q '"fix_hint":"[^"]' "$$TMP/err"; then \
+	  echo "PASS runtime cap-scope intercept+diag"; else echo "FAIL runtime cap-scope intercept"; cat "$$TMP/err"; fail=1; fi; \
 	for ns in scheme userinfo; do \
 	  if ./mouc build tests/err_net_$$ns.mou -o build/net_$$ns 2>"$$TMP/err" && \
 	     ! ./build/net_$$ns 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err"; then \

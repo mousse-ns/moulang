@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnostic-injection and modification-surface probes (M7).
+"""Diagnostic-injection and modification-surface probes (M8).
 
 For each bench task, inject the same category of fault into the
 Moulang and Python versions and record exit code + stderr verbatim:
@@ -78,7 +78,7 @@ def diag_cases(port):
                       ["local", str(port)])})
     cases.append({"task": "logstats", "kind": "unauthorized_path",
                   "mou": mou_case("logstats", "unauthorized",
-                      [('let name = "log-" + pad2(i) + ".txt"',
+                      [('let name = names[i]',
                         'let name = "../secret.txt"')], []),
                   "py": py_case("logstats", "unauthorized",
                       [('files = sorted(input_dir.glob("log-*.txt"))[:n_files]',
@@ -155,13 +155,11 @@ MODS = {
              "struct Stats { total: Int, errors: Int, warn: Int, counts: Map<Str, Int> }"),
             ("  mut errors = stats.errors\n",
              "  mut errors = stats.errors\n  mut warn = stats.warn\n"),
-            ('      if str.find(line, "level=ERROR", 0) >= 0 {',
-             '      if str.find(line, "level=WARN", 0) >= 0 {\n'
+            ('      if str.contains(line, "level=ERROR") {',
+             '      if str.contains(line, "level=WARN") {\n'
              '        warn = warn + 1\n'
-             '      } else {\n'
-             '        warn = warn\n'
              '      }\n'
-             '      if str.find(line, "level=ERROR", 0) >= 0 {'),
+             '      if str.contains(line, "level=ERROR") {'),
             ("return Stats { total: total, errors: errors, counts: counts }",
              "return Stats { total: total, errors: errors, warn: warn, counts: counts }"),
             ("mut stats = Stats { total: 0, errors: 0, counts: empty }",
@@ -190,18 +188,18 @@ MODS = {
             ("  mut names: Map<Str, Str> = map.empty()\n",
              "  mut names: Map<Str, Str> = map.empty()\n"
              "  mut regions: Map<Str, Str> = map.empty()\n"),
-            ('      let name = json.str(line, "name")?\n'
+            ('      let name = json.as_str(json.get(user, "name")?)?\n'
              '      names = map.put(names, id.str, name)',
-             '      let name = json.str(line, "name")?\n'
-             '      let region = json.str(line, "region")?\n'
+             '      let name = json.as_str(json.get(user, "name")?)?\n'
+             '      let region = json.as_str(json.get(user, "region")?)?\n'
              '      names = map.put(names, id.str, name)\n'
              '      regions = map.put(regions, id.str, region)'),
             ("return ok(Users { names: names, count: count })",
              "return ok(Users { names: names, regions: regions, count: count })"),
-            ('report = report + "- " + best_name + " (id=" + best_id + "): "',
-             'let best_region = option.or(users.regions.get(best_id), "?")\n'
-             '    report = report + "- " + best_name + " (id=" + best_id\n'
-             '    report = report + ", region=" + best_region + "): "'),
+            ('report = report + "- " + names[rank] + " (id=" + ids[rank] + "): "',
+             'let region = option.or(users.regions.get(ids[rank]), "?")\n'
+             '    report = report + "- " + names[rank] + " (id=" + ids[rank]\n'
+             '    report = report + ", region=" + region + "): "'),
         ],
         "py": [
             ("users[user[\"id\"]] = user[\"name\"]",
