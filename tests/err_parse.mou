@@ -1,0 +1,3 @@
+fn main(caps Caps) -> Int {
+  return 0
+}

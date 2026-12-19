@@ -1,0 +1,4 @@
+fn first(xs: List<Str>) -> Option<Str> {
+  let m: Map<Str, Int> = map.empty()
+  return xs.get(0)
+}

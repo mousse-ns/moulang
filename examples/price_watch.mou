@@ -1,0 +1,18 @@
+program price_watch {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 1048576 }
+  caps { net: net.allow("api.example.com"), out: io.write("report.md") }
+}
+
+fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10] {
+  require sku.len > 0
+  let resp = net.get("https://api.example.com/price/" + sku)?
+  let price = json.int(resp.body, "price_cents")?
+  ensure price >= 0
+  return ok(price)
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
+  let price = fetch_price(caps.net, "ssd-1tb")?
+  caps.out.write("price=" + price.str + "\n")?
+  return ok(unit)
+}

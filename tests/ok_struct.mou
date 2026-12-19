@@ -1,0 +1,13 @@
+struct Point { x: Int, y: Int }
+fn dist2(p: Point) -> Int effects [] {
+  let pts = [p, Point { x: 1, y: 2 }]
+  mut total: Int = 0
+  while total < pts.len {
+    total = total + pts[total].x
+  }
+  if total > 10 && !(total == 11) {
+    return total
+  } else {
+    return -total
+  }
+}
