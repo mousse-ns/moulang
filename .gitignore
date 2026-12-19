@@ -2,3 +2,6 @@ mouc
 mouc_asan
 build/
 *.o
+bench/work/
+bench/results/
+__pycache__/

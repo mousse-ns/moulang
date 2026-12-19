@@ -1,0 +1,190 @@
+// Bench task A: SSD / NAND price report (M7 comparison vs task.py).
+// Same input, same output as task.py. Run from the repo root:
+//   ./mouc build --backend=asm bench/tasks/ssd/task.mou -o bench/work/ssd/task_mou
+//   ./bench/work/ssd/task_mou offline        parse bench/tasks/ssd/input.html
+//   ./bench/work/ssd/task_mou local 18765    fetch http://127.0.0.1:18765/input.html
+//   ./bench/work/ssd/task_mou live           fetch TrendForce (optional, online)
+// Writes bench/work/ssd/report.md and prints the same text to stdout.
+// Parsing logic adapted from apps/ssd_watch.mou + apps/ssd_parse.mou,
+// inlined: import cannot reach outside this file's directory tree,
+// and the bench contract is one file per side. Prices are integer
+// cents end to end (Float %g formatting would drift).
+
+program ssd_bench {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
+  caps {
+    net_live: net.allow("www.trendforce.com"),
+    net_local: net.allow("127.0.0.1"),
+    inp: io.read_dir("bench/tasks/ssd"),
+    out_dir: io.write_dir("bench/work/ssd"),
+    stdout: io.write("/dev/stdout"),
+    args: args.system()
+  }
+}
+
+struct PriceRow { label: Str, high_cents: Int, low_cents: Int, avg_cents: Int }
+struct Cell { cents: Int, next: Int }
+
+// "385.00" -> 38500, "10.069" -> 1007 (third decimal rounds half up)
+fn parse_cents(text: Str) -> Result<Int, Err>
+  requires text.len > 0
+{
+  let dot = str.find(text, ".", 0)
+  if dot < 0 {
+    return ok(str.to_int(text)? * 100)
+  } else {
+    let whole = str.to_int(str.slice(text, 0, dot))?
+    let frac = str.slice(text, dot + 1, text.len)
+    if frac.len == 0 {
+      return ok(whole * 100)
+    } else {
+      if frac.len == 1 {
+        return ok(whole * 100 + str.to_int(frac)? * 10)
+      } else {
+        mut cents = whole * 100 + str.to_int(str.slice(frac, 0, 2))?
+        if frac.len > 2 && str.byte_at(frac, 2) >= 53 {
+          cents = cents + 1
+        }
+        return ok(cents)
+      }
+    }
+  }
+}
+
+// one <td class="lcd-num-l">NUMBER</td> cell at or after pos
+fn cell_after(body: Str, pos: Int) -> Result<Cell, Err>
+  requires pos >= 0
+{
+  let marker = "lcd-num-l\">"
+  let at = str.find(body, marker, pos)
+  if at < 0 {
+    return err(err.make("E_SSD_001", "price cell not found in page"))
+  } else {
+    let start = at + marker.len
+    let end = str.find(body, "</td>", start)
+    if end < 0 {
+      return err(err.make("E_SSD_001", "price cell not closed in page"))
+    } else {
+      let cents = parse_cents(str.slice(body, start, end))?
+      return ok(Cell { cents: cents, next: end + 5 })
+    }
+  }
+}
+
+fn parse_row(body: Str, label: Str) -> Result<PriceRow, Err>
+  requires label.len > 0
+{
+  let at = str.find(body, label, 0)
+  if at < 0 {
+    return err(err.make("E_SSD_001", "row not found in page: " + label))
+  } else {
+    let high = cell_after(body, at)?
+    let low = cell_after(body, high.next)?
+    let avg = cell_after(body, low.next)?
+    return ok(PriceRow { label: label, high_cents: high.cents,
+                         low_cents: low.cents, avg_cents: avg.cents })
+  }
+}
+
+// wafer rows carry five cells; the session average is the fifth
+fn parse_wafer_avg(body: Str, label: Str) -> Result<Int, Err>
+  requires label.len > 0
+{
+  let at = str.find(body, label, 0)
+  if at < 0 {
+    return err(err.make("E_SSD_001", "row not found in page: " + label))
+  } else {
+    mut pos = at
+    mut cents = 0
+    mut i = 0
+    while i < 5 {
+      let cell = cell_after(body, pos)?
+      cents = cell.cents
+      pos = cell.next
+      i = i + 1
+    }
+    return ok(cents)
+  }
+}
+
+fn format_cents(cents: Int) -> Str {
+  let dollars = cents / 100
+  let frac = cents % 100
+  if frac < 10 {
+    return dollars.str + ".0" + frac.str
+  } else {
+    return dollars.str + "." + frac.str
+  }
+}
+
+fn row_line(row: PriceRow) -> Str {
+  return "| " + row.label + " | " + format_cents(row.high_cents) +
+    " | " + format_cents(row.low_cents) +
+    " | " + format_cents(row.avg_cents) + " |\n"
+}
+
+fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
+  requires url.len > 0
+{
+  let resp = net.get(url)?
+  if resp.status != 200 {
+    return err(err.make("E_SSD_002", "fetch returned HTTP " + resp.status.str))
+  } else {
+    return ok(resp.body)
+  }
+}
+
+fn build_report(body: Str, mode: Str) -> Result<Str, Err>
+  requires body.len > 0
+{
+  let tb = parse_row(body, "1TB-mSATA/M.2 TLC PCIe-Value Grade")?
+  let gb512 = parse_row(body, "512GB-mSATA/M.2 TLC PCIe-Value Grade")?
+  let gb256 = parse_row(body, "256GB-mSATA/M.2 TLC PCIe-Value Grade")?
+  let wafer512 = parse_wafer_avg(body, "512Gb TLC")?
+  let wafer256 = parse_wafer_avg(body, "256Gb TLC")?
+  let wafer128 = parse_wafer_avg(body, "128Gb TLC")?
+  mut report = "# SSD / NAND 行情（TrendForce）\n\n"
+  report = report + "来源：https://www.trendforce.com/price/flash/flash_spot"
+  report = report + "（" + mode + "）\n\n"
+  report = report + "## PC-Client OEM SSD 合约价（USD）\n\n"
+  report = report + "| 规格 | High | Low | Average |\n|---|---|---|---|\n"
+  report = report + row_line(tb) + row_line(gb512) + row_line(gb256)
+  report = report + "\n## NAND Wafer 现货 Session Average（USD）\n\n"
+  report = report + "- 512Gb TLC: " + format_cents(wafer512) + "\n"
+  report = report + "- 256Gb TLC: " + format_cents(wafer256) + "\n"
+  report = report + "- 128Gb TLC: " + format_cents(wafer128) + "\n"
+  return ok(report)
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, io.read, io.write, args]
+  requires true
+{
+  // BENCH_DIAG_POINT
+  let argv = caps.args.list()
+  mut body = ""
+  mut mode = "offline snapshot bench/tasks/ssd/input.html"
+  if argv.len > 0 && argv[0] == "live" {
+    body = fetch_page(caps.net_live,
+      "https://www.trendforce.com/price/flash/flash_spot")?
+    mode = "live fetch"
+  } else {
+    if argv.len > 0 && argv[0] == "local" {
+      mut port = "18765"
+      if argv.len > 1 {
+        port = argv[1]
+      } else {
+        port = "18765"
+      }
+      let url = "http://127.0.0.1:" + port + "/input.html"
+      body = fetch_page(caps.net_local, url)?
+      mode = "local fetch " + url
+    } else {
+      body = caps.inp.read("input.html")?
+    }
+  }
+  let report = build_report(body, mode)?
+  caps.out_dir.write("report.md", report)?
+  caps.stdout.write(report)?
+  return ok(unit)
+}

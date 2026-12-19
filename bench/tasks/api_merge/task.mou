@@ -1,0 +1,170 @@
+// Bench task C: multi-source API data assembly (M7 vs task.py).
+// Same input, same output as task.py. Run from the repo root:
+//   ./mouc build --backend=asm bench/tasks/api_merge/task.mou -o bench/work/api_merge/task_mou
+//   ./bench/work/api_merge/task_mou [threshold_cents] [top_n]  defaults: 10000 10
+// Inputs are JSON Lines (one flat object per line) because json.* is
+// a flat key lookup: there is no JSON array/object parser to feed a
+// real API payload into, so the sources arrive pre-split by line.
+//   bench/work/api_merge/input/users.jsonl   {"id":1,"name":"user-0001","region":"eu"}
+//   bench/work/api_merge/input/orders.jsonl  {"user_id":1,"amount_cents":1234,"status":"paid"}
+// Merges paid-order totals per user, filters by threshold, ranks
+// top_n (total desc, name asc on ties), writes
+// bench/work/api_merge/report.md and prints the same text.
+
+program api_merge_bench {
+  budget { cpu_ms: 60000, mem_mb: 512, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("bench/work/api_merge/input"),
+    out_dir: io.write_dir("bench/work/api_merge"),
+    stdout: io.write("/dev/stdout"),
+    args: args.system()
+  }
+}
+
+struct Users { names: Map<Str, Str>, count: Int }
+struct Orders { totals: Map<Str, Int>, count: Int, paid: Int }
+
+fn parse_users(body: Str) -> Result<Users, Err> {
+  mut names: Map<Str, Str> = map.empty()
+  mut count = 0
+  mut pos = 0
+  while pos < body.len {
+    mut end = str.find(body, "\n", pos)
+    if end < 0 {
+      end = body.len
+    } else {
+      end = end
+    }
+    if end > pos {
+      let line = str.slice(body, pos, end)
+      let id = json.int(line, "id")?
+      let name = json.str(line, "name")?
+      names = map.put(names, id.str, name)
+      count = count + 1
+    } else {
+      count = count
+    }
+    pos = end + 1
+  }
+  return ok(Users { names: names, count: count })
+}
+
+fn parse_orders(body: Str) -> Result<Orders, Err> {
+  mut totals: Map<Str, Int> = map.empty()
+  mut count = 0
+  mut paid = 0
+  mut pos = 0
+  while pos < body.len {
+    mut end = str.find(body, "\n", pos)
+    if end < 0 {
+      end = body.len
+    } else {
+      end = end
+    }
+    if end > pos {
+      let line = str.slice(body, pos, end)
+      let user_id = json.int(line, "user_id")?
+      let amount = json.int(line, "amount_cents")?
+      let status = json.str(line, "status")?
+      count = count + 1
+      if status == "paid" {
+        paid = paid + 1
+        let prev = option.or(totals.get(user_id.str), 0)
+        totals = map.put(totals, user_id.str, prev + amount)
+      } else {
+        paid = paid
+      }
+    } else {
+      count = count
+    }
+    pos = end + 1
+  }
+  return ok(Orders { totals: totals, count: count, paid: paid })
+}
+
+fn format_cents(cents: Int) -> Str {
+  let dollars = cents / 100
+  let frac = cents % 100
+  if frac < 10 {
+    return dollars.str + ".0" + frac.str
+  } else {
+    return dollars.str + "." + frac.str
+  }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write, args]
+  requires true
+{
+  // BENCH_DIAG_POINT
+  let argv = caps.args.list()
+  mut threshold = 10000
+  mut top_n = 10
+  if argv.len > 0 {
+    threshold = str.to_int(argv[0])?
+  } else {
+    threshold = 10000
+  }
+  if argv.len > 1 {
+    top_n = str.to_int(argv[1])?
+  } else {
+    top_n = 10
+  }
+  let users_name = "users.jsonl"
+  let users = parse_users(caps.inp.read(users_name)?)?
+  let orders = parse_orders(caps.inp.read("orders.jsonl")?)?
+  let totals = orders.totals
+  let keys = map.keys(totals)
+  mut qualifying = 0
+  mut i = 0
+  while i < keys.len {
+    if option.or(totals.get(keys[i]), 0) >= threshold {
+      qualifying = qualifying + 1
+    } else {
+      qualifying = qualifying
+    }
+    i = i + 1
+  }
+  mut report = "# API merge report\n\n"
+  report = report + "users: " + users.count.str + "\n"
+  report = report + "orders: " + orders.count.str + "\n"
+  report = report + "paid_orders: " + orders.paid.str + "\n"
+  report = report + "threshold_cents: " + threshold.str + "\n"
+  report = report + "qualifying_users: " + qualifying.str + "\n\n"
+  report = report + "## Top " + top_n.str + " users by paid total\n\n"
+  // no sort-by-key and no index assignment into a struct list, so
+  // ranking is a selection loop over parallel maps (id -> name,
+  // id -> total), total desc then name asc
+  mut used: Map<Str, Int> = map.empty()
+  mut rank = 0
+  while rank < top_n && rank < qualifying {
+    mut best_id = ""
+    mut best_name = ""
+    mut best_total = 0 - 1
+    mut j = 0
+    while j < keys.len {
+      let id = keys[j]
+      let total = option.or(totals.get(id), 0)
+      if total >= threshold && option.or(used.get(id), 0) == 0 {
+        let name = option.or(users.names.get(id), "?")
+        if total > best_total || (total == best_total && name < best_name) {
+          best_id = id
+          best_name = name
+          best_total = total
+        } else {
+          best_id = best_id
+        }
+      } else {
+        best_id = best_id
+      }
+      j = j + 1
+    }
+    used = map.put(used, best_id, 1)
+    report = report + "- " + best_name + " (id=" + best_id + "): "
+    report = report + format_cents(best_total) + "\n"
+    rank = rank + 1
+  }
+  caps.out_dir.write("report.md", report)?
+  caps.stdout.write(report)?
+  return ok(unit)
+}

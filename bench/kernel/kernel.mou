@@ -1,0 +1,32 @@
+// Bench kernel: integer hash loop, identical algorithm in
+// kernel.py and kernel.c. Usage: kernel [n]  (default 2000000)
+// x = (x * 1103515245 + 12345) % 2147483647, x0 = 42; prints x.
+// Product stays below 2.4e18, inside i64, so all three agree.
+program kernel_bench {
+  budget { cpu_ms: 120000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    stdout: io.write("/dev/stdout"),
+    args: args.system()
+  }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write, args]
+  requires true
+{
+  let argv = caps.args.list()
+  mut n = 2000000
+  if argv.len > 0 {
+    n = str.to_int(argv[0])?
+  } else {
+    n = 2000000
+  }
+  mut x = 42
+  mut i = 0
+  while i < n {
+    x = (x * 1103515245 + 12345) % 2147483647
+    i = i + 1
+  }
+  caps.stdout.write(x.str + "\n")?
+  return ok(unit)
+}

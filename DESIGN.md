@@ -120,10 +120,11 @@ selfhost（asm 后端）产出；`make selfhost` 跑完整验收。
 
 ## 待定
 
-- 名字（Moulang / 其他）
-- 目标平台只 Linux x86-64，还是预留 ARM64
-- 标准库范围：JSON、HTTP 客户端是否进 v0
-- 许可证
+- 名字（Moulang / 其他）——仍待 NineStars 定名，暂名 Moulang 沿用
+- 目标平台只 Linux x86-64，还是预留 ARM64——M7 节给出路线（C 后端先行）
+- 标准库范围：JSON、HTTP 客户端是否进 v0——已定进 v0（v0.2 修订 6），
+  M7 实测后扩充清单见 M7 节
+- 许可证——**已定 MIT**（Copyright (c) 2026 mousse-ns，见 LICENSE）
 
 ## v0.2 修订（2026-12-20，依据 RESEARCH.md）
 
@@ -388,3 +389,99 @@ to_float、match。C 版编译器退役标准不变（DESIGN 自举路线节）�
   host 解析到私网地址时运行时不拦截。此为已知边界，后续可用 curl `--resolve`
   固定解析或解析后校验 IP 段收紧，排入 M8 改善候选。
 - 许可证已定：MIT（Copyright (c) 2026 mousse-ns），见 LICENSE。
+
+## M7 实战对比 + 赛马 + 后续计划（2026-12-20）
+
+M7 做了什么：三个 agent 日常任务（SSD 行情报告 / 日志批处理 /
+API 数据拼装）Moulang 与 Python 同输入同输出各写一遍
+（bench/tasks/），同机 7 轮赛马（bench/run_bench.sh，离线可复现），
+同类错误注入对比诊断。完整数据与原文见 BENCH.md。要点：权限面/
+诊断时机/启动与小任务 Moulang 赢（未授权路径 Python 静默读出
+SECRET、Moulang 事前拦截；SSD 端到端快 4.3 倍）；文本批处理慢
+Python 68 倍、聚合 10 倍规模撞 512MiB 内存预算失败、代码量约
+2.5 倍、编译器编自身 10.9 秒且峰值 RSS 1.34GiB。定位「替代
+Python 胶水」目前只对小抓取类任务成立，批处理/聚合要等 M8。
+
+### 里程碑表（M7–M9）
+
+| 里程碑 | 内容 | 验收 |
+|---|---|---|
+| M7（本轮，已完成） | 三任务实战对比 + 赛马实测 + 诊断注入 + 改需求 diff；结论 BENCH.md；后续计划本节 | bench 一键离线重跑；make test 全绿不回归 |
+| M8 改善 | 逐项修 M7 输项（下表，每项对应 M7 数据与目标值）；标准库扩充；运行时诊断补齐 | 每项达到目标值或如实记录未达；make test + make selfhost 全绿；新标准库入口在 bench 任务重写中证明必要 |
+| M9 复测 | 同任务、同输入、同 bench 脚本原样重跑（任务代码只许用 M8 新标准库重写，且保留旧版对照行数）；与 M7 数据逐项对照出 BENCH 更新 | M7 输项逐项给出改善倍数；未达目标的项明确写未达，不换口径 |
+
+### M8 改善清单（逐项对应 M7 数据）
+
+| # | M7 输项（数据） | 根因 | M8 改善 | 目标值（M9 同脚本复测） |
+|---|---|---|---|---|
+| 1 | 日志任务 4341.5ms，慢 Python 68 倍；去 cpu 预算后 100ms | `mou_str_find` 逐字节 + while 每轮调 `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`（~0.85µs/次） | 预算检查摊销：检查点计数器每 1024 次才读时钟（str.find 每 4096 字节、sort 每 1024 合并步同理）；超限检出延迟有界（≤1024 次操作）并写进 SPEC | 日志任务 ≤320ms（≤5× Python 的 64.3ms）；kernel C 后端 ≤100ms |
+| 2 | kernel asm 2354.5ms 慢 Python 5.4 倍；去预算仍 573ms > Python 432ms | asm 后端 128 字节 MouVal 装箱拷贝、无寄存器分配 | asm 后端 Int/Float/Bool 局部变量与中间值拆箱（8 字节槽/寄存器），算术不经 MouVal 拷贝；复杂值保持装箱 ABI | kernel asm（带预算）≤432ms（不慢于 Python） |
+| 3 | API 聚合 10 倍规模撞 512MiB E_BUDGET 失败；本规模 RSS 68MiB（Python 12.3MiB）；mouc 编自身 RSS 1.34GiB | Map 线性数组 get O(n)、put 更新整表拷贝（144B/项）、arena 永不回收 | Map 改哈希表（开放寻址，get/put 摊销 O(1)）；put 更新不再整表拷贝（旧表头语义用写时拷贝+引用计数保）；分配器改块式 arena + 大块复用，calloc 改 bump 分配 | API 10 倍规模（2000u/30k 订单）完成且 ≤500ms、RSS ≤128MiB；mouc 编自身 RSS ≤256MiB |
+| 4 | 代码量 1.9–2.6 倍于 Python；改需求 diff 更大（日志 +10/-3 vs +4/-0） | 标准库缺件（下节清单）+ 结构体加字段涟漪 | 标准库扩充（下节）；bench 三任务用新入口重写并记录行数变化 | 三任务行数比均 ≤1.8 倍；改需求 diff 不大于 Python 的 1.5 倍 |
+| 5 | C 后端编中等程序 1543.4ms（cc 等价 C 的 13.4 倍） | 每次 build 从源码重编 runtime/mou_rt.c | C 后端改链预编译 runtime/mou_rt.o（与 asm 后端同物），缺失时 E_BUILD_001 提示 make runtime | mouc C 后端编 logstats ≤400ms |
+| 6 | mouc 编自身 10941.1ms（cc 编等价 C 版 2889.0ms 的 3.8 倍） | 编译器本体吃 #1/#3 的亏（逐字节 find 检查 + Map 拷贝 + arena） | #1+#3 落地后复测；仍慢则 profile 编译器热点（lexer/sema）再定 | mouc 编自身 ≤5.8 秒（≤2× cc 版） |
+| 7 | 运行时诊断 file/line 空、fix_hint 空；host 消息引 scope 不引尝试值 | 运行时诊断无源位置通道、消息模板简陋 | 能力调用点位置进运行时（生成代码传 file/line）；E_CAP_001 消息含尝试的 host/路径与声明 scope；E_CAP/E_BUDGET/E_IO/E_NET 补 fix_hint；错误码表逐码补「agent 怎么修」 | 注入用例运行时诊断含尝试值+scope+fix_hint（diag 脚本断言） |
+| 8 | 任务二进制 86–94KB，约等价 C 的 5 倍；mouc 1.0MB vs C 版 149KB | 运行时全量静态链入、未 strip、asm 代码膨胀 | 链接加 --gc-sections + strip（或 mouc --strip 选项）；运行时按功能分段 | 任务二进制 ≤64KB；mouc ≤768KB |
+| 9 | DNS rebinding 已知边界（安全边界补充节） | host 名校验后解析结果不复查 | curl --resolve 固定解析或解析后校验 IP 段（私网拦截，未声明时） | 注入用例：授权 host 解析到私网被拦（本地 hosts 模拟） |
+
+不做/缓做（M7 数据不支持现在做）：编排/多 agent、泛型用户定义、
+trait、包管理（见下）、GC 全量回收（先块式 arena + Map 修复，
+M9 数据再决定是否需要真 GC）。
+
+### 标准库扩充清单（M8，每项一种入口、bench 任务证明必要）
+
+按 M7 摩擦排序：`str.split(s, sep)`、`str.trim`、`str.contains` /
+`str.starts_with`（日志任务逐行手切）；`io.list_dir` 能力
+（目录作用域内列名，日志任务免构造文件名；效应 io.read，
+作用域规则同 read_dir）；JSON 树解析 `json.parse(body)` →
+`Json` 值 + `json.get/keys/len`（API 任务吃真实嵌套载荷，
+现有 json.int/str 等扁平入口保留）；`list.sort_by(xs, keys)`
+或键值对排序入口（Top N 免选择循环）；`str.to_float` +
+定点格式化 `float.format_fixed(x, digits)`（价格类免整数分
+绕法，但整数分仍推荐）；`int.to_float` / `float.to_int`
+（显式转换，M6 边界）；`str.join(list, sep)`（报告拼装免
+逐段 concat）；Map 支持 Int 键或 `map` 键类型放宽评估
+（id.str 来回转）——先评估语义代价，不预先承诺。
+match/if-let 继续不做：option.or + result.is_ok 在三任务中
+够用，M8 重写后再评估。
+
+### 包管理：M8 不做，给理由
+
+建议：**不做包管理器、不做注册中心**，M8 只做「同目录 import +
+手动 vendoring」文档化。理由：① 当前定位零依赖、能力面一处
+审计，包管理引入传递依赖后 caps 审计面被依赖树稀释，与核心
+卖点冲突；② 模块系统是平铺合并、无命名空间/版本概念，
+包管理需要先解决命名冲突与版本解析，那是独立里程碑的量；
+③ M7 数据显示当前瓶颈是性能与标准库，不是代码复用（SSD 任务
+复制解析代码的痛是真的，但量级小于 68 倍性能差）。触发重估的
+条件：出现第二个真实项目需要共享同一库、或标准库扩充后仍有
+高频重复代码。届时先做 vendoring + 内容哈希锁定（无注册中心），
+再谈发布。
+
+### ARM64
+
+asm 后端仅 x86-64（MouVal 指针 ABI、SysV 约定）。路线：M8 先让
+C 后端在 ARM64 上可 build+test（运行时是可移植 C，生成 C 无
+x86 假设；CI 加 qemu-aarch64 或 ARM runner 跑 make test 子集），
+作为 ARM64 的可用路径；asm 后端 ARM64 版（AAPCS64、拆箱后
+寄存器分配一并设计）排 M9 之后，按真实需求触发。SPEC 明写
+「asm 后端 Linux x86-64，C 后端 Linux x86-64/ARM64」。
+
+### 文档与示例
+
+SPEC_FOR_AI 升 v0.8（M8 新入口 + 预算检查摊销语义 + 运行时
+诊断新字段）；bench 三任务作为官方示例进 examples/ 或文档
+引用（真实任务比玩具示例更能校准 agent）；错误码表逐码补
+修复动作；README 状态行随里程碑更新；AGENTS.md 路由表加
+bench/BENCH.md 一行。许可证已定 **MIT**（LICENSE 在仓，
+Copyright (c) 2026 mousse-ns），发布产物与文档统一标注。
+
+### 版本号与发布节奏建议
+
+语义化版本 0.x 阶段：M7 对应 **v0.8.0**（SPEC 现 v0.7/M6），
+M8 → v0.9.0，M9 复测达标后评估 v1.0.0（达标标准：上表目标值
+全达或仅剩明确记录的未达项且不阻塞日常胶水替代）。节奏按
+里程碑发版不按日历：每版附 mouc + runtime/mou_rt.o 预编译产物
++ 校验和 + BENCH 数据快照 + changelog（错误码/诊断格式变更
+必须在 changelog 明示，agent 依赖稳定码）。1.0 前不承诺
+语言兼容性，但错误码只增不改义。

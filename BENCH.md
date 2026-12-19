@@ -1,0 +1,287 @@
+# M7 实战对比 + 赛马实测（2026-12-20）
+
+定位验收：Moulang 说要替代 agent 日常的 Python 胶水脚本。M7 拿三个真实
+任务同输入同输出各写一遍，再同机赛马。结论先说：**权限面、诊断、
+启动与小任务上 Moulang 赢得干净；文本批处理与聚合的运行性能输得
+很难看（日志任务慢 Python 68 倍），代码量约 2.5 倍，聚合在 10 倍
+规模直接撞内存预算失败。** 输项全部定位到具体实现原因，逐项对应
+M8 改善清单（DESIGN.md M7 节），M9 用同一脚本原样复测。
+
+## 方法与复现
+
+```sh
+sh bench/run_bench.sh          # 离线全量，约 4 分钟，原始数据 bench/results/results.json
+sh bench/run_bench.sh --quick  # 3 轮、跳过自举编译赛马
+make test                     # 语言本身回归（M7 不改编译器/运行时）
+```
+
+- 机器：AMD EPYC 9D25（4 vCPU 可见），Linux 7.0.0-58-generic x86_64，
+  Python 3.12.3，cc 13.3.0（-O2），GNU as 2.42。Moulang 为 M6 自举
+  版 `mouc`（asm 后端构建），任务程序默认 asm 后端，C 后端作对照。
+- 每项计时 7 轮新鲜进程取中位（下表同时给 min–max）；峰值内存为
+  子进程 `wait4` 的 `ru_maxrss`，经 `bench/measure.c` 小 helper 测
+  （本机无 `/usr/bin/time`；从 Python 直接测会把每个子进程的 RSS
+  地板抬到 runner 自身的 ~17 MiB）。编译类 RSS 只算直接子进程
+  （mouc 本体），它拉起的 as/ld/cc 子进程不计入；SSD 抓取的 curl
+  子进程同理不计入。
+- 页缓存是热的（构建与等价验证先跑过）：「启动」数是热缓存进程
+  启动，不是冷缓存。SSD live 抓取不进赛马（网络不可复现），用本地
+  HTTP 服务（127.0.0.1:18765 托管同一快照）测端到端；live 模式两边
+  都有，手动可选。
+- 输入全部确定性生成（`bench/gen_inputs.py`，固定种子）：日志
+  20 文件 × 2000 行 = 40000 行；API 拼装 200 用户 / 3000 订单
+  JSONL；SSD 用真实 TrendForce 页面快照 `bench/tasks/ssd/input.html`
+  （与 apps/ssd_snapshot.html 同一份）。三任务两边 stdout 与报告
+  文件逐字节一致才进入计时（脚本断言），kernel 四方输出一致。
+
+## 三任务总览
+
+代码行数口径：`wc -l` 全行（含注释空行）；括号内为非空非注释行。
+
+| 任务 | Moulang | Python | 行数比 | 运行中位 mou / py | 谁赢 |
+|---|---|---|---|---|---|
+| A SSD 行情报告 bench/tasks/ssd/ | 190（164） | 101（81） | 1.9× | 18.1ms / 84.0ms（离线）；27.4 / 117.0ms（本地抓取） | 速度 mou，代码量 py |
+| B 日志批处理 bench/tasks/logstats/ | 142（122） | 55（47） | 2.6× | 4341.5ms / 64.3ms | py 全面（68×） |
+| C API 数据拼装 bench/tasks/api_merge/ | 170（148） | 69（60） | 2.5× | 296.1ms / 53.2ms | py（5.6×），且 mou 规模悬崖 |
+
+### A. SSD 行情抓取写报告
+
+同输入（快照 / 本地 HTTP / live 三模式）、同输出（report.md + stdout）。
+Moulang 版由 apps/ssd_watch + ssd_parse 内联而成单文件——import 不能
+越出主文件目录树，bench 契约又是一边一文件，这本身就是一条摩擦：
+**共享代码只能复制或同目录 import**，没有库路径概念。
+
+权限面：Moulang 在 program 块一处声明全部权限，审计只看这 8 行——
+net 只许 www.trendforce.com 与 127.0.0.1 两个 host、读只许
+bench/tasks/ssd 目录、写只许 bench/work/ssd 目录、stdout、args；
+budget cpu 10s / mem 64MiB / net 1MiB，fetch 另有 `net @limit=3`。
+Python 版没有任何声明：进程能读任意文件、连任意 host、起子进程，
+权限面 = 运行用户的全部权限，审代码要通读全文找 open/urlopen/
+subprocess 且无法保证没有藏起来的。
+
+速度 mou 赢 4.3–4.6 倍，但要说清：这是启动成本主导的小任务
+（输入 5KB），Python 的 84ms 里约 27ms 是解释器启动、其余是
+urllib/re/pathlib 导入。解析逻辑本身两边都可忽略。峰值 RSS
+mou 1.8MiB vs py 19.4MiB（抓取时 mou 本体 10.6MiB，curl 子进程
+未计）。
+
+改需求（加 Spread 列）：mou +3/-2 行，py +2/-2 行，接近平手。
+
+### B. 批量日志分析
+
+40,000 行日志统计错误码频次 Top 5。Moulang 输得最惨：4341.5ms vs
+Python 64.3ms（**68 倍**），等价 C 只要 6.0ms（724 倍）；RSS
+44.2MiB vs py 12.1MiB。C 后端同样 4339.4ms——不是后端问题。
+
+原因已定位（归因探针，见下）：运行时 `mou_str_find` 在**每个字节
+位置**调用一次预算检查 `mou_budget_checkpoint()`，后者每次调
+`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`（非 vDSO 快速路径，
+约 0.85µs/次）。逐行找 `\n` + 找 `level=ERROR` + 找 `code=`
+合计约 500 万次检查 ≈ 4.2 秒。去掉 cpu_ms 预算字段后同一程序
+100ms（43 倍提速），仍慢 Python 1.6 倍、慢 C 17 倍（逐行 slice
+分配、arena 不回收、map.put 整表拷贝）。
+
+代码摩擦：无 split/trim/contains，逐行逐字段靠 find+slice 手切；
+无列目录能力，文件名只能按命名约定构造（`log-00.txt`…，Python
+直接 glob）；无 sort-by-key，Top N 靠对 map.keys 的选择循环 +
+used 集合。改需求（加 warn_lines）：mou +10/-3 行（Stats 结构体
+加字段要改 6 处：定义、解包、构造 ×2、报告行），py +4/-0 行。
+
+### C. API 数据拼装
+
+两源 JSONL（users / orders）合并付费总额、阈值过滤、Top 10 排名。
+输入形态本身就是让步：`json.*` 只是扁平键查找、没有 JSON 树解析，
+真实 API 的嵌套数组载荷 Moulang 根本吃不下，只能要求上游预切成
+一行一个扁平对象；Python 对两种形态都无所谓。
+
+运行 296.1ms vs 53.2ms（5.6 倍），RSS 68.0MiB vs 12.3MiB（5.5 倍）
+——200 用户/3000 订单的小数据吃 68MiB。规模探针（10 倍：
+2000 用户/30000 订单）：**Moulang 直接失败**，1.26 秒后
+`E_BUDGET mem_mb limit 512, used 536725469 bytes` 退出 3；
+Python 0.134 秒正常出报告。原因：Map 是线性数组，get 是 O(n)
+线性扫描，put 更新已有键整表拷贝（每项 144 字节：16 字节键 +
+128 字节 MouVal），arena 分配永不回收——聚合 20000 次 put ×
+拷贝 2048 项 ≈ 5.9GB 累计分配，512MiB 预算先爆。自然写法
+（Map 当累加器，和 Python dict 一一对应）在中等规模就不可用，
+这是标准库/运行时最严重的洞。绕法（编码成 Int 排序分组）存在
+但那是把语言缺陷转嫁给每个 agent 程序。
+
+代码摩擦：Map 键只能 Str，用户 id 要 `.str` 来回转；无 sort-by-key
+排名靠选择循环；结构体 List 不能索引赋值，聚合只能平行 Map。
+改需求（加 region 列）：mou +8/-3，py +5/-3。
+
+## 诊断质量：同类错误注入
+
+每任务注入三类同类错误（`bench/diag.py` 生成变体，原文存
+bench/results/results.json）。Moulang 诊断为单行 JSON，Python 为
+traceback（下引末行，全文在 results.json）。
+
+### 未授权访问（host / 路径越界）
+
+| 注入 | Moulang | Python |
+|---|---|---|
+| SSD 改抓 127.0.0.2（未声明 host） | 退出 1，请求未发出：`{"code":"E_CAP_001",...,"message":"host not in capability scope '127.0.0.1'",...}` | 真的发起了连接，运行时失败：`http.client.RemoteDisconnected: Remote end closed connection without response`（无任何策略概念） |
+| 日志改读 `../secret.txt` | 退出 1，未开文件：`E_CAP_001 "path escapes the io.read_dir directory scope"` | **退出 0，静默读成功**，报告里出现 `- SECRET: 60` |
+| API 改读 `../secret.txt` 当 users | 退出 1，同上 E_CAP_001 | **退出 0，静默读成功**，users: 1（SECRET 用户），排名全是 `?` |
+
+这是 Moulang 最核心的胜场：越界在发生前被拦，Python 连「越界」
+这个概念都没有，读到什么算什么。
+
+### 类型错误（同位置注入）
+
+Moulang 三任务均在**编译期**拦截，带文件/行/列/期望类型/修复
+提示，程序根本不运行，例如：
+`{"code":"E_SEMA_002","file":"bench/work/diag/ssd_type/task.mou","line":164,"col":3,"message":"initializer: expected Int, found Str","expected":"Int","fix_hint":"convert explicitly; Moulang has no implicit conversions (e.g. number to Str via .str)",...}`
+
+Python 三任务均在**运行期**抛 traceback，定位其实不差
+（文件/行/插入符）：`TypeError: unsupported operand type(s) for +: 'int' and 'str'`。
+差距不在定位质量，在时机与覆盖：Python 只在执行到那一行时才
+发现，未走到的分支里的类型错可以长期潜伏，且发现时程序可能
+已产生副作用（写了半个报告）；Moulang 全程序静态检查，agent
+拿到 JSON 按 code 修，不用解析散文。
+
+### 超预算 / 超限
+
+Moulang 缩小声明即强制：SSD `net_bytes: 10` 抓取返回
+`E_BUDGET "net budget exceeded: net_bytes limit 10, used 4096"`
+退出 1；日志/API `cpu_ms: 1` 结构化 panic
+`E_BUDGET "cpu budget exceeded: cpu_ms limit 1, used 2"` 退出 3。
+Python **没有等价旋钮**：同一程序原样运行全部退出 0 正常完成——
+要得到同等保护得手写计数/定时/限流代码且每处都要写对，默认
+状态是无保护（无限重试、无限下载、跑满 CPU 都不会被拦）。
+
+### 编译期独有拦截（Python 无对应物）
+
+- 删掉 fetch_page 的 `effects [net @limit=3]`：
+  `E_SEMA_004 "effect 'net' required by Net.get is not declared in fetch_page"`，
+  带传播链 `chain: "fetch_page -> Net.get (missing effect net)"`
+  与 fix_hint。
+- 引用未声明能力 `caps.net_evil`：
+  `E_SEMA_006 "capability 'net_evil' is not declared in caps block"`，
+  candidates 给出 `["net_live","net_local"]`。
+
+### 诊断的输项（如实记）
+
+运行时诊断定位弱：E_CAP_001 / E_BUDGET 的 `file` 为 `""`、
+line/col 为 0、`fix_hint` 为空——agent 只知道「越界了」，
+不知道哪一行、试图访问什么。host 消息
+`"host not in capability scope '127.0.0.1'"` 引的是声明的 scope
+而非尝试的 127.0.0.2，容易误读。编译期诊断的质量没有延续到
+运行时，这是 M8 要补的（见 DESIGN.md）。
+
+## 赛马原始数据（7 轮中位，min–max，峰值 RSS）
+
+### 运行
+
+| 项目 | 中位 | min–max | 峰值 RSS |
+|---|---|---|---|
+| SSD 离线 mou(asm) | 18.1ms | 17.6–27.9ms | 1.8MiB |
+| SSD 离线 py | 84.0ms | 80.8–90.0ms | 19.4MiB |
+| SSD 本地抓取 mou(asm) | 27.4ms | 26.8–28.5ms | 10.6MiB* |
+| SSD 本地抓取 py | 117.0ms | 114.7–121.8ms | 21.5MiB |
+| 日志 40k 行 mou(asm) | 4341.5ms | 4279.0–4458.6ms | 44.2MiB |
+| 日志 40k 行 mou(C 后端) | 4339.4ms | 4273.2–4352.6ms | 41.6MiB |
+| 日志 40k 行 py | 64.3ms | 59.0–68.5ms | 12.1MiB |
+| 日志 40k 行 C -O2 | 6.0ms | 5.8–7.8ms | 1.7MiB |
+| API 拼装 mou(asm) | 296.1ms | 224.0–336.3ms | 68.0MiB |
+| API 拼装 py | 53.2ms | 52.1–61.6ms | 12.3MiB |
+| kernel 2M 迭代 mou(asm) | 2354.5ms | 2224.9–2580.4ms | 1.5MiB |
+| kernel 2M 迭代 mou(C 后端) | 1710.3ms | 1663.1–1763.1ms | 1.6MiB |
+| kernel 2M 迭代 py | 432.4ms | 413.2–442.7ms | 10.1MiB |
+| kernel 2M 迭代 C -O2 | 16.3ms | 16.0–16.8ms | 1.5MiB |
+| 启动 kernel n=0 mou(asm) | 1.1ms | 1.0–1.3ms | 1.6MiB |
+| 启动 kernel n=0 py | 26.5ms | 25.3–28.8ms | 10.2MiB |
+| 启动 kernel n=0 C | 1.3ms | 1.0–1.5ms | 1.6MiB |
+
+\* curl 子进程 RSS 未计入。kernel 为整数哈希循环
+`x=(x*1103515245+12345)%2147483647`，三方同算法（bench/kernel/）。
+
+读数：纯计算循环 Moulang asm 慢 Python 5.4 倍、慢 C 144 倍；
+C 后端慢 Python 4.0 倍、慢 C 105 倍。启动 mou 与 C 同级、
+快 Python 24 倍——小任务赢、大循环输，分界在工作量。
+
+### 归因探针（同一程序去掉 cpu_ms 预算字段，3 轮中位）
+
+| 项目 | 有 cpu 预算 | 无 cpu 预算 | 预算检查代价 |
+|---|---|---|---|
+| 日志 mou(asm) | 4341.5ms | 100ms | 43 倍 |
+| kernel mou(asm) | 2354.5ms | 573ms | 4.1 倍 |
+| kernel mou(C 后端) | 1710.3ms | 21ms | 81 倍 |
+
+结论：预算检查点密度是第一性能杀手（while 每轮、str.find 每
+字节、sort 每合并步都调 clock_gettime）。去掉后 C 后端 kernel
+21ms 已接近 C 的 16.3ms——语言/代码生成本身不慢；asm 后端
+573ms 仍慢 Python（432ms），是 128 字节 MouVal 装箱拷贝 +
+无寄存器分配的代价。日志无预算 100ms 仍慢 Python 1.6 倍，
+余下是逐行分配与 map 拷贝。
+
+### 编译
+
+| 项目 | 中位 | min–max | 峰值 RSS（直接子进程） |
+|---|---|---|---|
+| mouc asm 编 logstats.mou（142 行，中等程序） | 213.1ms | 210.7–260.1ms | 18.5MiB |
+| cc -O2 编等价 logstats task.c（74 行） | 114.8ms | 111.8–121.1ms | 27.6MiB |
+| mouc C 后端编 logstats.mou（含 cc） | 1543.4ms | 1474.3–1796.9ms | 48.7MiB |
+| mouc asm 编 kernel.mou | 142.1ms | 140.8–145.3ms | 8.5MiB |
+| cc -O2 编 kernel.c | 67.4ms | 66.5–70.4ms | 24.1MiB |
+| mouc asm 编 selfhost 自身（6801 行 Moulang） | 10941.1ms | 10693.5–11873.6ms | **1338.9MiB** |
+| cc -O2 编 bootstrap/main.c（4468 行等价 C 编译器） | 2889.0ms | 2850.9–3000.6ms | 76.2MiB |
+
+读数：中等程序 mouc asm 编译慢 cc 1.9 倍，可接受；C 后端
+13.4 倍，因为每次 build 都把 runtime/mou_rt.c（1528 行）从源码
+重编一遍而不是链预编译对象——纯浪费，M8 修。编译器编自身
+慢 cc 编等价 C 版 3.8 倍，且峰值 RSS **1.34GiB**（cc 版
+76MiB，17.6 倍）：编译器本体也是 Moulang 程序，arena 不回收 +
+Map 线性拷贝的代价在它身上放大到极致。自举证明了表达力，
+也把运行时缺陷量了出来。
+
+### 二进制体积
+
+| 产物 | 字节 |
+|---|---|
+| SSD task_mou (asm) / (C 后端) | 94,448 / 94,864 |
+| 日志 task_mou (asm) / 等价 C | 85,944 / 16,648 |
+| API task_mou (asm) | 90,136 |
+| kernel_mou (asm) / (C 后端) / C | 77,600 / 82,160 / 16,016 |
+| mouc（selfhost，asm 构建） | 1,025,800 |
+| bootstrap mouc（cc 编 C 版） | 148,672 |
+| python3 解释器本体（不含标准库） | 8,020,928 |
+
+任务二进制约 86–94KB，是等价 C 的约 5 倍（整个运行时静态链入、
+未 strip；strip 后日志版 76,056 字节）。但部署形态赢 Python：
+单个自包含二进制 vs 8MB 解释器 + 标准库 + 脚本。mouc 本体
+1.0MB vs C 版 149KB（6.9 倍），asm 装箱代码膨胀。
+
+## 结论：赢在哪、输在哪、为什么
+
+**赢（设计目标达成）：**
+1. 权限面：caps 一处声明、全程序审计；未授权 host/路径在发生前
+   拦截，Python 静默放行（实测读出 SECRET）。效应与能力在编译期
+   检查，带传播链与候选名。
+2. 诊断时机：类型错编译期全程序拦截 + JSON 稳定错误码 + fix_hint；
+   预算是声明式强制，Python 无等价物、默认无保护。
+3. 启动与小任务：1.1ms 启动（Python 24 倍），SSD 这类抓取写报告
+   的典型 agent 任务端到端快 4 倍多，RSS 小一个数量级，单二进制
+   部署。
+
+**输（按严重度）：**
+1. 文本批处理性能：日志任务慢 Python 68 倍。主因预算检查点密度
+   （str.find 逐字节 clock_gettime），次因逐行分配/arena/map 拷贝。
+2. 聚合规模悬崖：Map 线性数组 + put 整表拷贝 + arena 不回收，
+   10 倍规模撞 512MiB 预算失败；编译器编自身 RSS 1.34GiB 同源。
+3. 纯计算：asm 后端慢 Python 5.4 倍（装箱拷贝），C 后端去掉预算
+   检查后接近 C——后端差距是实现问题不是语言问题。
+4. 代码量 1.9–2.6 倍、改需求 diff 更大：无 split/trim/contains、
+   无列目录、无 JSON 树、无 sort-by-key、无 match/if-let、
+   结构体加字段多处涟漪。agent 写代码的 token 成本与人审成本
+   都按这个倍数涨。
+5. 编译速度：中等程序 1.9 倍于 cc 可接受；C 后端每次重编运行时
+   是纯浪费；自举编译 10.9 秒 / 1.34GiB。
+6. 运行时诊断定位弱（file/line 空、fix_hint 空、host 消息误导），
+   与编译期诊断的质量落差明显。
+7. 二进制体积约 5 倍于等价 C（对 Python 部署仍赢）。
+
+一句话：**安全与可检查性这条定位是真的，性能与标准库还撑不起
+「替代 Python 胶水」的日常量级**——小抓取任务已经可以换，
+批处理与聚合在 M8 修完前不要换。M8 改善逐项对应上表输项，
+M9 同任务同脚本原样复测，目标值写在 DESIGN.md M7 节。
