@@ -71,6 +71,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 
 - 代码生成分两步走：v0 先生成 C 代码调 cc 编译（快速验证语言设计），
   v1 改为直接生成 x86-64 汇编（真正的编译型，不依赖 cc）。接口从第一天就按后端可替换设计。
+  （M4 已落地双后端，见文末 M4 决议。）
 - 编译器本体：C11，单文件起步（目标 < 5000 行），无第三方依赖。
 - 运行时：C 写，能力表在启动时由 program 块的 caps 声明构建，越界访问在运行时二次拦截（纵深防御）。
 
@@ -80,7 +81,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
 - M1：语义检查（类型/效应/能力）+ JSON 诊断
 - M2：生成 C 后端 + 运行时，示例程序真跑通（抓价写文件）
 - M3：预算强制 + 契约运行时检查（已完成 2026-12-20，见文末 M3 决议）
-- M4：x86-64 汇编后端，摆脱 cc 依赖
+- M4：x86-64 汇编后端，摆脱 cc 依赖（已完成 2026-12-20，见文末 M4 决议）
 - M5：用它重写一个真实日常任务（如 SSD 行情抓取），验收可用性
 
 ## 待定
@@ -142,8 +143,10 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
   E_BUDGET 而非被杀；`@limit` 效应扣费强制；requires/ensures/require/ensure
   生成运行时检查，违反报 JSON 诊断；命令行参数与 proc.run 能力落地；
   递归深度保护。验收：`make test` 115/115，含超限/违约程序的错误码与退出码断言。
-- **M4 x86-64 汇编后端**：直出汇编、调 as/ld（或自带 ELF 写出），摆脱 cc 依赖；
+- **M4 x86-64 汇编后端**（已完成 2026-12-20）：直出汇编、调 as/ld，摆脱 cc 依赖；
   生成 C 后端保留为对照。验收：同一批示例两后端行为一致，汇编版不依赖 cc 构建。
+  实测 `make test` 136/136，含双后端 parity（hello/price_watch_local/coverage/
+  m3 全套：args/proc/契约违约/预算超限/递归）、确定性断言与无 cc 构建断言。
 - **M5 真实任务验收**：用 Moulang 重写 SSD 行情抓取（现 cron 任务的抓取部分）并实际跑一周；
   模块系统设计定稿。验收：真实产出与现流程一致，摩擦点回流语言设计。
 - **M6 自举**：用 Moulang 重写编译器（lexer/parser/sema/codegen 按模块拆分），
@@ -183,3 +186,47 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
    E_CAP_001。非零退出码是 Ok(ProcResult) 的数据不是 Err；exec 失败/
    信号/超时/输出超限是 Err E_PROC_001。
 6. **递归深度上限 8192** 层激活，超限 E_STACK_001 退出 3。
+
+## M4 决议（2026-12-20）
+
+1. **后端选择**：`mouc build --backend=c|asm`（`--asm` 简写），默认仍为 C。
+   理由：C 后端先落地、是行为对照基准（oracle），asm 后端新落地先以
+   parity 测试证明；默认切换等 M6 自举时再定。自举不受影响：Moulang
+   版编译器用 proc.run 调 as/ld，构建自身走 asm 后端即可，不依赖默认。
+2. **运行时取舍**：目标是「生成代码不依赖 cc」。运行时 `mou_rt.c` 由
+   `make runtime` 用 cc 预编译一次为 `runtime/mou_rt.o`（bootstrap
+   存档，与自举后 C 版编译器的定位相同）；`mouc build --backend=asm`
+   本身只调系统 as/ld，对象缺失报 E_BUILD_001 提示 `make runtime`，
+   绝不偷偷调 cc 现编。链接依赖系统 crt1.o/crti.o/crtn.o、libc 与
+   动态链接器，mouc 在标准库目录直接查找（不向 cc 查询路径）。
+   把运行时重写为汇编/Moulang 不在 M4 范围——A/B 自举验收只要求
+   编译器行为一致，运行时作为 bootstrap 存档长期共用。
+3. **值表示与 ABI**：asm 后端所有值统一为运行时装箱模型 MouVal
+   （128 字节栈槽），生成函数用指针 ABI
+   `void mou_fn_<name>(MouVal *out, MouVal *arg0, ...)`（SysV AMD64，
+   out+前 5 参走寄存器、其余走栈，调用点 rsp 16 字节对齐）。
+   Int/Float/Bool 算术比较、短路、控制流直接汇编（Float 走 xmm）；
+   容器/Option/Result/能力/json 等复杂操作调运行时 `mou_asm_*`
+   指针 ABI 辅助函数。结构体是字段 MouVal 槽数组的堆装箱；
+   List/Map/Option/Result/Caps/ProcResult 与 C 后端同一套堆装箱。
+   覆盖全部语言特性（类型/结构体/List/Map/Option/Result/?/契约含
+   延迟 ensure/budget/@limit/能力/args/proc/递归深度），无子集。
+   指针 ABI 也方便 M6 自举代码生成器直接产出同样的汇编。
+4. **确定性**：生成汇编无时间戳/路径/地址，常量按首次使用序驻留、
+   标签顺序编号；同一源码两次生成逐字节一致（测试含不同路径拼写）。
+   这是自举 A/B 逐字节比对生成代码的前提。
+5. **parity 顺手修的 C 后端/运行时洞**（asm 对照暴露）：
+   ① Err/Response/能力值的 `==` 在 C 后端生成非法 C（结构体 ==），
+   改走 mou_val_eq；② 未知类型上的方法调用 C 后端不求值 base/实参
+   （跳过索引 panic），改先求值；③ MouVal/MouOption/MouResult 的
+   tag/has/ok 改 int64 消 padding——此前装箱副本 byte-compare 相等
+   被 padding 垃圾字节污染（`ok(5) == ok(5)` 在 C 后端为 false）。
+6. **已知差异**（写进 SPEC）：mem 预算计量因装箱分配不同、卡边界
+   程序超限时点可差（cpu/net/@limit 一致）；实参求值顺序 asm 为
+   左到右、C 后端由 cc 决定未规定；asm 栈帧每值 128 字节，局部多
+   的函数深递归可能先耗尽系统栈而非触 8192 深度上限。
+7. **自举还缺什么**（M5/M6）：模块系统（多文件）；标准库补齐
+   （排序、字符串查找/切片、整数解析、str.intern 驻留）；io 能力
+   扩到目录作用域或多文件清单（编译器要读多文件源码、写生成代码）；
+   然后用 Moulang 重写编译器本体。已就绪的自举前置：args/proc 能力
+   （调 as/ld）、确定性汇编输出、asm 后端全语言覆盖、递归深度保护。

@@ -1,13 +1,23 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -O2
 
+all: mouc runtime/mou_rt.o
+
 mouc: compiler/main.c
 	$(CC) $(CFLAGS) -o $@ $<
+
+# Prebuilt runtime object for the asm backend (bootstrap archive):
+# cc compiles the runtime once here; `mouc build --backend=asm` itself
+# only runs as/ld and links this object.
+runtime: runtime/mou_rt.o
+
+runtime/mou_rt.o: runtime/mou_rt.c runtime/mou_rt.h
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -fPIC -c $< -o $@
 
 mouc_asan: compiler/main.c
 	$(CC) -std=c11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -o $@ $<
 
-test: mouc mouc_asan
+test: mouc mouc_asan runtime/mou_rt.o
 	@fail=0; \
 	TMP=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP"' EXIT; \
@@ -95,6 +105,7 @@ test: mouc mouc_asan
 	run_m3 proc_scope 1 E_CAP_001; \
 	run_m3 recursion 3 E_STACK_001; \
 	if sh tests/run_m3_net_bytes.sh > "$$TMP/err" 2>&1; then echo "PASS m3 net_bytes (exit 1)"; else echo "FAIL m3 net_bytes"; cat "$$TMP/err"; fail=1; fi; \
+	if sh tests/run_asm_parity.sh > "$$TMP/asm_parity.log" 2>&1; then cat "$$TMP/asm_parity.log"; else cat "$$TMP/asm_parity.log"; echo "FAIL asm parity suite"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q hello-proc "$$TMP/out" && ! grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
@@ -102,7 +113,7 @@ test: mouc mouc_asan
 	exit $$fail
 
 clean:
-	rm -f mouc mouc_asan
+	rm -f mouc mouc_asan runtime/mou_rt.o
 	rm -rf build
 
-.PHONY: test clean
+.PHONY: all runtime test clean

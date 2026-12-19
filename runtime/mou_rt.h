@@ -1,4 +1,4 @@
-/* Moulang runtime (M3). Zero third-party dependencies.
+/* Moulang runtime (M4). Zero third-party dependencies.
    Values: scalars are native C values; Str is an immutable byte string;
    List/Map/Option/Result elements are boxed in MouVal.
    Capabilities are values built from the program block; every effectful
@@ -23,7 +23,9 @@ enum {
   MOU_TAG_ERR, MOU_TAG_RESPONSE, MOU_TAG_CAP, MOU_TAG_PTR
 };
 typedef struct {
-  int tag;
+  int64_t tag; /* int64, not int: no padding bytes anywhere in MouVal,
+                  MouOption or MouResult, so boxed copies compare
+                  deterministically byte-for-byte in mou_val_eq */
   int64_t i;
   double f;
   MouStr s;
@@ -36,8 +38,8 @@ typedef struct {
 
 typedef struct { MouVal *items; int64_t len; int64_t cap; } MouList;
 typedef struct { MouStr *keys; MouVal *vals; int64_t len; int64_t cap; } MouMap;
-typedef struct { int has; MouVal val; } MouOption;
-typedef struct { int ok; MouVal val; MouVal errv; } MouResult;
+typedef struct { int64_t has; MouVal val; } MouOption;
+typedef struct { int64_t ok; MouVal val; MouVal errv; } MouResult;
 
 typedef struct {
   int64_t cpu_ms_limit, mem_mb_limit, net_bytes_limit; /* -1 = unlimited */
@@ -140,3 +142,39 @@ _Noreturn void mou_contract_panic(const char *fn, const char *contract,
                                   int line, int col);
 
 #endif
+
+/* ---------- asm backend ABI (M4) ----------
+   The x86-64 backend represents every Moulang value uniformly as a
+   MouVal in a 128-byte stack slot and passes values by pointer:
+   generated functions have the shape void mou_fn_<name>(MouVal *out,
+   MouVal *arg0, ...). Complex operations call the helpers below, which
+   adapt that pointer ABI to the native C struct-by-value runtime above.
+   Every helper reads its inputs fully before writing *out, so *out may
+   alias an input slot. Container/Option/Result values are MouVal with
+   tag MOU_TAG_PTR pointing at a heap copy of MouList/MouMap/MouOption/
+   MouResult (the same boxing the C backend uses); user structs are
+   MOU_TAG_PTR pointing at nfields consecutive MouVal field slots. */
+int mou_asm_val_eq_i(MouVal *a, MouVal *b);
+void mou_asm_list_new(MouVal *out);
+void mou_asm_list_of(MouVal *out, MouVal *elems, int64_t n);
+void mou_asm_list_get_val(MouVal *out, MouVal *xs, int64_t idx);
+void mou_asm_list_get(MouVal *out, MouVal *xs, int64_t idx);
+void mou_asm_map_new(MouVal *out);
+void mou_asm_map_get_val(MouVal *out, MouVal *m, MouVal *key);
+void mou_asm_map_get(MouVal *out, MouVal *m, MouVal *key);
+void mou_asm_some(MouVal *out, MouVal *v);
+void mou_asm_none(MouVal *out);
+void mou_asm_result_ok(MouVal *out, MouVal *v);
+void mou_asm_result_err(MouVal *out, MouVal *v);
+void mou_asm_str_concat(MouVal *out, MouVal *a, MouVal *b);
+void mou_asm_cap_net_get(MouVal *out, MouVal *cap, MouVal *url);
+void mou_asm_cap_io_write(MouVal *out, MouVal *cap, MouVal *text);
+void mou_asm_cap_io_read(MouVal *out, MouVal *cap);
+void mou_asm_cap_args_list(MouVal *out, MouVal *cap);
+void mou_asm_cap_proc_run(MouVal *out, MouVal *cap, MouVal *args);
+void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key);
+void mou_asm_json_str(MouVal *out, MouVal *body, MouVal *key);
+void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key);
+void mou_asm_json_bool(MouVal *out, MouVal *body, MouVal *key);
+void mou_asm_deferred_run(int mark, MouVal *result);
+int mou_asm_main_result(MouVal *result);

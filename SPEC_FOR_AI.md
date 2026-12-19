@@ -1,8 +1,22 @@
-# Moulang 规范（给 agent）v0.4 / M3
+# Moulang 规范（给 agent）v0.5 / M4
 
 写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
-`./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 生成 C（`build/<name>.c`）
-并调用 cc 链接运行时 `runtime/mou_rt.c` 出 ELF（省略 `-o` 时输出 `build/<name>`）。
+`./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 构建 ELF
+（省略 `-o` 时输出 `build/<name>`）。两个后端，`--backend=c|asm` 选择
+（`--asm` 是 `--backend=asm` 的简写），默认 `c`：
+- `c`（对照后端）：生成 C（`build/<name>.c`），调用 cc 链接运行时
+  `runtime/mou_rt.c`。默认保留 C 是因为它先落地、是行为对照基准；
+  自举时编译器自身用 asm 后端构建，不受默认选择影响。
+- `asm`（M4）：直出 x86-64 汇编（`build/<name>.s`，AT&T 语法），只调用
+  系统 `as`/`ld`（可用环境变量 `AS`/`LD` 覆盖）组装链接，**构建过程
+  不调用 cc**。链接的是预编译运行时对象 `runtime/mou_rt.o`——它由
+  `make runtime` 用 cc 从 `runtime/mou_rt.c` 编译一次（bootstrap 存档，
+  随仓库构建产出）；`mouc build --backend=asm` 本身不编译运行时，
+  对象缺失时报 E_BUILD_001 并提示先 `make runtime`。链接还依赖系统
+  crt 对象（crt1.o/crti.o/crtn.o）、libc 与动态链接器，mouc 在标准
+  库目录里直接查找，不向 cc 查询。仅支持 Linux x86-64。
+两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
+生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
 失败在 stderr 输出单行 JSON 诊断（语义错误最多收集 20 个），以 1 退出。
 警告（`level:"warning"`）不导致失败，但应修复。
 可执行程序需要 `fn main(caps: Caps) -> Result<Unit, Err>`（或无参 main）；
@@ -197,8 +211,9 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 | E_SEMA_013 | budget/caps 声明非法 |
 | E_SEMA_014 | 契约表达式不纯（有效应调用或 ?） |
 | W_LINT_001 | 有效应但无契约（警告） |
-| E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时缺失 |
+| E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时（.c 或预编译 .o）缺失 / 系统 crt 对象缺失 |
 | E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
+| E_BUILD_003 | asm 后端 as 组装或 ld 链接失败（诊断含生成 .s 路径） |
 | E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / proc 命令形式非法 / 能力种类不符） |
 | E_IO_002 | 运行时文件打开/写入失败 |
 | E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
@@ -212,7 +227,7 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 | E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
 | E_MAIN_001 | main 返回非 Err 类型的 Err |
 
-## 运行时行为（M3）
+## 运行时行为（M4）
 
 - 能力在启动时按 program 块 caps 构建；每次效应调用运行时复查作用域：
   `net.get` 的 URL host 必须与 `net.allow("host")` 精确一致，否则 Err E_CAP_001（不发请求）。
@@ -233,10 +248,24 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
   16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
 - 内存不回收（arena 式泄漏），长驻程序等后续里程碑再评估。
+- **asm 后端值表示**：所有值统一为运行时装箱模型 `MouVal`（128 字节
+  栈槽，按指针传参）；Int/Float/Bool 算术与比较、短路逻辑、控制流
+  直接汇编（Float 走 xmm 寄存器），复杂操作（容器、Result/Option
+  构造、能力、json）调用运行时 `mou_asm_*` 辅助函数。结构体是
+  按字段序排列的 MouVal 槽数组的堆装箱。求值顺序左到右（C 后端
+  的实参求值顺序由 cc 决定、未规定；写程序不要依赖副作用顺序）。
+- **mem 预算计量两后端可差**：`mem_mb` 计运行时堆分配累计；asm 后端
+  的装箱分配次数/大小与 C 后端不完全相同（如 Result/Option 构造在
+  asm 后端有一次堆装箱），所以恰好卡在边界的程序超限时点可能不同。
+  cpu/net_bytes/@limit 计量两后端一致。
 
-## M3 边界（还没做）
+## M4 边界（还没做）
 
-汇编后端（M4）；模块系统（M5 设计）；无 Int↔Float 转换函数；
+模块系统（M5 设计）；无 Int↔Float 转换函数；asm 后端仅 Linux x86-64，
+运行时仍是 cc 预编译的 bootstrap 对象（生成代码不依赖 cc，运行时
+对象由 `make runtime` 产出一次）；asm 后端栈帧比 C 后端大（每值
+128 字节槽），局部变量很多的函数深递归可能在触到 8192 层深度上限
+前先耗尽系统栈；
 `err(e)` 的成功类型靠上下文匹配；结构体相等对容器字段是字节比较；
 cpu/mem 预算不含子进程（curl/proc 由各自超时/输出上限约束）；
 未声明 budget 字段无上限（写程序时应显式声明）。

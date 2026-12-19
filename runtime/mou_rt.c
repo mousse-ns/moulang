@@ -1,4 +1,4 @@
-/* Moulang runtime implementation (M3). See mou_rt.h.
+/* Moulang runtime implementation (M4). See mou_rt.h.
    Network goes through the system curl binary (fork/exec, no shell),
    after the capability scope (host allowlist) has been checked.
    proc.run fork/execvp's the single command named by its capability. */
@@ -310,13 +310,22 @@ MouVal mou_map_get_val(MouMap m, MouStr key) {
 }
 
 /* ---------- Option / Result ---------- */
-MouOption mou_some(MouVal v) { MouOption o = {1, v}; return o; }
-MouOption mou_none(void) { MouOption o; o.has = 0; o.val = mou_box_unit(0); return o; }
+/* memset first: padding bytes are part of the boxed copy and take part
+   in byte-compare equality, so they must be deterministic zero */
+MouOption mou_some(MouVal v) {
+  MouOption o; memset(&o, 0, sizeof o); o.has = 1; o.val = v; return o;
+}
+MouOption mou_none(void) {
+  MouOption o; memset(&o, 0, sizeof o); o.has = 0; o.val = mou_box_unit(0);
+  return o;
+}
 MouResult mou_result_ok(MouVal v) {
-  MouResult r; r.ok = 1; r.val = v; r.errv = mou_box_unit(0); return r;
+  MouResult r; memset(&r, 0, sizeof r);
+  r.ok = 1; r.val = v; r.errv = mou_box_unit(0); return r;
 }
 MouResult mou_result_err(MouVal errv) {
-  MouResult r; r.ok = 0; r.val = mou_box_unit(0); r.errv = errv; return r;
+  MouResult r; memset(&r, 0, sizeof r);
+  r.ok = 0; r.val = mou_box_unit(0); r.errv = errv; return r;
 }
 MouResult mou_err_result(const char *code, const char *message) {
   MouErr e = {str_from_buf(code), str_from_buf(message)};
@@ -819,4 +828,127 @@ int mou_main_result(MouResult r) {
           "\"fix_hint\":\"\",\"candidates\":[],\"retry\":false}\n", stderr);
   }
   return 1;
+}
+
+/* ---------- asm backend ABI (M4): pointer adapters, see mou_rt.h ---------- */
+static MouVal asm_box_copy(const void *p, size_t n) {
+  return mou_box_ptr(p, n);
+}
+int mou_asm_val_eq_i(MouVal *a, MouVal *b) {
+  MouVal x = *a, y = *b;
+  return mou_val_eq(x, y);
+}
+void mou_asm_list_new(MouVal *out) {
+  MouList xs = mou_list_new();
+  *out = asm_box_copy(&xs, sizeof xs);
+}
+void mou_asm_list_of(MouVal *out, MouVal *elems, int64_t n) {
+  MouList xs = mou_list_new();
+  if (n > 0) {
+    xs.items = mou_alloc(sizeof(MouVal) * (size_t)n);
+    memcpy(xs.items, elems, sizeof(MouVal) * (size_t)n);
+    xs.len = n;
+    xs.cap = n;
+  }
+  *out = asm_box_copy(&xs, sizeof xs);
+}
+void mou_asm_list_get_val(MouVal *out, MouVal *xs, int64_t idx) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_list_get_val(list, idx);
+}
+void mou_asm_list_get(MouVal *out, MouVal *xs, int64_t idx) {
+  MouList list = *(MouList *)xs->ptr;
+  MouOption o = mou_list_get(list, idx);
+  *out = asm_box_copy(&o, sizeof o);
+}
+void mou_asm_map_new(MouVal *out) {
+  MouMap m = mou_map_new();
+  *out = asm_box_copy(&m, sizeof m);
+}
+void mou_asm_map_get_val(MouVal *out, MouVal *m, MouVal *key) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  *out = mou_map_get_val(map, k);
+}
+void mou_asm_map_get(MouVal *out, MouVal *m, MouVal *key) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  MouOption o = mou_map_get(map, k);
+  *out = asm_box_copy(&o, sizeof o);
+}
+void mou_asm_some(MouVal *out, MouVal *v) {
+  MouOption o = mou_some(*v);
+  *out = asm_box_copy(&o, sizeof o);
+}
+void mou_asm_none(MouVal *out) {
+  MouOption o = mou_none();
+  *out = asm_box_copy(&o, sizeof o);
+}
+void mou_asm_result_ok(MouVal *out, MouVal *v) {
+  MouResult r = mou_result_ok(*v);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_result_err(MouVal *out, MouVal *v) {
+  MouResult r = mou_result_err(*v);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_str_concat(MouVal *out, MouVal *a, MouVal *b) {
+  MouStr x = a->s, y = b->s;
+  *out = mou_box_str(mou_str_concat(x, y));
+}
+void mou_asm_cap_net_get(MouVal *out, MouVal *cap, MouVal *url) {
+  MouCap c = cap->cap;
+  MouStr u = url->s;
+  MouResult r = mou_cap_net_get(c, u);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_cap_io_write(MouVal *out, MouVal *cap, MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr t = text->s;
+  MouResult r = mou_cap_io_write(c, t);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_cap_io_read(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  MouResult r = mou_cap_io_read(c);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_cap_args_list(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  MouList xs = mou_cap_args_list(c);
+  *out = asm_box_copy(&xs, sizeof xs);
+}
+void mou_asm_cap_proc_run(MouVal *out, MouVal *cap, MouVal *args) {
+  MouCap c = cap->cap;
+  MouList xs = *(MouList *)args->ptr;
+  MouResult r = mou_cap_proc_run(c, xs);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key) {
+  MouStr b = body->s, k = key->s;
+  MouResult r = mou_json_int(b, k);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_json_str(MouVal *out, MouVal *body, MouVal *key) {
+  MouStr b = body->s, k = key->s;
+  MouResult r = mou_json_str(b, k);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key) {
+  MouStr b = body->s, k = key->s;
+  MouResult r = mou_json_float(b, k);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_json_bool(MouVal *out, MouVal *body, MouVal *key) {
+  MouStr b = body->s, k = key->s;
+  MouResult r = mou_json_bool(b, k);
+  *out = asm_box_copy(&r, sizeof r);
+}
+void mou_asm_deferred_run(int mark, MouVal *result) {
+  MouVal r = *result;
+  mou_deferred_run(mark, r);
+}
+int mou_asm_main_result(MouVal *result) {
+  MouResult r = *(MouResult *)result->ptr;
+  return mou_main_result(r);
 }

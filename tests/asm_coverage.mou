@@ -1,0 +1,115 @@
+program asm_coverage {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    out: io.write("/dev/stdout"),
+    clock: clock.system(),
+    rand: rand.system(),
+    echo: proc.allow("echo"),
+    args: args.system()
+  }
+}
+
+struct Point { x: Int, y: Int }
+struct Segment { a: Point, b: Point, label: Str }
+struct Empty { }
+
+fn fib(n: Int) -> Int
+  requires n >= 0
+  ensures result >= 0
+{
+  if n < 2 { return n } else { return fib(n - 1) + fib(n - 2) }
+}
+
+fn many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+  return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}
+
+fn deferred_ok(x: Int) -> Int {
+  ensure result > x
+  ensure result == x + 1
+  return x + 1
+}
+
+fn lookup(body: Str) -> Result<Int, Err> {
+  return json.int(body, "i")
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write, clock, rand, proc, args]
+  requires true
+{
+  mut log: Str = ""
+  // Int arithmetic / comparison / unary
+  log = log + (17 + 25).str + "," + (17 - 25).str + "," + (6 * 7).str + ","
+  log = log + (17 / 5).str + "," + (17 % 5).str + "," + ((0 - 17) / 5).str + ","
+  log = log + ((0 - 17) % 5).str + "," + (-(3 - 10)).str + "\n"
+  log = log + (3 < 4).str + (4 <= 4).str + (5 > 6).str + (6 >= 6).str
+  log = log + (7 == 7).str + (7 != 7).str + (!true).str + "\n"
+  // short-circuit: right side would divide by zero if evaluated
+  log = log + (false && (1 / 0 == 0)).str + (true || (1 / 0 == 0)).str + "\n"
+  // Float arithmetic / comparison / str, inf and NaN
+  log = log + (1.5 + 2.25).str + "," + (2.5 * 4.0).str + "," + (7.0 / 2.0).str + ","
+  log = log + (-1.5).str + "," + (1.5 < 2.5).str + (2.5 <= 2.5).str + "\n"
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  log = log + inf.str + "," + (nan == nan).str + (nan != nan).str
+  log = log + (nan < 1.0).str + (nan >= 1.0).str + "\n"
+  // Str concat / len / ordering
+  log = log + "ab" + "cd" + "," + "hello".len.str + ","
+  log = log + ("abc" < "abd").str + ("b" > "aa").str + ("x" == "x").str + "\n"
+  // structs: literal, field access, nested, equality, empty
+  let p = Point { x: 3, y: 4 }
+  let seg = Segment { a: p, b: Point { x: 3, y: 4 }, label: "s1" }
+  log = log + seg.a.x.str + seg.b.y.str + seg.label + ","
+  log = log + (p == seg.b).str + (p == Point { x: 3, y: 5 }).str
+  log = log + (seg == Segment { a: p, b: p, label: "s1" }).str
+  log = log + (Empty { } == Empty { }).str + "\n"
+  // List: literal, index, get, len, equality, nested
+  let xs = [10, 20, 30]
+  log = log + xs[0].str + "," + xs[2].str + "," + xs.len.str + ","
+  log = log + (xs.get(1) == some(20)).str + (xs.get(9) == none()).str
+  log = log + (xs == [10, 20, 30]).str + (xs == [10, 20]).str + "\n"
+  let nested = [[1, 2], [3]]
+  log = log + nested[0][1].str + nested[1].len.str + "\n"
+  let strs = ["a", "bb"]
+  log = log + strs[1] + strs.len.str + "\n"
+  // Map: empty, get, len
+  let m: Map<Str, Int> = map.empty()
+  log = log + m.len.str + (m.get("k") == none()).str + "\n"
+  // Option / Result values and equality
+  log = log + (some(p) == some(Point { x: 3, y: 4 })).str
+  log = log + (ok(5) == ok(5)).str + (ok(5) == ok(6)).str + "\n"
+  log = log + lookup("{\"i\": 7}")?.str + "\n"
+  log = log + (json.int("{}", "x") == json.int("{}", "x")).str + "\n"
+  // json all four types
+  let body = "{\"i\": 42, \"s\": \"hi\", \"f\": 2.5, \"b\": true}"
+  log = log + json.int(body, "i")?.str + "," + json.str(body, "s")? + ","
+  log = log + json.float(body, "f")?.str + "," + json.bool(body, "b")?.str + "\n"
+  // control flow: while + if/else + shadowing + mut
+  mut total: Int = 0
+  mut i: Int = 0
+  while i < 5 {
+    total = total + i
+    i = i + 1
+  }
+  if total == 10 {
+    let total = 99
+    log = log + total.str + ","
+  } else {
+    log = log + "bad,"
+  }
+  log = log + total.str + "\n"
+  // recursion, many params (stack args), deferred ensure passing
+  log = log + fib(15).str + "," + many(1, 2, 3, 4, 5, 6, 7, 8).str + ","
+  log = log + deferred_ok(41).str + "\n"
+  // capabilities: clock/rand ranges only (values are nondeterministic),
+  // proc, args
+  log = log + (caps.clock.now() > 0).str
+  let r = caps.rand.int(100)
+  log = log + (r >= 0 && r < 100).str + "\n"
+  let pr = caps.echo.run(["coverage-proc"])?
+  log = log + pr.exit_code.str + "," + pr.stdout
+  log = log + "args=" + caps.args.list().len.str + "\n"
+  caps.out.write(log)?
+  return ok(unit)
+}

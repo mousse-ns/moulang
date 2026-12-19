@@ -1,0 +1,24 @@
+program asm_edge {
+  caps {
+    a: io.write("/dev/stdout"),
+    b: io.write("/dev/stdout"),
+    c: io.write("/dev/stderr")
+  }
+}
+
+fn deferred_loop(n: Int) -> Int {
+  mut i: Int = 0
+  while i < n {
+    ensure result > i
+    i = i + 1
+  }
+  return n
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  caps.a.write((caps.a == caps.b).str + (caps.a == caps.c).str + ",")?
+  caps.a.write(deferred_loop(3).str + "\n")?
+  return ok(unit)
+}
