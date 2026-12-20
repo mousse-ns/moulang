@@ -544,3 +544,25 @@ proc.run poll 空等修复后 mouc build hello 136→30 ms
 375MiB 远输 Python——流式治的是文件驻留，治不了逐行
 捕获分配；该形态 mem_mb 需按累计量声明。next_line 逐行
 装箱约 96B/行（asm），长批处理用 next_lines。
+
+## v1.2.1 复测：PR #1 Tier 1 优化合并后（2026-12-21）
+
+PR #1（NineStars-H，runtime 正则/分配/IO 与 selfhost 编译器
+优化）合并后同机复测。1M 行逐行 re.captures 形态用合成
+数据（200 文件×5000 行，56MB，stream_log 同逻辑，
+3 轮，RSS 为 wait4 ru_maxrss）：
+
+| 形态 | 墙钟 | 峰值 RSS |
+|---|---|---|
+| mou 流式 next_lines+逐行 re.captures（C 后端） | 2.6s | 308MiB |
+| mou 流式同上（asm） | 3.1s | 389MiB |
+| Python 逐行 + re（同数据） | 3.1s | 13MiB |
+
+读法：第 6 轮记的 12.5s/375MiB（asm，67MB 数据）已过时——
+时间上 captures 形态现与 Python 同量级（C 后端略快），
+但内存仍输一个数量级（捕获表逐行分配累计，arena 不
+回收），mem_mb 仍需按累计量声明。自编译（asm 后端编
+selfhost/main.mou）：1.14–1.21s / 272MiB，此前
+1.79s / 432MiB（PR 自述同机口径）；仍高于 256MiB 目标，
+差距收窄。验收：make test 382 PASS、make selfhost
+551 PASS A/B 逐字节一致、CI 绿。

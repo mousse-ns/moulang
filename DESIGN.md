@@ -855,3 +855,23 @@ API 抓取（会话重试/退避/限速/分页，预算与环路保护）、
 字符串插值与 record update 仍缺（行数比压不下
 2× 的主要剩余项）。平台仅 Linux x86-64，ARM64
 未验证不承诺。
+
+## v1.2.1（2026-12-21）：PR #1 合并
+
+NineStars-H 的 PR #1「Tier 1 runtime regex/stdlib/IO and
+selfhost compiler optimizations」审阅通过后合并
+（a790544，保留合并记录）。内容：正则引擎元数据预计算+
+稀疏活跃集+单遍 anchored captures、分配/Str/List/Map/IO
+快路径、selfhost 编译器 Map 化查找与批量 emit；附带
+可移植性与边界修复（去 __builtin_popcount/ctz、JSON 数值
+边界检查、-fwrapv 双后端溢出一致等）。权限面未削弱
+（io containment 等价、无新增能力面），诊断与错误码不变。
+
+合并后复测（BENCH.md「v1.2.1 复测」）：1M 行逐行
+re.captures C 后端 2.6s/308MiB、asm 3.1s/389MiB，
+Python 同数据 3.1s/13MiB——v1.2.0 评估里「逐行
+re.captures 仍输 12.5s」的时间结论过时，现同量级；
+内存仍输（捕获累计分配），该形态 mem_mb 按累计声明
+不变。自编译 1.14–1.21s/272MiB（此前 432MiB），
+256MiB 目标仍未达。验收：make test 382 PASS、
+make selfhost 551 PASS A/B 逐字节一致、CI 绿。

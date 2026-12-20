@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.2.0
+VERSION ?= 1.2.1
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 

@@ -5,6 +5,23 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.2.1 — 2026-12-21（PR #1 Tier 1 性能优化）
+
+合并 NineStars-H 的 PR #1：runtime 正则引擎（元数据预计算、
+稀疏活跃集、单遍 anchored search+captures、缓存）、
+分配/Str/List/Map/IO/标准库快路径、selfhost 编译器
+Map 化查找与批量 emit；附带可移植性/边界修复（去
+__builtin_popcount/ctz、JSON 数值边界检查、-fwrapv
+双后端一致、re 状态泄漏与 gen wrap 修复）。无新语言
+特性、无错误码变化、权限面未削弱。合并后复测：1M 行
+逐行 re.captures C 后端 2.6s/308MiB（v1.2.0 记
+12.5s/375MiB asm 口径，时间现与 Python 同量级，内存
+仍输）；自编译 1.14–1.21s/272MiB（此前 432MiB，
+256MiB 目标仍未达）。验收：make test 382 PASS、
+make selfhost 551 PASS A/B 逐字节一致、CI 绿。
+数据见 BENCH.md「v1.2.1 复测」，评估见 DESIGN.md
+「v1.2.1」。平台仍仅 Linux x86-64。
+
 ## v1.2.0 — 2026-12-20（通用性打磨第 1–8 轮）
 
 v1.0.0 后八轮通用性打磨一次定版：原「未发布 1.1」（第

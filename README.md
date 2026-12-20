@@ -53,15 +53,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.2.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.2.1）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.2.0-linux-x86_64.tar.gz`）：
+`moulang-1.2.1-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.2.0-linux-x86_64/
+moulang-1.2.1-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -77,7 +77,10 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
-v1.2.0（2026-12-20）：v1.0.0 后八轮通用性打磨定版
+v1.2.1（2026-12-21）：合并 PR #1 Tier 1 性能优化
+（runtime 正则/分配/IO + selfhost 编译器），1M 行逐行
+re.captures 时间与 Python 同量级（内存仍输），自编译
+272MiB。v1.2.0（2026-12-20）：v1.0.0 后八轮通用性打磨定版
 （原未发布 1.1 的第 1–5 轮一并并入）。标准库大补
 （re/csv/html/json/time/str/list、hash/enc/glob）、
 io rename/remove/append + 目录递归 walk、net.request
@@ -88,8 +91,8 @@ proc.run_with。场景矩阵复测：原 8 场景对 Python 同输入
 同输出 8/8 逐字一致，行数 533 vs 250（2.13×）；含流式
 场景 9/9，621 vs 300（2.07×）。1M 行日志流式版内存
 2130MiB→12–24MiB、mem_mb 16 通过。还输的如实记着：
-逐行 re.captures 形态 12.5s/375MiB（Python 2.85s/
-13.0MiB）、无生态库、无 REPL、proc 无并行/长驻。
+逐行 re.captures 形态内存 308–389MiB（Python
+13MiB，时间同量级）、无生态库、无 REPL、proc 无并行/长驻。
 验收：make test 382 PASS、make selfhost 551 PASS
 A/B 逐字节一致、CI 绿。平台仅 Linux x86-64（ARM64
 未验证）；兼容承诺见 SPEC_FOR_AI.md。数据与方法见
