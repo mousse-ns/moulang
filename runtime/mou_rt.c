@@ -411,6 +411,10 @@ MouStr mou_int_str(int64_t v) {
   return str_from_buf(buf);
 }
 MouStr mou_float_str(double v) {
+  /* normalize NaN sign: printf %g prints "-nan" for the usual
+     0.0/0.0 result; reports want Python-style "nan"/"inf" */
+  if (isnan(v)) return str_from_buf("nan");
+  if (isinf(v)) return str_from_buf(v < 0 ? "-inf" : "inf");
   char buf[64]; snprintf(buf, sizeof buf, "%g", v);
   return str_from_buf(buf);
 }
@@ -1188,6 +1192,8 @@ int64_t mou_float_to_int(double v) {
 }
 /* fixed-point formatting: digits clamped to [0, 17] */
 MouStr mou_float_format_fixed(double v, int64_t digits) {
+  if (isnan(v)) return str_from_buf("nan");
+  if (isinf(v)) return str_from_buf(v < 0 ? "-inf" : "inf");
   if (digits < 0) digits = 0;
   if (digits > 17) digits = 17;
   char buf[512];
@@ -1888,17 +1894,34 @@ static MouResult net_validate_request(MouStr method, MouList headers) {
   return mou_result_ok(mou_box_unit(0));
 }
 /* resolve a redirect Location against the current URL into buf;
-   returns 1 on success (http/https absolute result) */
+   returns 1 on success (http/https absolute result), 0 when the
+   Location is unresolvable, -1 when it carries a non-http(s)
+   scheme (file:, ftp:, ...) -- that is a scope escape attempt,
+   refused as E_CAP_001 by the caller, never mangled into a
+   relative path on the current host (round-3 probe finding) */
 static int net_resolve_redirect(const char *cur_url, MouStr loc,
                                 char *buf, size_t buf_cap) {
   if (loc.len == 0 || loc.len >= 2048) return 0;
   char locbuf[2048];
   memcpy(locbuf, loc.data, (size_t)loc.len);
   locbuf[loc.len] = 0;
+  for (int64_t i = 0; i < loc.len; i++) {
+    unsigned char c = (unsigned char)locbuf[i];
+    if (c <= ' ' || c == 0x7f) return 0;
+  }
   if (!strncmp(locbuf, "http://", 7) || !strncmp(locbuf, "https://", 8)) {
     if (strlen(locbuf) >= buf_cap) return 0;
     strcpy(buf, locbuf);
     return 1;
+  }
+  /* any other scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":")
+     before any '/', '?' or '#' is a non-http(s) redirect target */
+  if (isalpha((unsigned char)locbuf[0])) {
+    for (int64_t i = 1; i < loc.len; i++) {
+      unsigned char c = (unsigned char)locbuf[i];
+      if (c == ':') return -1;
+      if (!isalnum(c) && c != '+' && c != '-' && c != '.') break;
+    }
   }
   const char *scheme_end = strstr(cur_url, "://");
   if (!scheme_end) return 0;
@@ -2269,13 +2292,28 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
     int is_redirect = resp.status == 301 || resp.status == 302 ||
                       resp.status == 303 || resp.status == 307 ||
                       resp.status == 308;
-    if (!is_redirect || hop == 5)
+    if (!is_redirect)
       return mou_result_ok(mou_box_response(resp));
     MouStr loc = net_header_value(resp.headers, "location");
     if (loc.len == 0)
       return mou_result_ok(mou_box_response(resp));
+    if (hop == 5)
+      return mou_err_result("E_NET_001",
+                            "net.request: too many redirects "
+                            "(more than 5)");
     char next_url[2048];
-    if (!net_resolve_redirect(cur_url, loc, next_url, sizeof next_url))
+    int resolved = net_resolve_redirect(cur_url, loc, next_url,
+                                        sizeof next_url);
+    if (resolved < 0) {
+      char msg[1024];
+      snprintf(msg, sizeof msg,
+               "redirect Location '%.*s' is not an http/https URL; "
+               "refusing to follow it out of net scope '%s'",
+               (int)(loc.len < 200 ? loc.len : 200), loc.data,
+               cap.scope);
+      return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+    }
+    if (!resolved)
       return mou_err_result("E_NET_001",
                             "net.request: unresolvable redirect Location");
     strcpy(cur_url, next_url);
@@ -2468,6 +2506,39 @@ static int outbuf_append(OutBuf *b, const char *data, size_t n) {
   return 1;
 }
 
+/* SIGCHLD self-pipe (round 3): the proc poll loop must wake the
+   moment the child exits, not on a timer slice -- a fixed 50 ms
+   slice cost ~100 ms per proc.run (and per mouc build, which runs
+   as/ld through proc). The handler only writes a byte; it never
+   reaps, so blocking waitpid users (net curl) are unaffected.
+   Installed lazily on first proc.run; exec resets it in children. */
+static int proc_sigchld_pipe[2] = {-1, -1};
+static void proc_sigchld_handler(int sig) {
+  (void)sig;
+  if (proc_sigchld_pipe[1] >= 0) {
+    ssize_t w = write(proc_sigchld_pipe[1], "x", 1);
+    (void)w;
+  }
+}
+static int proc_sigchld_fd(void) {
+  if (proc_sigchld_pipe[0] < 0) {
+    if (pipe2(proc_sigchld_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+      proc_sigchld_pipe[0] = proc_sigchld_pipe[1] = -1;
+      return -1;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = proc_sigchld_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, NULL);
+  }
+  /* drain stale notifications from earlier children */
+  char buf[64];
+  while (read(proc_sigchld_pipe[0], buf, sizeof buf) > 0) { }
+  return proc_sigchld_pipe[0];
+}
+
 MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   const char *lim = effect_charge("proc");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
@@ -2495,6 +2566,7 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   }
   argv[args.len + 1] = NULL;
 
+  int sigchld_fd = proc_sigchld_fd(); /* before fork: no lost wakeup */
   int out_pipe[2], err_pipe[2], exec_pipe[2];
   if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 ||
       pipe2(exec_pipe, O_CLOEXEC) != 0)
@@ -2502,6 +2574,12 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   pid_t pid = fork();
   if (pid < 0) return mou_err_result("E_PROC_001", "fork failed");
   if (pid == 0) {
+    /* stdin is /dev/null, never the parent's stdin: inheriting it
+       would hand the child ambient input authority (a terminal or
+       pipe the capability never declared) and hang batch runs.
+       Feeding data is proc.run_with's explicit stdin argument. */
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0) dup2(devnull, STDIN_FILENO);
     dup2(out_pipe[1], STDOUT_FILENO);
     dup2(err_pipe[1], STDERR_FILENO);
     close(out_pipe[0]); close(out_pipe[1]);
@@ -2530,14 +2608,27 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
       failure_msg = "proc timed out after 120000 ms";
       kill(pid, SIGKILL);
     }
-    struct pollfd pf[3];
+    /* reaped with every pipe at EOF: done -- do not poll once more
+       on all -1 fds (that idle slice was the ~50 ms/call tax) */
+    if (reaped && fds[0] < 0 && fds[1] < 0 && fds[2] < 0) break;
+    struct pollfd pf[4];
     for (int i = 0; i < 3; i++) {
       pf[i].fd = fds[i];
       pf[i].events = POLLIN;
       pf[i].revents = 0;
     }
+    pf[3].fd = reaped ? -1 : sigchld_fd;
+    pf[3].events = POLLIN;
+    pf[3].revents = 0;
+    /* Wake on pipe data, child exit (SIGCHLD self-pipe), or the
+       deadline; the 50 ms cap only bounds deadline-kill latency
+       for a child that closed its stdio and keeps running. */
     int timeout = remain > 50 ? 50 : (remain > 0 ? (int)remain : 0);
-    if (poll(pf, 3, timeout) < 0 && errno != EINTR) break;
+    if (poll(pf, 4, timeout) < 0 && errno != EINTR) break;
+    if (pf[3].revents & POLLIN) {
+      char buf[64];
+      while (read(sigchld_fd, buf, sizeof buf) > 0) { }
+    }
     for (int i = 0; i < 3; i++) {
       if (fds[i] < 0 || !(pf[i].revents & (POLLIN | POLLHUP | POLLERR)))
         continue;
@@ -2732,14 +2823,14 @@ static MouResult json_parse_string_raw(JsonParser *p, MouStr *out) {
   char *buf = mou_alloc(capb);
   for (;;) {
     if (p->pos >= p->body.len)
-      return mou_err_result("E_JSON_002", "json.parse: unterminated string");
+      return mou_err_result("E_JSON_001", "json.parse: unterminated string");
     unsigned char c = (unsigned char)p->body.data[p->pos++];
     if (c == '"') break;
     char tmp[4];
     int tn = 0;
     if (c == '\\') {
       if (p->pos >= p->body.len)
-        return mou_err_result("E_JSON_002", "json.parse: bad escape");
+        return mou_err_result("E_JSON_001", "json.parse: bad escape");
       char e = p->body.data[p->pos++];
       switch (e) {
         case '"': tmp[tn++] = '"'; break;
@@ -2753,7 +2844,7 @@ static MouResult json_parse_string_raw(JsonParser *p, MouStr *out) {
         case 'u': {
           unsigned cp;
           if (!json_hex4(p, &cp))
-            return mou_err_result("E_JSON_002", "json.parse: bad \\u escape");
+            return mou_err_result("E_JSON_001", "json.parse: bad \\u escape");
           if (cp >= 0xD800 && cp <= 0xDBFF) {
             unsigned lo;
             if (p->pos + 2 <= p->body.len &&
@@ -2761,11 +2852,11 @@ static MouResult json_parse_string_raw(JsonParser *p, MouStr *out) {
                 p->body.data[p->pos + 1] == 'u') {
               p->pos += 2;
               if (!json_hex4(p, &lo) || lo < 0xDC00 || lo > 0xDFFF)
-                return mou_err_result("E_JSON_002",
+                return mou_err_result("E_JSON_001",
                                       "json.parse: bad surrogate pair");
               cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
             } else {
-              return mou_err_result("E_JSON_002",
+              return mou_err_result("E_JSON_001",
                                     "json.parse: lone surrogate");
             }
           }
@@ -2786,11 +2877,11 @@ static MouResult json_parse_string_raw(JsonParser *p, MouStr *out) {
           break;
         }
         default:
-          return mou_err_result("E_JSON_002", "json.parse: bad escape");
+          return mou_err_result("E_JSON_001", "json.parse: bad escape");
       }
     } else {
       if (c < 0x20)
-        return mou_err_result("E_JSON_002",
+        return mou_err_result("E_JSON_001",
                               "json.parse: control character in string");
       tmp[tn++] = (char)c;
     }
@@ -2828,7 +2919,7 @@ static MouResult json_parse_number(JsonParser *p) {
       p->pos++; fd++;
     }
     if (fd == 0)
-      return mou_err_result("E_JSON_002", "json.parse: bad number");
+      return mou_err_result("E_JSON_001", "json.parse: bad number");
   }
   if (p->pos < p->body.len &&
       (p->body.data[p->pos] == 'e' || p->body.data[p->pos] == 'E')) {
@@ -2843,10 +2934,10 @@ static MouResult json_parse_number(JsonParser *p) {
       p->pos++; ed++;
     }
     if (ed == 0)
-      return mou_err_result("E_JSON_002", "json.parse: bad number");
+      return mou_err_result("E_JSON_001", "json.parse: bad number");
   }
   if (digits == 0)
-    return mou_err_result("E_JSON_002", "json.parse: bad number");
+    return mou_err_result("E_JSON_001", "json.parse: bad number");
   MouStr text = mou_str_slice(p->body, start, p->pos);
   if (!is_float) {
     MouResult r = mou_str_to_int(text);
@@ -2856,13 +2947,13 @@ static MouResult json_parse_number(JsonParser *p) {
   }
   MouResult r = mou_str_to_float(text);
   if (!r.ok)
-    return mou_err_result("E_JSON_002", "json.parse: number out of range");
+    return mou_err_result("E_JSON_001", "json.parse: number out of range");
   return r;
 }
 static MouResult json_parse_value(JsonParser *p) {
   json_ws(p);
   if (p->pos >= p->body.len)
-    return mou_err_result("E_JSON_002", "json.parse: unexpected end");
+    return mou_err_result("E_JSON_001", "json.parse: unexpected end");
   char c = p->body.data[p->pos];
   if (c == '{' || c == '[') {
     if (++p->depth > 512)
@@ -2890,13 +2981,13 @@ static MouResult json_parse_value(JsonParser *p) {
       if (is_obj) {
         json_ws(p);
         if (p->pos >= p->body.len || p->body.data[p->pos] != '"')
-          return mou_err_result("E_JSON_002",
+          return mou_err_result("E_JSON_001",
                                 "json.parse: object key must be a string");
         MouResult kr = json_parse_string_raw(p, &key);
         if (!kr.ok) return kr;
         json_ws(p);
         if (p->pos >= p->body.len || p->body.data[p->pos] != ':')
-          return mou_err_result("E_JSON_002", "json.parse: expected ':'");
+          return mou_err_result("E_JSON_001", "json.parse: expected ':'");
         p->pos++;
       }
       MouResult vr = json_parse_value(p);
@@ -2944,7 +3035,7 @@ static MouResult json_parse_value(JsonParser *p) {
         p->pos++;
         break;
       }
-      return mou_err_result("E_JSON_002",
+      return mou_err_result("E_JSON_001",
                             is_obj ? "json.parse: expected ',' or '}'"
                                    : "json.parse: expected ',' or ']'");
     }
@@ -2985,7 +3076,7 @@ MouResult mou_json_parse(MouStr body) {
   if (!r.ok) return r;
   json_ws(&p);
   if (p.pos != body.len)
-    return mou_err_result("E_JSON_002",
+    return mou_err_result("E_JSON_001",
                           "json.parse: trailing characters after value");
   return r;
 }
@@ -3817,7 +3908,24 @@ static int re_compile(ReProg *prog, ReAst *a, int next) {
   }
   return -1;
 }
+/* Compiled-pattern cache (round 3): re.* recompiled the pattern on
+   every call, so a per-line re.replace in a batch paid full NFA
+   construction per line (100k calls ~= 0.4 s of pure recompiles in
+   the long-batch probe, plus the cumulative-allocation charge).
+   The cache is a small fixed table keyed by pattern bytes; a
+   cached ReProg is read-only during search. Invalid patterns are
+   not cached. Replacement is round-robin. */
+#define RE_CACHE_SIZE 16
+static struct { char *pat; int64_t len; ReProg prog; } re_cache[RE_CACHE_SIZE];
+static int re_cache_next;
 static MouResult re_build(MouStr pattern, ReProg *prog) {
+  for (int i = 0; i < RE_CACHE_SIZE; i++) {
+    if (re_cache[i].pat && re_cache[i].len == pattern.len &&
+        !memcmp(re_cache[i].pat, pattern.data, (size_t)pattern.len)) {
+      *prog = re_cache[i].prog;
+      return mou_result_ok(mou_box_unit(0));
+    }
+  }
   ReParser p = {pattern, 0, NULL};
   ReAst *ast = re_parse_alt(&p);
   if (!ast || p.pos != pattern.len) {
@@ -3835,6 +3943,15 @@ static MouResult re_build(MouStr pattern, ReProg *prog) {
     return mou_err_result("E_RE_001",
                           "re: pattern expands past 8192 NFA states");
   prog->start = start;
+  {
+    int slot = re_cache_next;
+    re_cache_next = (re_cache_next + 1) % RE_CACHE_SIZE;
+    char *copy = mou_alloc((size_t)pattern.len + 1);
+    memcpy(copy, pattern.data, (size_t)pattern.len);
+    re_cache[slot].pat = copy;
+    re_cache[slot].len = pattern.len;
+    re_cache[slot].prog = *prog;
+  }
   return mou_result_ok(mou_box_unit(0));
 }
 static int re_is_word(int c) {
