@@ -1,0 +1,98 @@
+program m11_net {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
+  caps {
+    net: net.allow("127.0.0.1"),
+    wild: net.allow("*.example.com"),
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, io.read, io.write]
+  requires true
+{
+  mut f = ""
+  // POST with body + Authorization header, response headers visible
+  let echo = caps.net.request("POST", "http://127.0.0.1:18771/echo",
+    "hello-body",
+    ["Authorization: Bearer test-token", "Content-Type: text/plain"])?
+  f = check(f, echo.status == 200, "post-status")
+  f = check(f, str.contains(echo.body, "hello-body"), "post-body")
+  f = check(f, str.contains(echo.body, "Bearer test-token"),
+    "post-auth-header")
+  f = check(f, str.contains(str.lower(echo.headers), "x-echo: yes"),
+    "response-headers")
+  // 302 redirect: followed, method rewritten to GET
+  let redir = caps.net.request("POST",
+    "http://127.0.0.1:18771/redir", "gone", [])?
+  f = check(f, redir.status == 200, "redir-status")
+  f = check(f, str.contains(redir.body, "method=GET"), "redir-get")
+  // 307 redirect: method and body preserved
+  let redir307 = caps.net.request("POST",
+    "http://127.0.0.1:18771/redir307", "kept", [])?
+  f = check(f, str.contains(redir307.body, "method=POST"),
+    "redir307-method")
+  f = check(f, str.contains(redir307.body, "kept"), "redir307-body")
+  // redirect out of scope: refused, not followed
+  let out = caps.net.request("GET",
+    "http://127.0.0.1:18771/redir-out", "", [])
+  f = check(f, option.or(result.error(out),
+    err.make("", "")).code == "E_CAP_001", "redir-out-of-scope")
+  // net.get does not follow redirects (original semantics)
+  let plain = caps.net.get("http://127.0.0.1:18771/redir")?
+  f = check(f, plain.status == 302, "get-no-follow")
+  f = check(f, str.contains(str.lower(plain.headers), "location:"),
+    "get-headers")
+  // header injection and managed headers are refused
+  let inj = caps.net.request("GET", "http://127.0.0.1:18771/echo",
+    "", ["X-Test: a\r\nInjected: b"])
+  f = check(f, !result.is_ok(inj), "header-injection")
+  let host_hdr = caps.net.request("GET",
+    "http://127.0.0.1:18771/echo", "", ["Host: evil.example"])
+  f = check(f, !result.is_ok(host_hdr), "host-header-refused")
+  // userinfo still rejected
+  let ui = caps.net.request("GET",
+    "http://user@127.0.0.1:18771/echo", "", [])
+  f = check(f, option.or(result.error(ui),
+    err.make("", "")).code == "E_CAP_001", "userinfo")
+  // narrow: net wildcard to one host, widening refused
+  f = check(f, result.is_ok(caps.wild.narrow("api.example.com")),
+    "narrow-wild-ok")
+  f = check(f, result.is_ok(caps.wild.narrow("deep.api.example.com")),
+    "narrow-wild-deep")
+  f = check(f, !result.is_ok(caps.wild.narrow("example.com")),
+    "narrow-wild-bare")
+  f = check(f, !result.is_ok(caps.wild.narrow("evil.com")),
+    "narrow-wild-out")
+  f = check(f, !result.is_ok(caps.wild.narrow("api.example.com.evil.com")),
+    "narrow-wild-suffix")
+  f = check(f, result.is_ok(caps.net.narrow("127.0.0.1")),
+    "narrow-exact")
+  f = check(f, !result.is_ok(caps.net.narrow("127.0.0.2")),
+    "narrow-exact-out")
+  // narrow: io dirs to a subdirectory, escape refused
+  caps.out_dir.mkdir("m11sub")?
+  let sub_out = caps.out_dir.narrow("m11sub")?
+  sub_out.write("inside.txt", "in")?
+  f = check(f, caps.inp.read("m11sub/inside.txt")? == "in",
+    "narrow-io-write")
+  let sub_in = caps.inp.narrow("m11sub")?
+  f = check(f, sub_in.read("inside.txt")? == "in", "narrow-io-read")
+  f = check(f, !result.is_ok(sub_in.read("../m11sub/inside.txt")),
+    "narrow-io-confined")
+  f = check(f, !result.is_ok(caps.out_dir.narrow("../outside")),
+    "narrow-io-escape")
+  f = check(f, !result.is_ok(caps.out_dir.narrow("/tmp")),
+    "narrow-io-absolute")
+  sub_out.remove("inside.txt")?
+  caps.out_dir.remove("m11sub")?
+  caps.stdout.write("m11_net failures=[" + f + "]\n")?
+  return ok(unit)
+}

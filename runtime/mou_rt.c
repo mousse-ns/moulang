@@ -593,7 +593,7 @@ MouVal mou_box_procresult(MouProcResult v) {
 MouVal mou_box_json(MouJson v) { return v; }
 
 /* M8 asm struct layout: fields are compact (scalar 8, Str 16,
-   Err 32, Response 24, Cap 16, Json 40, ptr-boxed kinds ptr+size
+   Err 32, Response 32, Cap 16, Json 40, ptr-boxed kinds ptr+size
    16) instead of one MouVal slot per field. The allocation carries
    a descriptor pointer 16 bytes before the field area and the
    MouVal size has the high bit set, so mou_val_eq can compare
@@ -610,7 +610,7 @@ static const int mou_field_tag[] = {
   MOU_TAG_STR /* Bytes */
 };
 static const int mou_field_size[] = {
-  8, 8, 8, 8, 16, 32, 24, 16, 16, 16, 16, 16, 16, 16, 16, 40, 16
+  8, 8, 8, 8, 16, 32, 32, 16, 16, 16, 16, 16, 16, 16, 16, 40, 16
 };
 static MouVal mou_field_val(const char *base, int64_t kind, int64_t off) {
   MouVal v;
@@ -651,7 +651,10 @@ int mou_val_eq(MouVal a, MouVal b) {
       return mou_str_eq(a.err.code, b.err.code) &&
              mou_str_eq(a.err.message, b.err.message);
     case MOU_TAG_RESPONSE:
-      return a.resp.status == b.resp.status && mou_str_eq(a.resp.body, b.resp.body);
+      return a.resp.status == b.resp.status &&
+             mou_str_eq(a.resp.body, b.resp.body) &&
+             !strcmp(a.resp.headers ? a.resp.headers : "",
+                     b.resp.headers ? b.resp.headers : "");
     case MOU_TAG_CAP:
       return !strcmp(a.cap.kind, b.cap.kind) && !strcmp(a.cap.scope, b.cap.scope);
     case MOU_TAG_LIST: {
@@ -1799,31 +1802,165 @@ static int url_parse_host(MouStr url, char *host_out, size_t host_cap,
   host_out[hlen] = 0;
   return 1;
 }
-MouResult mou_cap_net_get(MouCap cap, MouStr url) {
-  const char *lim = effect_charge("net");
-  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
-  if (!cap_kind_ok(cap, "net"))
-    return cap_kind_err(cap, "net");
+
+/* generality round 2 net: request(method, url, body, headers) with
+   POST/PUT/... bodies, request headers, redirect following (max 5)
+   and response headers visible as Response.headers (raw header
+   block text). net.get keeps its original no-redirect semantics.
+   Hardening is unchanged and re-applied on every redirect hop:
+   scheme http/https only, userinfo rejected, host must be inside
+   the declared scope (exact host, or a "*.example.com" wildcard
+   scope matching subdomains only -- never the bare suffix),
+   hostname scopes are DNS-checked against private/reserved ranges
+   and pinned with curl --resolve, --noproxy "*" always. A redirect
+   to a host outside the scope is E_CAP_001 and is not followed.
+   Request headers are validated: "Name: value" lines, no CR/LF/NUL
+   injection, and Host/Content-Length/Transfer-Encoding are refused
+   (they would let a caller lie about the pinned connection).
+   301/302/303 rewrite to GET with no body (except HEAD stays
+   HEAD); 307/308 preserve method and body. net_bytes counts every
+   hop's body; @limit charges once per request call. */
+static int net_host_in_scope(const char *scope, const char *host) {
+  if (!strcmp(scope, host)) return 1;
+  if (scope[0] == '*' && scope[1] == '.' && scope[2]) {
+    const char *suffix = scope + 1; /* ".example.com" */
+    size_t hl = strlen(host), sl = strlen(suffix);
+    if (hl <= sl) return 0;
+    if (strcmp(host + hl - sl, suffix)) return 0;
+    /* subdomain part: nonempty labels, no leading/trailing dot */
+    size_t sub = hl - sl;
+    if (host[0] == '.' || host[sub - 1] == '.') return 0;
+    for (size_t i = 0; i < sub; i++) {
+      unsigned char c = (unsigned char)host[i];
+      if (!isalnum(c) && c != '-' && c != '.') return 0;
+      if (c == '.' && host[i + 1] == '.') return 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+static int net_token_ok(MouStr s, int64_t max_len) {
+  if (s.len == 0 || s.len > max_len) return 0;
+  for (int64_t i = 0; i < s.len; i++) {
+    unsigned char c = (unsigned char)s.data[i];
+    if (!isalnum(c) && !strchr("!#$%&'*+-.^_`|~", c)) return 0;
+  }
+  return 1;
+}
+static MouResult net_validate_request(MouStr method, MouList headers) {
+  if (!net_token_ok(method, 16))
+    return mou_err_result("E_NET_001",
+                          "net.request: invalid HTTP method token");
+  if (headers.len > 64)
+    return mou_err_result("E_NET_001",
+                          "net.request: more than 64 request headers");
+  for (int64_t i = 0; i < headers.len; i++) {
+    MouVal v = headers.items[i];
+    if (v.tag != MOU_TAG_STR)
+      return mou_err_result("E_NET_001",
+                            "net.request: header is not a Str");
+    MouStr h = v.s;
+    int64_t colon = mou_str_find(h, mou_str_lit(":", 1), 0);
+    if (colon <= 0 || h.len > 8192)
+      return mou_err_result(
+          "E_NET_001",
+          "net.request: header must be 'Name: value' (max 8KiB)");
+    MouStr name = mou_str_slice(h, 0, colon);
+    if (!net_token_ok(name, 128))
+      return mou_err_result("E_NET_001",
+                            "net.request: invalid header name");
+    for (int64_t j = 0; j < h.len; j++) {
+      unsigned char c = (unsigned char)h.data[j];
+      if (c == '\r' || c == '\n' || c == 0)
+        return mou_err_result(
+            "E_NET_001",
+            "net.request: header contains CR/LF/NUL (injection)");
+    }
+    MouStr lname = mou_str_lower(name);
+    if (mou_str_eq(lname, mou_str_lit("host", 4)) ||
+        mou_str_eq(lname, mou_str_lit("content-length", 14)) ||
+        mou_str_eq(lname, mou_str_lit("transfer-encoding", 17)))
+      return mou_err_result(
+          "E_NET_001",
+          "net.request: Host/Content-Length/Transfer-Encoding "
+          "headers are managed by the runtime and cannot be set");
+  }
+  return mou_result_ok(mou_box_unit(0));
+}
+/* resolve a redirect Location against the current URL into buf;
+   returns 1 on success (http/https absolute result) */
+static int net_resolve_redirect(const char *cur_url, MouStr loc,
+                                char *buf, size_t buf_cap) {
+  if (loc.len == 0 || loc.len >= 2048) return 0;
+  char locbuf[2048];
+  memcpy(locbuf, loc.data, (size_t)loc.len);
+  locbuf[loc.len] = 0;
+  if (!strncmp(locbuf, "http://", 7) || !strncmp(locbuf, "https://", 8)) {
+    if (strlen(locbuf) >= buf_cap) return 0;
+    strcpy(buf, locbuf);
+    return 1;
+  }
+  const char *scheme_end = strstr(cur_url, "://");
+  if (!scheme_end) return 0;
+  size_t scheme_len = (size_t)(scheme_end - cur_url);
+  const char *auth = scheme_end + 3;
+  const char *path = strchr(auth, '/');
+  size_t auth_len = path ? (size_t)(path - auth) : strlen(auth);
+  if (locbuf[0] == '/' && locbuf[1] == '/') {
+    /* scheme-relative: new authority, scope re-checked by caller */
+    if (scheme_len + 1 + strlen(locbuf) >= buf_cap) return 0;
+    memcpy(buf, cur_url, scheme_len);
+    buf[scheme_len] = ':';
+    strcpy(buf + scheme_len + 1, locbuf);
+    return 1;
+  }
+  if (locbuf[0] == '/') {
+    if (scheme_len + 3 + auth_len + strlen(locbuf) >= buf_cap) return 0;
+    memcpy(buf, cur_url, scheme_len + 3 + auth_len);
+    strcpy(buf + scheme_len + 3 + auth_len, locbuf);
+    return 1;
+  }
+  /* relative to the current path's directory */
+  const char *last_slash = path ? strrchr(path, '/') : NULL;
+  size_t dir_len = last_slash ? (size_t)(last_slash - cur_url) + 1
+                              : strlen(cur_url) + 1;
+  if (dir_len + strlen(locbuf) >= buf_cap) return 0;
+  if (last_slash) {
+    memcpy(buf, cur_url, dir_len);
+    strcpy(buf + dir_len, locbuf);
+  } else {
+    size_t cl = strlen(cur_url);
+    if (cl + 1 + strlen(locbuf) >= buf_cap) return 0;
+    memcpy(buf, cur_url, cl);
+    buf[cl] = '/';
+    strcpy(buf + cl + 1, locbuf);
+  }
+  return 1;
+}
+/* one HTTP exchange; fills resp (body/status/headers). Scope, DNS
+   and budget checks happen here, per hop. */
+static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
+                              MouStr body, MouList headers,
+                              MouResponse *resp) {
+  MouStr url_str = {url, (int64_t)strlen(url)};
   char host[512];
   int port = 80, is_https = 0;
-  if (!url_parse_host(url, host, sizeof host, &port, &is_https)) {
+  if (!url_parse_host(url_str, host, sizeof host, &port, &is_https)) {
     char msg[1024];
     snprintf(msg, sizeof msg,
-             "url '%.*s' is not an allowed http/https URL for net "
+             "url '%s' is not an allowed http/https URL for net "
              "scope '%s' (scheme, userinfo, host or port invalid)",
-             (int)(url.len < 200 ? url.len : 200), url.data, cap.scope);
+             url, cap.scope);
     return mou_err_result_expected("E_CAP_001", msg, cap.scope);
   }
-  if (strcmp(host, cap.scope)) {
+  if (!net_host_in_scope(cap.scope, host)) {
     char msg[1024];
     snprintf(msg, sizeof msg,
              "host '%s' is not in capability scope '%s' "
-             "(attempted url '%.*s')",
-             host, cap.scope,
-             (int)(url.len < 200 ? url.len : 200), url.data);
+             "(attempted url '%s')",
+             host, cap.scope, url);
     return mou_err_result_expected("E_CAP_001", msg, cap.scope);
   }
-  /* DNS-rebinding check + pin (hostname scopes only) */
   char resolve_arg[1024];
   resolve_arg[0] = 0;
   unsigned char ipbuf[16];
@@ -1877,107 +2014,387 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
       snprintf(resolve_arg, sizeof resolve_arg, "%s:%d:%s",
                host, port, pinned);
   }
-  char urlbuf[2048];
-  memcpy(urlbuf, url.data, (size_t)url.len); urlbuf[url.len] = 0;
-  int pipefd[2];
-  if (pipe(pipefd) != 0) return mou_err_result("E_NET_001", "pipe failed");
+  /* build curl argv: headers as -H args (validated, no shell),
+     body on stdin via --data-binary @- */
+  char method_buf[32];
+  snprintf(method_buf, sizeof method_buf, "%.*s", (int)method.len,
+           method.data);
+  int is_head = !strcmp(method_buf, "HEAD");
+  char *header_args[64];
+  for (int64_t i = 0; i < headers.len; i++) {
+    MouStr h = headers.items[i].s;
+    header_args[i] = mou_alloc((size_t)h.len + 1);
+    memcpy(header_args[i], h.data, (size_t)h.len);
+  }
+  signal(SIGPIPE, SIG_IGN); /* body write to a closed pipe is EPIPE */
+  int out_pipe[2], in_pipe[2];
+  if (pipe(out_pipe) != 0 || pipe(in_pipe) != 0)
+    return mou_err_result("E_NET_001", "pipe failed");
   pid_t pid = fork();
   if (pid < 0) return mou_err_result("E_NET_001", "fork failed");
   if (pid == 0) {
-    dup2(pipefd[1], STDOUT_FILENO);
+    dup2(in_pipe[0], STDIN_FILENO);
+    dup2(out_pipe[1], STDOUT_FILENO);
     int devnull = open("/dev/null", O_WRONLY);
     if (devnull >= 0) dup2(devnull, STDERR_FILENO);
-    close(pipefd[0]); close(pipefd[1]);
-    char *curl_argv[] = {
-      "curl", "-q", "-sS", "--max-time", "10",
-      "--proto", "=http,https", "--proto-redir", "=http,https",
-      "--noproxy", "*",
-      resolve_arg[0] ? "--resolve" : "-w",
-      resolve_arg[0] ? resolve_arg : "\n%{http_code}",
-      resolve_arg[0] ? "-w" : "--",
-      resolve_arg[0] ? "\n%{http_code}" : urlbuf,
-      resolve_arg[0] ? "--" : NULL,
-      resolve_arg[0] ? urlbuf : NULL,
-      NULL
-    };
-    execvp("curl", curl_argv);
+    close(out_pipe[0]); close(out_pipe[1]);
+    close(in_pipe[0]); close(in_pipe[1]);
+    char *argv[160];
+    int ai = 0;
+    argv[ai++] = "curl";
+    argv[ai++] = "-q";
+    argv[ai++] = "-sS";
+    argv[ai++] = "--max-time";
+    argv[ai++] = "10";
+    argv[ai++] = "--proto";
+    argv[ai++] = "=http,https";
+    argv[ai++] = "--proto-redir";
+    argv[ai++] = "=http,https";
+    argv[ai++] = "--noproxy";
+    argv[ai++] = "*";
+    if (!is_head) {
+      argv[ai++] = "-D";
+      argv[ai++] = "-";
+    }
+    argv[ai++] = "-H";
+    argv[ai++] = "Expect:";
+    if (resolve_arg[0]) {
+      argv[ai++] = "--resolve";
+      argv[ai++] = resolve_arg;
+    }
+    for (int64_t i = 0; i < headers.len; i++) {
+      argv[ai++] = "-H";
+      argv[ai++] = header_args[i];
+    }
+    if (is_head) {
+      argv[ai++] = "--head";
+    } else {
+      argv[ai++] = "--request";
+      argv[ai++] = method_buf;
+      if (body.len > 0 || strcmp(method_buf, "GET")) {
+        argv[ai++] = "--data-binary";
+        argv[ai++] = "@-";
+      }
+    }
+    argv[ai++] = "--";
+    argv[ai++] = (char *)url;
+    argv[ai] = NULL;
+    execvp("curl", argv);
     _exit(127);
   }
-  close(pipefd[1]);
+  close(out_pipe[1]);
+  close(in_pipe[0]);
+  /* interleave body write and response read with poll so a large
+     body cannot deadlock against a large response */
   size_t capb = 16384, len = 0;
   char *buf = mou_alloc(capb);
-  for (;;) {
-    if (len + 4096 + 1 > capb) {
-      size_t oldcap = capb;
-      capb *= 2;
-      char *nb = mou_alloc(capb);
-      memcpy(nb, buf, len);
-      mou_scratch_free(buf, oldcap);
-      buf = nb;
+  int64_t body_sent = 0;
+  int write_open = 1, read_open = 1;
+  if (is_head || (body.len == 0 && !strcmp(method_buf, "GET"))) {
+    close(in_pipe[1]);
+    write_open = 0;
+  }
+  fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+  fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
+  int budget_blown = 0;
+  while (read_open || write_open) {
+    struct pollfd pf[2];
+    pf[0].fd = read_open ? out_pipe[0] : -1;
+    pf[0].events = POLLIN;
+    pf[0].revents = 0;
+    pf[1].fd = write_open ? in_pipe[1] : -1;
+    pf[1].events = POLLOUT;
+    pf[1].revents = 0;
+    if (poll(pf, 2, 1000) < 0 && errno != EINTR) break;
+    if (write_open && (pf[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
+      ssize_t put = write(in_pipe[1], body.data + body_sent,
+                          (size_t)(body.len - body_sent));
+      if (put > 0) body_sent += put;
+      if (put < 0 && errno != EAGAIN && errno != EINTR) {
+        close(in_pipe[1]);
+        write_open = 0;
+      } else if (body_sent >= body.len) {
+        close(in_pipe[1]);
+        write_open = 0;
+      }
     }
-    ssize_t got = read(pipefd[0], buf + len, 4096);
-    if (got <= 0) break;
-    len += (size_t)got;
-    mou_budget_checkpoint();
-    /* bound the download itself: body is len minus curl's status line
-       (at most 32 bytes), so past limit+32 the budget is certainly blown */
-    if (mou_budget.net_bytes_limit >= 0 &&
-        mou_budget.net_bytes_used + (int64_t)len >
-          mou_budget.net_bytes_limit + 32) {
-      kill(pid, SIGKILL);
-      close(pipefd[0]);
-      int st = 0;
-      waitpid(pid, &st, 0);
-      char msg[256];
-      snprintf(msg, sizeof msg,
-               "net budget exceeded: net_bytes limit %lld, used %lld",
-               (long long)mou_budget.net_bytes_limit,
-               (long long)(mou_budget.net_bytes_used + (int64_t)len));
-      char exp[64];
-      snprintf(exp, sizeof exp, "net_bytes <= %lld",
-               (long long)mou_budget.net_bytes_limit);
-      return mou_err_result_expected("E_BUDGET", msg, exp);
+    if (read_open && (pf[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+      if (len + 4096 + 1 > capb) {
+        size_t oldcap = capb;
+        capb *= 2;
+        char *nb = mou_alloc(capb);
+        memcpy(nb, buf, len);
+        mou_scratch_free(buf, oldcap);
+        buf = nb;
+      }
+      ssize_t got = read(out_pipe[0], buf + len, 4096);
+      if (got > 0) {
+        len += (size_t)got;
+        mou_budget_checkpoint();
+        /* headers ride in the same stream; allow 64KiB of slack
+           before the body certainly exceeds the budget */
+        if (mou_budget.net_bytes_limit >= 0 &&
+            mou_budget.net_bytes_used + (int64_t)len >
+              mou_budget.net_bytes_limit + 65536) {
+          budget_blown = 1;
+          kill(pid, SIGKILL);
+          break;
+        }
+      } else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
+        read_open = 0;
+      }
     }
   }
-  close(pipefd[0]);
+  if (write_open) close(in_pipe[1]);
+  close(out_pipe[0]);
   int status = 0;
   waitpid(pid, &status, 0);
   buf[len] = 0;
+  if (budget_blown) {
+    char msg[256], exp[64];
+    snprintf(msg, sizeof msg,
+             "net budget exceeded: net_bytes limit %lld, used %lld",
+             (long long)mou_budget.net_bytes_limit,
+             (long long)(mou_budget.net_bytes_used + (int64_t)len));
+    snprintf(exp, sizeof exp, "net_bytes <= %lld",
+             (long long)mou_budget.net_bytes_limit);
+    return mou_err_result_expected("E_BUDGET", msg, exp);
+  }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     char msg[256];
     snprintf(msg, sizeof msg, "curl failed (exit %d); is curl installed?",
              WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return mou_err_result("E_NET_001", msg);
   }
-  /* last line is the http status code appended by -w */
+  /* split header block(s) from body: -D - emits one block per
+     response, 1xx blocks precede the final one */
+  size_t pos = 0;
   int64_t http_status = 0;
-  size_t body_len = len;
-  if (len > 0) {
-    size_t i = len;
-    while (i > 0 && buf[i - 1] != '\n') i--;
-    if (i > 0) {
-      http_status = strtoll(buf + i, NULL, 10);
-      body_len = i - 1;
+  size_t hdr_start = 0, hdr_end = 0;
+  for (;;) {
+    size_t block_end = pos;
+    int found = 0;
+    while (block_end + 1 < len) {
+      if (buf[block_end] == '\n' &&
+          (buf[block_end + 1] == '\n' ||
+           (buf[block_end + 1] == '\r' && block_end + 2 < len &&
+            buf[block_end + 2] == '\n'))) {
+        found = 1;
+        break;
+      }
+      block_end++;
     }
+    if (!found)
+      return mou_err_result("E_NET_001",
+                            "malformed HTTP response (no header block)");
+    /* status line: HTTP/x.y NNN ... */
+    const char *sp = strchr(buf + pos, ' ');
+    http_status = sp ? strtoll(sp + 1, NULL, 10) : 0;
+    hdr_start = pos;
+    hdr_end = block_end;
+    size_t next = block_end + (buf[block_end + 1] == '\r' ? 3 : 2);
+    if (http_status >= 100 && http_status < 200 && http_status != 101) {
+      pos = next;
+      continue;
+    }
+    pos = next;
+    break;
   }
+  size_t body_len = len - pos;
   mou_budget.net_bytes_used += (int64_t)body_len;
   if (mou_budget.net_bytes_limit >= 0 &&
       mou_budget.net_bytes_used > mou_budget.net_bytes_limit) {
-    char msg[256];
+    char msg[256], exp[64];
     snprintf(msg, sizeof msg,
              "net budget exceeded: net_bytes limit %lld, used %lld",
              (long long)mou_budget.net_bytes_limit,
              (long long)mou_budget.net_bytes_used);
-    char exp[64];
     snprintf(exp, sizeof exp, "net_bytes <= %lld",
              (long long)mou_budget.net_bytes_limit);
-    return mou_err_result_expected("E_BUDGET", msg, exp); /* body discarded, not truncated */
+    return mou_err_result_expected("E_BUDGET", msg, exp);
   }
+  char *headers_copy = mou_alloc(hdr_end - hdr_start + 1);
+  memcpy(headers_copy, buf + hdr_start, hdr_end - hdr_start);
+  resp->body.data = buf + pos;
+  resp->body.len = (int64_t)body_len;
+  resp->status = http_status;
+  resp->headers = headers_copy;
+  return mou_result_ok(mou_box_unit(0));
+}
+static MouStr net_header_value(const char *headers, const char *name) {
+  size_t name_len = strlen(name);
+  const char *p = headers;
+  while (*p) {
+    const char *eol = strchr(p, '\n');
+    size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+    if (line_len > name_len && p[name_len] == ':' &&
+        !strncasecmp(p, name, name_len)) {
+      const char *v = p + name_len + 1;
+      size_t vlen = line_len - name_len - 1;
+      while (vlen && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+      while (vlen && (v[vlen - 1] == '\r' || v[vlen - 1] == ' ' ||
+                      v[vlen - 1] == '\t'))
+        vlen--;
+      MouStr r = {v, (int64_t)vlen};
+      return r;
+    }
+    if (!eol) break;
+    p = eol + 1;
+  }
+  MouStr empty = {"", 0};
+  return empty;
+}
+MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
+                              MouStr body, MouList headers) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "net"))
+    return cap_kind_err(cap, "net");
+  MouResult valid = net_validate_request(method, headers);
+  if (!valid.ok) return valid;
+  if (url.len >= 2048)
+    return mou_err_result_expected(
+        "E_CAP_001", "url too long for net scope", cap.scope);
+  char cur_url[2048];
+  memcpy(cur_url, url.data, (size_t)url.len);
+  cur_url[url.len] = 0;
+  MouStr cur_method = method;
+  MouStr cur_body = body;
+  for (int hop = 0; hop <= 5; hop++) {
+    MouResponse resp;
+    memset(&resp, 0, sizeof resp);
+    MouResult r = net_exchange(cap, cur_method, cur_url, cur_body,
+                               headers, &resp);
+    if (!r.ok) return r;
+    int is_redirect = resp.status == 301 || resp.status == 302 ||
+                      resp.status == 303 || resp.status == 307 ||
+                      resp.status == 308;
+    if (!is_redirect || hop == 5)
+      return mou_result_ok(mou_box_response(resp));
+    MouStr loc = net_header_value(resp.headers, "location");
+    if (loc.len == 0)
+      return mou_result_ok(mou_box_response(resp));
+    char next_url[2048];
+    if (!net_resolve_redirect(cur_url, loc, next_url, sizeof next_url))
+      return mou_err_result("E_NET_001",
+                            "net.request: unresolvable redirect Location");
+    strcpy(cur_url, next_url);
+    if (resp.status == 301 || resp.status == 302 ||
+        resp.status == 303) {
+      if (!(cur_method.len == 4 && !memcmp(cur_method.data, "HEAD", 4))) {
+        cur_method = mou_str_lit("GET", 3);
+        cur_body = mou_str_lit("", 0);
+      }
+    }
+  }
+  return mou_err_result("E_NET_001", "net.request: too many redirects");
+}
+MouResult mou_cap_net_get(MouCap cap, MouStr url) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "net"))
+    return cap_kind_err(cap, "net");
+  if (url.len >= 2048)
+    return mou_err_result_expected(
+        "E_CAP_001", "url too long for net scope", cap.scope);
+  char urlbuf[2048];
+  memcpy(urlbuf, url.data, (size_t)url.len);
+  urlbuf[url.len] = 0;
   MouResponse resp;
-  resp.body.data = buf;
-  resp.body.len = (int64_t)body_len;
-  resp.status = http_status;
+  memset(&resp, 0, sizeof resp);
+  MouResult r = net_exchange(cap, mou_str_lit("GET", 3), urlbuf,
+                             mou_str_lit("", 0), mou_list_new(), &resp);
+  if (!r.ok) return r;
   return mou_result_ok(mou_box_response(resp));
+}
+
+/* generality round 2: capability narrowing. A declared scope is
+   the audit ceiling; narrow(value) -- typically fed from args/env --
+   returns a capability confined to a sub-scope, or E_CAP_001 if
+   the value would widen it. The narrowed scope is computed by the
+   runtime (normalized join for io dirs, validated host for net),
+   never the raw caller string, and every later operation still
+   re-checks containment against the narrowed scope. Narrowing
+   charges the capability's effect like any other operation.
+   io dirs narrow to a subdirectory ("." keeps the scope);
+   net narrows an exact or "*.example.com" wildcard scope to one
+   host inside it; single-file io and proc scopes have no
+   substructure, so only the identical value narrows. */
+static MouResult narrow_err(MouCap cap, MouStr value) {
+  char msg[1024];
+  snprintf(msg, sizeof msg,
+           "cannot narrow %s scope '%s' to '%.*s': not inside the "
+           "declared scope (narrowing can only shrink a capability)",
+           cap.kind, cap.scope,
+           (int)(value.len < 200 ? value.len : 200), value.data);
+  return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+}
+MouResult mou_cap_narrow(MouCap cap, MouStr value) {
+  const char *effect = NULL;
+  if (!strcmp(cap.kind, "net")) effect = "net";
+  else if (!strcmp(cap.kind, "io.read") ||
+           !strcmp(cap.kind, "io.read_dir")) effect = "io.read";
+  else if (!strcmp(cap.kind, "io.write") ||
+           !strcmp(cap.kind, "io.write_dir")) effect = "io.write";
+  else if (!strcmp(cap.kind, "proc")) effect = "proc";
+  if (!effect) {
+    char msg[512];
+    snprintf(msg, sizeof msg,
+             "capability kind '%s' has no scope to narrow", cap.kind);
+    return mou_err_result_expected("E_CAP_001", msg,
+                                   cap.scope ? cap.scope : "");
+  }
+  const char *lim = effect_charge(effect);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!strcmp(cap.kind, "io.read_dir") ||
+      !strcmp(cap.kind, "io.write_dir")) {
+    if (value.len == 1 && value.data[0] == '.')
+      return mou_result_ok(mou_box_cap(cap));
+    int for_write = !strcmp(cap.kind, "io.write_dir");
+    char *joined = io_dir_join(cap.scope, value, for_write);
+    if (!joined) return narrow_err(cap, value);
+    /* a symlinked subdirectory must not smuggle the narrowed scope
+       outside the declared one (write joins only check parents) */
+    char scope_real[PATH_MAX], joined_real[PATH_MAX];
+    if (realpath(cap.scope, scope_real) &&
+        realpath(joined, joined_real)) {
+      size_t dl = strlen(scope_real);
+      int inside = !strcmp(joined_real, scope_real) ||
+        (strncmp(joined_real, scope_real, dl) == 0 &&
+         (dl == 1 || joined_real[dl] == '/'));
+      if (!inside) return narrow_err(cap, value);
+    }
+    MouCap narrowed = {cap.kind, joined};
+    return mou_result_ok(mou_box_cap(narrowed));
+  }
+  if (!strcmp(cap.kind, "net")) {
+    if (value.len == 0 || value.len >= 512) return narrow_err(cap, value);
+    char host[512];
+    memcpy(host, value.data, (size_t)value.len);
+    host[value.len] = 0;
+    for (int64_t i = 0; i < value.len; i++) {
+      unsigned char c = (unsigned char)host[i];
+      if (!isalnum(c) && c != '-' && c != '.' && c != ':' &&
+          c != '[' && c != ']')
+        return narrow_err(cap, value);
+    }
+    if (!net_host_in_scope(cap.scope, host))
+      return narrow_err(cap, value);
+    char *copy = mou_alloc((size_t)value.len + 1);
+    memcpy(copy, host, (size_t)value.len + 1);
+    MouCap narrowed = {cap.kind, copy};
+    return mou_result_ok(mou_box_cap(narrowed));
+  }
+  /* io.read / io.write / proc: identical value only */
+  if ((int64_t)strlen(cap.scope) != value.len ||
+      memcmp(cap.scope, value.data, (size_t)value.len))
+    return narrow_err(cap, value);
+  return mou_result_ok(mou_box_cap(cap));
+}
+MouStr mou_str_from_cstr(const char *s) {
+  if (!s) return mou_str_lit("", 0);
+  MouStr r = {s, (int64_t)strlen(s)};
+  return r;
 }
 
 /* ---------- args capability ---------- */
@@ -4135,6 +4552,20 @@ void mou_asm_cap_io_read_dir_stat_mtime(MouVal *out, MouVal *cap,
   MouCap c = cap->cap;
   MouStr p = path->s;
   *out = mou_box_result(mou_cap_io_read_dir_stat_mtime(c, p));
+}
+
+void mou_asm_cap_net_request(MouVal *out, MouVal *cap, MouVal *method,
+                             MouVal *url, MouVal *body,
+                             MouVal *headers) {
+  MouCap c = cap->cap;
+  MouStr m = method->s, u = url->s, b = body->s;
+  MouList h = *(MouList *)headers->ptr;
+  *out = mou_box_result(mou_cap_net_request(c, m, u, b, h));
+}
+void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value) {
+  MouCap c = cap->cap;
+  MouStr v = value->s;
+  *out = mou_box_result(mou_cap_narrow(c, v));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

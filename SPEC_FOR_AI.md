@@ -103,7 +103,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   必须一致（E_SEMA_009）。`args` 独立于 `proc`：读命令行参数不等于能起进程，
   最小权限分开授权。
 - **效应覆盖**：调用方效应集必须覆盖被调用方；直接用能力方法也一样
-  （`Net.get` 需 `net`，`IoWrite.write`/`IoWriteDir.write` 需 `io.write`，
+  （`Net.get`/`Net.request` 需 `net`，`*.narrow` 需该能力自身效应，`IoWrite.write`/`IoWriteDir.write` 需 `io.write`，
   `IoRead.read`/`IoReadDir.read`/`IoReadDir.list_dir` 需 `io.read`，
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
   `Args.list` 需 `args`，`Sys.*` 需 `sys`，
@@ -145,7 +145,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`、`Json`（M8：json.parse 的树值，见内置模块）。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
 `Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Clock/Rand/Proc/Args/Sys`、
 `Caps`（caps 集合，须先在 program 块声明 caps）、`Err`（`.code: Str`、`.message: Str`）、
-`Response`（`.body: Str`、`.status: Int`）、
+`Response`（`.body: Str`、`.status: Int`、`.headers: Str` 原始响应头块）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
 
 **无隐式转换。** 正例 `"price=" + price.str`；反例 `"price=" + price`（E_SEMA_002）。
@@ -295,7 +295,14 @@ total = total + 1  // 只有 mut 可赋值
     长扫描有 cpu 预算检查点。
   - 相等是深的：`[1,2]==[1,2]`、`some(p)==some(p)`、Map 与插入序无关地相等、
     结构体按字段递归相等（M5 前容器相等是表头字节比较，恒假，属 bug 已修）。
-- 能力方法：`net.get(url: Str)`→`Result<Response, Err>`；
+- 能力方法：`net.get(url: Str)`→`Result<Response, Err>`（不跟随重定向）；
+  `net.request(method: Str, url: Str, body: Str, headers: List<Str>)`→
+  `Result<Response, Err>`（第 2 轮：任意 method/body、请求头
+  `"Name: value"` 列表、跟随至多 5 次重定向、响应头在
+  `resp.headers`；语义与硬化见运行时行为）；
+  能力收窄（第 2 轮）：`cap.narrow(value: Str)`→`Result<同能力, Err>`
+  （Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Proc；只能收窄不能
+  放宽，见运行时行为）；
   `out.write(s: Str)`→`Result<Unit, Err>`；`inp.read()`→`Result<Str, Err>`；
   目录作用域：`dir_out.write(rel_path: Str, s: Str)`→`Result<Unit, Err>`、
   `dir_in.read(rel_path: Str)`→`Result<Str, Err>`（作用域规则见运行时行为）；
@@ -437,8 +444,27 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 ## 运行时行为（M5，M8 更新）
 
 - 能力在启动时按 program 块 caps 构建；每次效应调用运行时复查作用域：
-  `net.get` 的 URL host 必须与 `net.allow("host")` 精确一致，否则 Err E_CAP_001（不发请求）。
-  网络经系统 curl 子进程（无 shell），10 秒超时、不跟随重定向；curl 缺失返回 E_NET_001。
+  `net.get`/`net.request` 的 URL host 必须在 `net.allow("host")` 作用域内
+  （精确 host，或 `"*.example.com"` 通配作用域匹配子域、不含裸后缀），
+  否则 Err E_CAP_001（不发请求）。
+  网络经系统 curl 子进程（无 shell），10 秒超时；`net.get` 不跟随重定向，
+  `net.request` 跟随至多 5 次（301/302/303 改 GET 弃 body、HEAD 除外，
+  307/308 保 method/body；相对 Location 按当前 URL 解析），**每一跳都
+  重新复查** scheme/userinfo/host 作用域与 DNS 私网防护，跳出作用域的
+  重定向 Err E_CAP_001 不跟随。请求头逐条校验（`Name: value`、无
+  CR/LF/NUL 注入、至多 64 条；`Host`/`Content-Length`/
+  `Transfer-Encoding` 由运行时管理、禁止设置，违例 E_NET_001）；
+  body 经 stdin 喂 curl（字节透明）。`net_bytes` 计每一跳 body，
+  `@limit` 每次 request 计一次。curl 缺失返回 E_NET_001。
+- **能力收窄 `narrow`（第 2 轮）**：声明作用域是审计上限，运行时值
+  （args/env）只能把它收窄：io 目录收窄到子目录（`"."` 不变；
+  收窄作用域由运行时规范化 join 计算、非原始字符串，符号链接
+  子目录指向作用域外同样拒绝），net 收窄到作用域内单个 host
+  （精确或通配作用域），单文件 io/proc 无子结构、只有等值可收窄。
+  放宽一律 Err E_CAP_001（`expected` 为声明作用域）；收窄后每次
+  操作仍对收窄作用域逐次复查。通用工具形态：声明
+  `io.read_dir(".")`/`net.allow("*.example.com")` 为上限，
+  启动时 `narrow(args[0])` 锁到本次目标。
   DNS rebinding 防护（M8）：scope 是 IP 字面量（含私网/回环）视为显式声明，
   允许直连（本地测试用 `127.0.0.1`）；scope 是 hostname 时运行时先解析，
   任一解析地址落入私网/回环/link-local/CGNAT/保留/多播/文档段

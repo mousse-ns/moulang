@@ -14,7 +14,11 @@
 
 typedef struct { const char *data; int64_t len; } MouStr;
 typedef struct { MouStr code; MouStr message; } MouErr;
-typedef struct { MouStr body; int64_t status; } MouResponse;
+/* headers is a NUL-terminated raw header block (status line +
+   header lines, no trailing blank line); packed as a pointer so
+   MouResponse stays 32 bytes inside the MouVal union */
+typedef struct { MouStr body; int64_t status; const char *headers; }
+  MouResponse;
 typedef struct { int64_t exit_code; MouStr stdout; MouStr stderr; } MouProcResult;
 typedef struct { const char *kind; const char *scope; } MouCap;
 
@@ -200,6 +204,15 @@ int64_t mou_imod(int64_t a, int64_t b);
 
 /* capabilities */
 MouResult mou_cap_net_get(MouCap cap, MouStr url);
+/* generality round 2: full request (method/body/headers, redirects
+   followed with per-hop scope+DNS re-checks, response headers in
+   Response.headers); net.get keeps no-redirect semantics.
+   mou_cap_narrow confines a capability to a sub-scope computed by
+   the runtime (args/env-fed values can only shrink a scope). */
+MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
+                              MouStr body, MouList headers);
+MouResult mou_cap_narrow(MouCap cap, MouStr value);
+MouStr mou_str_from_cstr(const char *s);
 MouResult mou_cap_io_write(MouCap cap, MouStr text);
 MouResult mou_cap_io_read(MouCap cap);
 /* M5 directory-scoped io: scope is a directory, the argument is a
@@ -433,5 +446,9 @@ void mou_asm_cap_io_read_dir_stat_size(MouVal *out, MouVal *cap,
                                        MouVal *path);
 void mou_asm_cap_io_read_dir_stat_mtime(MouVal *out, MouVal *cap,
                                         MouVal *path);
+void mou_asm_cap_net_request(MouVal *out, MouVal *cap, MouVal *method,
+                             MouVal *url, MouVal *body,
+                             MouVal *headers);
+void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

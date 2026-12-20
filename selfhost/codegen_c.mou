@@ -369,7 +369,11 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
     mut helper = ""
     mut helper_args = 0
     if bkind == 11 && bname == "Net" {
-      helper = "mou_cap_net_get" helper_args = 1
+      if m == "request" {
+        helper = "mou_cap_net_request" helper_args = 4
+      } else {
+        helper = "mou_cap_net_get" helper_args = 1
+      }
     }
     if bkind == 11 && bname == "IoWrite" {
       if m == "append" {
@@ -438,6 +442,12 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
     }
     if bkind == 8 {
       helper = "mou_map_get" helper_args = 1
+    }
+    if bkind == 11 && m == "narrow" &&
+       (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
+        bname == "IoReadDir" || bname == "IoWriteDir" ||
+        bname == "Proc") {
+      helper = "mou_cap_narrow" helper_args = 1
     }
     if helper.len > 0 {
       mut cur = cg_emit(cs, helper + "(")
@@ -589,6 +599,11 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     }
     mut cur = cg_emit(cs, "(")
     cur = cg_expr(ctx, cur, base)
+    if bkind == 11 && bname == "Response" && n.text == "headers" {
+      mut cur2 = cg_emit(cs, "mou_str_from_cstr((")
+      cur2 = cg_expr(ctx, cur2, base)
+      return cg_emit(cur2, ").headers)")
+    }
     if bkind == 11 && (bname == "Response" || bname == "ProcResult" ||
        bname == "Err") {
       return cg_emit(cur, ")." + n.text)

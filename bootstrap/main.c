@@ -1004,7 +1004,9 @@ static Type *check_member(Node *n) {
     }
     if (!strcmp(bt->name, "Err") && !strcmp(field, "code")) return &ty_str;
     if (!strcmp(bt->name, "Err") && !strcmp(field, "message")) return &ty_str;
-    if (!strcmp(bt->name, "Response") && !strcmp(field, "body")) return &ty_str;
+    if (!strcmp(bt->name, "Response") &&
+        (!strcmp(field, "body") || !strcmp(field, "headers")))
+      return &ty_str;
     if (!strcmp(bt->name, "Response") && !strcmp(field, "status")) return &ty_int;
     if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "exit_code")) return &ty_int;
     if (!strcmp(bt->name, "ProcResult") && !strcmp(field, "stdout")) return &ty_str;
@@ -1510,6 +1512,34 @@ static Type *check_call(Node *n) {
       require_effect("net", n, "Net.get");
       return ty_make(TY_RESULT, "Result",
                      ty_make(TY_NAMED, intern("Response"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Net") &&
+        !strcmp(m, "request")) {
+      Type *want[4] = {&ty_str, &ty_str, &ty_str,
+                       ty_make(TY_LIST, "List", &ty_str, NULL)};
+      check_args(n, 1, want, 4, "Net.request");
+      require_effect("net", n, "Net.request");
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED, intern("Response"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(m, "narrow") &&
+        (!strcmp(bt->name, "Net") || !strcmp(bt->name, "IoRead") ||
+         !strcmp(bt->name, "IoWrite") ||
+         !strcmp(bt->name, "IoReadDir") ||
+         !strcmp(bt->name, "IoWriteDir") ||
+         !strcmp(bt->name, "Proc"))) {
+      Type *want[1] = {&ty_str};
+      char what[64];
+      snprintf(what, sizeof what, "%s.narrow", bt->name);
+      check_args(n, 1, want, 1, what);
+      const char *eff = !strcmp(bt->name, "Net") ? "net" :
+        (!strcmp(bt->name, "IoRead") ||
+         !strcmp(bt->name, "IoReadDir")) ? "io.read" :
+        !strcmp(bt->name, "Proc") ? "proc" : "io.write";
+      require_effect(eff, n, what);
+      return ty_make(TY_RESULT, "Result", bt,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite") &&
@@ -2794,7 +2824,23 @@ static void gen_call_inner(Node *n) {
       return;
     }
     Type *bt = base->ty;
+    if (bt && bt->kind == TY_NAMED && !strcmp(m, "narrow") &&
+        (!strcmp(bt->name, "Net") || !strcmp(bt->name, "IoRead") ||
+         !strcmp(bt->name, "IoWrite") ||
+         !strcmp(bt->name, "IoReadDir") ||
+         !strcmp(bt->name, "IoWriteDir") ||
+         !strcmp(bt->name, "Proc"))) {
+      fputs("mou_cap_narrow(", out); gen_expr(base); fputs(", ", out);
+      gen_expr(n->kids[1]); fputc(')', out); return;
+    }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net")) {
+      if (!strcmp(m, "request")) {
+        fputs("mou_cap_net_request(", out); gen_expr(base);
+        for (int i = 1; i <= 4; i++) {
+          fputs(", ", out); gen_expr(n->kids[i]);
+        }
+        fputc(')', out); return;
+      }
       fputs("mou_cap_net_get(", out); gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
@@ -2973,6 +3019,12 @@ static void gen_expr(Node *n) {
         return;
       }
       /* struct field / Response.body / Response.status */
+      if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Response") &&
+          !strcmp(n->text, "headers")) {
+        fputs("mou_str_from_cstr((", out); gen_expr(base);
+        fputs(").headers)", out);
+        return;
+      }
       fputc('(', out); gen_expr(base);
       if (bt && bt->kind == TY_NAMED &&
           (!strcmp(bt->name, "Response") || !strcmp(bt->name, "ProcResult") ||
@@ -3501,6 +3553,7 @@ static void codegen(Node *root, const char *srcpath) {
 #define ASM_F_RESP_BODY_DATA 8
 #define ASM_F_RESP_BODY_LEN 16
 #define ASM_F_RESP_STATUS 24
+#define ASM_F_RESP_HEADERS 32
 #define ASM_F_ERR_CODE_DATA 8
 #define ASM_F_ERR_CODE_LEN 16
 #define ASM_F_ERR_MSG_DATA 24
@@ -3612,7 +3665,7 @@ static int asm_field_kind(Type *t) {
   }
 }
 static int asm_field_size(int kind) {
-  static const int sizes[] = {8, 8, 8, 8, 16, 32, 24, 16, 16, 16, 16,
+  static const int sizes[] = {8, 8, 8, 8, 16, 32, 32, 16, 16, 16, 16,
                               16, 16, 16, 16, 40, 16};
   return sizes[kind];
 }
@@ -3717,8 +3770,17 @@ static void asm_gen_call(Node *n, int dest) {
     Type *bt = base->ty;
     const char *helper = NULL;
     int helper_args = 0; /* value args after the capability/base */
-    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net"))
-      { helper = "mou_asm_cap_net_get"; helper_args = 1; }
+    if (bt && bt->kind == TY_NAMED && !strcmp(m, "narrow") &&
+        (!strcmp(bt->name, "Net") || !strcmp(bt->name, "IoRead") ||
+         !strcmp(bt->name, "IoWrite") ||
+         !strcmp(bt->name, "IoReadDir") ||
+         !strcmp(bt->name, "IoWriteDir") ||
+         !strcmp(bt->name, "Proc")))
+      { helper = "mou_asm_cap_narrow"; helper_args = 1; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net"))
+      { helper = !strcmp(m, "request") ? "mou_asm_cap_net_request"
+                                       : "mou_asm_cap_net_get";
+        helper_args = !strcmp(m, "request") ? 4 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite"))
       { helper = !strcmp(m, "append") ? "mou_asm_cap_io_append" :
                  !strcmp(m, "remove") ? "mou_asm_cap_io_remove"
@@ -3764,6 +3826,8 @@ static void asm_gen_call(Node *n, int dest) {
       asm_lea_slot("%rsi", asm_temp_off(t));
       if (helper_args > 0) asm_lea_slot("%rdx", asm_temp_off(t + 1));
       if (helper_args > 1) asm_lea_slot("%rcx", asm_temp_off(t + 2));
+      if (helper_args > 2) asm_lea_slot("%r8", asm_temp_off(t + 3));
+      if (helper_args > 3) asm_lea_slot("%r9", asm_temp_off(t + 4));
       asm_call(helper);
       asm_temp_release(1 + helper_args);
       return;
@@ -3911,6 +3975,13 @@ static void asm_gen_member(Node *n, int dest) {
       asm_emit("    movq %d(%%rbp), %%r10\n",
                asm_disp(boff, ASM_F_RESP_STATUS));
       asm_store_int(dest, ASM_TAG_INT);
+    } else if (!strcmp(n->text, "headers")) {
+      asm_emit("    movq %d(%%rbp), %%rdi\n",
+               asm_disp(boff, ASM_F_RESP_HEADERS));
+      asm_call("mou_str_from_cstr");
+      asm_emit("    movq %%rax, %%r10\n");
+      asm_emit("    movq %%rdx, %%r11\n");
+      asm_store_str(dest);
     } else { /* body */
       asm_emit("    movq %d(%%rbp), %%r10\n",
                asm_disp(boff, ASM_F_RESP_BODY_DATA));

@@ -506,7 +506,8 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
        (field == "code" || field == "message") {
       return CR { ss: cur, ty: 4 }
     }
-    if cur.types[bt].name == "Response" && field == "body" {
+    if cur.types[bt].name == "Response" &&
+       (field == "body" || field == "headers") {
       return CR { ss: cur, ty: 4 }
     }
     if cur.types[bt].name == "Response" && field == "status" {
@@ -601,6 +602,30 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_require_effect(caps, nodes, cur, "net", node, "Net.get")
       let resp = sm_named_ty(cur, "Response")
       return sm_result_ty(resp.ss, resp.ty)
+    }
+    if bkind == 11 && bname == "Net" && m == "request" {
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      cur = sm_check_args(caps, nodes, lt.ss, node, 1,
+                          [4, 4, 4, lt.ty], "Net.request")
+      cur = sm_require_effect(caps, nodes, cur, "net", node,
+                              "Net.request")
+      let resp = sm_named_ty(cur, "Response")
+      return sm_result_ty(resp.ss, resp.ty)
+    }
+    if bkind == 11 && m == "narrow" &&
+       (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
+        bname == "IoReadDir" || bname == "IoWriteDir" ||
+        bname == "Proc") {
+      let what = bname + ".narrow"
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      mut eff = "net"
+      if bname == "IoRead" || bname == "IoReadDir" { eff = "io.read" }
+      if bname == "IoWrite" || bname == "IoWriteDir" {
+        eff = "io.write"
+      }
+      if bname == "Proc" { eff = "proc" }
+      cur = sm_require_effect(caps, nodes, cur, eff, node, what)
+      return sm_result_ty(cur, bt)
     }
     if bkind == 11 && bname == "IoWrite" &&
        (m == "write" || m == "append") {

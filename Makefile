@@ -38,7 +38,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
-         tests/m11_stdlib.mou tests/m11_io.mou \
+         tests/m11_stdlib.mou tests/m11_io.mou tests/m11_net.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -157,6 +157,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	   grep -q 'm11_io failures=\[\]' "$$TMP/m11io/out.txt"; then \
 	  echo "PASS m11 io rename/remove/append/stat"; \
 	else echo "FAIL m11 io"; cat "$$TMP/m11io/out.txt" "$$TMP/m11io/err.txt" "$$TMP/err"; fail=1; fi; \
+	if sh tests/run_m11_net.sh > "$$TMP/m11net.log" 2>&1; then cat "$$TMP/m11net.log"; else cat "$$TMP/m11net.log"; echo "FAIL m11 net suite"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
