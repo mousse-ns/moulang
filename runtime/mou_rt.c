@@ -135,6 +135,17 @@ static const char *mou_fix_hint(const char *code) {
   if (!strcmp(code, "E_STR_002"))
     return "match {} placeholders to arguments one for one; "
            "escape literal braces as {{ and }}";
+  if (!strcmp(code, "E_ENC_001"))
+    return "pass canonical encoded text: base64/hex/url "
+           "decoders reject whitespace and bad padding; the "
+           "message names the byte offset";
+  if (!strcmp(code, "E_GLOB_001"))
+    return "use a scope-relative pattern: * and ? stay inside "
+           "one component, ** must be a whole component, "
+           "[...] is a character class";
+  if (!strcmp(code, "E_IO_003"))
+    return "pass walk budgets in range: max_depth [1, 64], "
+           "max_entries [1, 1000000]";
   if (!strcmp(code, "E_CSV_001"))
     return "check the CSV quoting: a quoted field must close "
            "with a double quote before end of input";
@@ -1654,6 +1665,177 @@ MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path) {
   return mou_result_ok(mou_box_list(mou_list_sort(names)));
 }
 
+
+/* Round 8 IoReadDir.walk: recursive listing inside the scope.
+   Returns scope-relative paths (usable directly with read/
+   rename/remove), files, directories and symlinks alike, sorted
+   ascending; the start directory itself is not included.
+   max_depth bounds descent (1 = direct children only; deeper
+   entries are out of the declared search bound, not an error),
+   max_entries is a budget: exceeding it is Err E_BUDGET with no
+   partial list, never a silent truncation. Symlinks are listed
+   but never followed -- a symlinked directory (inside or outside
+   the scope) is not descended, so cycles and link escapes cannot
+   leak names from outside; the start path itself is containment
+   re-checked exactly like list_dir (lexical + realpath), and
+   descent uses openat(O_NOFOLLOW) so a directory swapped for a
+   symlink mid-walk is refused instead of followed. An unreadable
+   or vanished entry fails the whole walk with E_IO_002. One
+   io.read @limit charge per walk call; max_entries is the bound
+   on the work inside it. */
+typedef struct {
+  MouList list;
+  int64_t count;
+  int64_t max_depth;
+  int64_t max_entries;
+  int failed;
+  MouResult err;
+} WalkState;
+static void walk_fail(WalkState *w, MouResult err) {
+  if (!w->failed) { w->failed = 1; w->err = err; }
+}
+static void walk_dir(WalkState *w, int fd, const char *prefix,
+                     int64_t depth) {
+  DIR *d = fdopendir(fd);
+  if (!d) {
+    close(fd);
+    walk_fail(w, mou_err_result("E_IO_002",
+                                "walk: cannot open directory"));
+    return;
+  }
+  int dfd = dirfd(d);
+  struct dirent *ent;
+  while (!w->failed && (ent = readdir(d)) != NULL) {
+    if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+      continue;
+    mou_budget_checkpoint();
+    w->count++;
+    if (w->count > w->max_entries) {
+      char msg[256], exp[128];
+      snprintf(msg, sizeof msg,
+               "walk entry budget exceeded: more than %lld entries "
+               "under the scope (raise max_entries or narrow the "
+               "start directory)",
+               (long long)w->max_entries);
+      snprintf(exp, sizeof exp, "walk max_entries <= %lld",
+               (long long)w->max_entries);
+      walk_fail(w, mou_err_result_expected("E_BUDGET", msg, exp));
+      break;
+    }
+    size_t need = strlen(prefix) + strlen(ent->d_name) + 2;
+    char *rel = mou_alloc(need);
+    if (prefix[0]) snprintf(rel, need, "%s/%s", prefix, ent->d_name);
+    else snprintf(rel, need, "%s", ent->d_name);
+    w->list = mou_list_push(w->list,
+                            mou_box_str(str_from_buf(rel)));
+    if (depth < w->max_depth) {
+      struct stat st;
+      if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "walk: cannot stat '%s'", rel);
+        walk_fail(w, mou_err_result("E_IO_002", msg));
+        break;
+      }
+      if (S_ISDIR(st.st_mode)) {
+        int sub = openat(dfd, ent->d_name,
+                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub < 0) {
+          char msg[512];
+          snprintf(msg, sizeof msg,
+                   "walk: cannot open directory '%s'", rel);
+          walk_fail(w, mou_err_result("E_IO_002", msg));
+          break;
+        }
+        walk_dir(w, sub, rel, depth + 1);
+      }
+      /* symlinks (S_ISLNK under NOFOLLOW) are listed above and
+         never descended, wherever they point */
+    }
+  }
+  closedir(d);
+}
+MouResult mou_cap_io_read_dir_walk(MouCap cap, MouStr path,
+                                   int64_t max_depth,
+                                   int64_t max_entries) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return cap_kind_err(cap, "io.read_dir");
+  if (max_depth < 1 || max_depth > 64 || max_entries < 1 ||
+      max_entries > 1000000) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "walk: max_depth %lld / max_entries %lld out of range",
+             (long long)max_depth, (long long)max_entries);
+    return mou_err_result_expected(
+      "E_IO_003", msg,
+      "max_depth in [1, 64] and max_entries in [1, 1000000]");
+  }
+  const char *dir = cap.scope;
+  char *joined = NULL;
+  /* returned paths are scope-relative, so the prefix is the
+     lexically normalized start path ("" for the scope root) */
+  char *prefix = (char *)"";
+  if (!(path.len == 1 && path.data[0] == '.')) {
+    joined = io_dir_join(cap.scope, path, 0);
+    if (!joined)
+      return cap_path_escape_err("io.read_dir", cap.scope, path);
+    dir = joined;
+    char *rel = mou_alloc((size_t)path.len + 1);
+    memcpy(rel, path.data, (size_t)path.len);
+    const char *comps[256];
+    int ncomp = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(rel, "/", &save); tok;
+         tok = strtok_r(NULL, "/", &save)) {
+      if (!strcmp(tok, ".")) continue;
+      if (!strcmp(tok, "..")) { if (ncomp > 0) ncomp--; continue; }
+      if (ncomp < 256) comps[ncomp++] = tok;
+    }
+    size_t need = 2;
+    for (int i = 0; i < ncomp; i++) need += strlen(comps[i]) + 1;
+    prefix = mou_alloc(need);
+    prefix[0] = 0;
+    for (int i = 0; i < ncomp; i++) {
+      if (i) strcat(prefix, "/");
+      strcat(prefix, comps[i]);
+    }
+  }
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot walk directory '%s'", dir);
+    return mou_err_result("E_IO_002", msg);
+  }
+  /* re-check containment on the opened fd itself, so a start
+     directory swapped for an escaping symlink between the
+     lexical/realpath check and open() is still refused */
+  {
+    char scope_real[PATH_MAX], fd_link[64], fd_real[PATH_MAX];
+    snprintf(fd_link, sizeof fd_link, "/proc/self/fd/%d", fd);
+    ssize_t got = readlink(fd_link, fd_real, sizeof fd_real - 1);
+    if (got > 0 && realpath(cap.scope, scope_real)) {
+      fd_real[got] = 0;
+      size_t dl = strlen(scope_real);
+      int inside = !strcmp(fd_real, scope_real) ||
+        (strncmp(fd_real, scope_real, dl) == 0 &&
+         (dl == 1 || fd_real[dl] == '/'));
+      if (!inside) {
+        close(fd);
+        return cap_path_escape_err("io.read_dir", cap.scope, path);
+      }
+    }
+  }
+  WalkState w;
+  w.list = mou_list_new();
+  w.count = 0;
+  w.max_depth = max_depth;
+  w.max_entries = max_entries;
+  w.failed = 0;
+  walk_dir(&w, fd, prefix, 1);
+  if (w.failed) return w.err;
+  return mou_result_ok(mou_box_list(mou_list_sort(w.list)));
+}
 
 /* generality round 2 io: append / rename / remove / stat size+mtime.
    append always opens in append mode (cross-run history logs: the
@@ -7099,6 +7281,682 @@ MouStr mou_html_strip_tags(MouStr s) {
   return r;
 }
 
+/* --- generality round 8: hash / enc / glob pure modules.
+   hash.* returns lowercase hex digests (checksum-file shape);
+   md5/sha1 are legacy checksum/signature compatibility, not
+   security primitives -- sha256/hmac_sha256 are the defaults.
+   enc.* decoders are strict (no whitespace skipping, canonical
+   padding bits) and fail with Err E_ENC_001 naming the byte
+   offset; decoded bytes may contain NUL (Str is length-based
+   and byte-transparent once past literals, like io/net bodies),
+   so enc.base64_encode(enc.hex_decode(hash.hmac_sha256(k, m))?)
+   is the base64-signature composition. All pure: no effects,
+   no capability needed, cpu budget checkpoints on long inputs. */
+static uint32_t hash_rotr(uint32_t x, int n) {
+  return (x >> n) | (x << (32 - n));
+}
+static uint32_t hash_rotl(uint32_t x, int n) {
+  return (x << n) | (x >> (32 - n));
+}
+enum { HASH_MD5, HASH_SHA1, HASH_SHA256 };
+typedef struct {
+  int algo;
+  uint32_t h[8];
+  uint64_t total;
+  unsigned char buf[64];
+  size_t buflen;
+} HashCtx;
+static void hash_block(HashCtx *c, const unsigned char *p);
+static void hash_init(HashCtx *c, int algo) {
+  c->algo = algo;
+  c->total = 0;
+  c->buflen = 0;
+  if (algo == HASH_SHA256) {
+    static const uint32_t h0[8] = {0x6a09e667u, 0xbb67ae85u,
+      0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu,
+      0x1f83d9abu, 0x5be0cd19u};
+    memcpy(c->h, h0, sizeof h0);
+  } else if (algo == HASH_SHA1) {
+    c->h[0] = 0x67452301u; c->h[1] = 0xefcdab89u;
+    c->h[2] = 0x98badcfeu; c->h[3] = 0x10325476u;
+    c->h[4] = 0xc3d2e1f0u;
+  } else {
+    c->h[0] = 0x67452301u; c->h[1] = 0xefcdab89u;
+    c->h[2] = 0x98badcfeu; c->h[3] = 0x10325476u;
+  }
+}
+static void hash_update(HashCtx *c, const unsigned char *data,
+                        size_t len) {
+  c->total += len;
+  while (len > 0) {
+    size_t take = 64 - c->buflen;
+    if (take > len) take = len;
+    memcpy(c->buf + c->buflen, data, take);
+    c->buflen += take;
+    data += take;
+    len -= take;
+    if (c->buflen == 64) {
+      hash_block(c, c->buf);
+      c->buflen = 0;
+      mou_budget_checkpoint();
+    }
+  }
+}
+static size_t hash_digest_len(int algo) {
+  return algo == HASH_SHA256 ? 32 : algo == HASH_SHA1 ? 20 : 16;
+}
+static void hash_final(HashCtx *c, unsigned char *out) {
+  uint64_t bits = c->total * 8;
+  unsigned char pad = 0x80;
+  hash_update(c, &pad, 1);
+  unsigned char zero = 0;
+  /* md5 length field is little-endian, sha1/sha256 big-endian;
+     both sit in the last 8 bytes of the final block */
+  while (c->buflen != 56) hash_update(c, &zero, 1);
+  unsigned char lenbuf[8];
+  for (int i = 0; i < 8; i++) {
+    int shift = c->algo == HASH_MD5 ? i * 8 : (7 - i) * 8;
+    lenbuf[i] = (unsigned char)(bits >> shift);
+  }
+  hash_update(c, lenbuf, 8);
+  size_t n = hash_digest_len(c->algo);
+  for (size_t i = 0; i < n / 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      int shift = c->algo == HASH_MD5 ? j * 8 : (3 - j) * 8;
+      out[i * 4 + j] = (unsigned char)(c->h[i] >> shift);
+    }
+  }
+}
+static void hash_block(HashCtx *c, const unsigned char *p) {
+  if (c->algo == HASH_SHA256) {
+    static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+      0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+      0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+      0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+      0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+      0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+             ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = hash_rotr(w[i - 15], 7) ^ hash_rotr(w[i - 15], 18) ^
+                    (w[i - 15] >> 3);
+      uint32_t s1 = hash_rotr(w[i - 2], 17) ^ hash_rotr(w[i - 2], 19) ^
+                    (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = c->h[0], b = c->h[1], d = c->h[3], e = c->h[4];
+    uint32_t f = c->h[5], g = c->h[6], h = c->h[7], cc = c->h[2];
+    for (int i = 0; i < 64; i++) {
+      uint32_t s1 = hash_rotr(e, 6) ^ hash_rotr(e, 11) ^ hash_rotr(e, 25);
+      uint32_t ch = (e & f) ^ (~e & g);
+      uint32_t t1 = h + s1 + ch + k[i] + w[i];
+      uint32_t s0 = hash_rotr(a, 2) ^ hash_rotr(a, 13) ^ hash_rotr(a, 22);
+      uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+      uint32_t t2 = s0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+    return;
+  }
+  if (c->algo == HASH_SHA1) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++)
+      w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+             ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 80; i++)
+      w[i] = hash_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3],
+             e = c->h[4];
+    for (int i = 0; i < 80; i++) {
+      uint32_t f, k;
+      if (i < 20) { f = (b & cc) | (~b & d); k = 0x5a827999u; }
+      else if (i < 40) { f = b ^ cc ^ d; k = 0x6ed9eba1u; }
+      else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8f1bbcdcu; }
+      else { f = b ^ cc ^ d; k = 0xca62c1d6u; }
+      uint32_t t = hash_rotl(a, 5) + f + e + k + w[i];
+      e = d; d = cc; cc = hash_rotl(b, 30); b = a; a = t;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e;
+    return;
+  }
+  /* md5 */
+  static const uint32_t k[64] = {
+    0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+    0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+    0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+    0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+    0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+    0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+    0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+    0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+    0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+    0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+    0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+    0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+    0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+    0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+    0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+    0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
+  static const int s[64] = {
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+  uint32_t w[16];
+  for (int i = 0; i < 16; i++)
+    w[i] = (uint32_t)p[i * 4] | ((uint32_t)p[i * 4 + 1] << 8) |
+           ((uint32_t)p[i * 4 + 2] << 16) | ((uint32_t)p[i * 4 + 3] << 24);
+  uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3];
+  for (int i = 0; i < 64; i++) {
+    uint32_t f;
+    int g;
+    if (i < 16) { f = (b & cc) | (~b & d); g = i; }
+    else if (i < 32) { f = (d & b) | (~d & cc); g = (5 * i + 1) % 16; }
+    else if (i < 48) { f = b ^ cc ^ d; g = (3 * i + 5) % 16; }
+    else { f = cc ^ (b | ~d); g = (7 * i) % 16; }
+    f += a + k[i] + w[g];
+    a = d; d = cc; cc = b;
+    b += hash_rotl(f, s[i]);
+  }
+  c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+}
+static MouStr hex_of(const unsigned char *data, size_t len) {
+  static const char hexd[] = "0123456789abcdef";
+  char *buf = mou_alloc(len * 2 + 1);
+  for (size_t i = 0; i < len; i++) {
+    buf[i * 2] = hexd[data[i] >> 4];
+    buf[i * 2 + 1] = hexd[data[i] & 15];
+  }
+  buf[len * 2] = 0;
+  MouStr r = {buf, (int64_t)(len * 2)};
+  return r;
+}
+static MouStr hash_hex(int algo, MouStr s) {
+  HashCtx c;
+  hash_init(&c, algo);
+  hash_update(&c, (const unsigned char *)s.data, (size_t)s.len);
+  unsigned char digest[32];
+  hash_final(&c, digest);
+  return hex_of(digest, hash_digest_len(algo));
+}
+MouStr mou_hash_sha256(MouStr s) { return hash_hex(HASH_SHA256, s); }
+MouStr mou_hash_sha1(MouStr s) { return hash_hex(HASH_SHA1, s); }
+MouStr mou_hash_md5(MouStr s) { return hash_hex(HASH_MD5, s); }
+static MouStr hmac_hex(int algo, MouStr key, MouStr msg) {
+  unsigned char keyblock[64];
+  memset(keyblock, 0, sizeof keyblock);
+  if (key.len > 64) {
+    HashCtx kc;
+    hash_init(&kc, algo);
+    hash_update(&kc, (const unsigned char *)key.data, (size_t)key.len);
+    hash_final(&kc, keyblock);
+  } else if (key.len > 0) {
+    memcpy(keyblock, key.data, (size_t)key.len);
+  }
+  unsigned char pad[64];
+  HashCtx c;
+  for (int i = 0; i < 64; i++) pad[i] = (unsigned char)(keyblock[i] ^ 0x36);
+  hash_init(&c, algo);
+  hash_update(&c, pad, 64);
+  hash_update(&c, (const unsigned char *)msg.data, (size_t)msg.len);
+  unsigned char inner[32];
+  hash_final(&c, inner);
+  for (int i = 0; i < 64; i++) pad[i] = (unsigned char)(keyblock[i] ^ 0x5c);
+  hash_init(&c, algo);
+  hash_update(&c, pad, 64);
+  hash_update(&c, inner, hash_digest_len(algo));
+  unsigned char digest[32];
+  hash_final(&c, digest);
+  return hex_of(digest, hash_digest_len(algo));
+}
+MouStr mou_hash_hmac_sha256(MouStr key, MouStr msg) {
+  return hmac_hex(HASH_SHA256, key, msg);
+}
+MouStr mou_hash_hmac_sha1(MouStr key, MouStr msg) {
+  return hmac_hex(HASH_SHA1, key, msg);
+}
+
+/* enc: base64 (standard + urlsafe), hex, url percent-encoding */
+static MouResult enc_err(const char *fn, const char *what, int64_t at,
+                         const char *expected) {
+  char msg[256];
+  if (at >= 0)
+    snprintf(msg, sizeof msg, "%s: %s at byte %lld", fn, what,
+             (long long)at);
+  else
+    snprintf(msg, sizeof msg, "%s: %s", fn, what);
+  return mou_err_result_expected("E_ENC_001", msg, expected);
+}
+static MouStr b64_encode(MouStr s, int urlsafe) {
+  static const char std_alpha[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static const char url_alpha[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const char *alpha = urlsafe ? url_alpha : std_alpha;
+  size_t out_len = ((size_t)s.len + 2) / 3 * 4;
+  char *buf = mou_alloc(out_len + 1);
+  size_t o = 0;
+  int64_t i = 0;
+  while (i + 3 <= s.len) {
+    unsigned v = ((unsigned char)s.data[i] << 16) |
+                 ((unsigned char)s.data[i + 1] << 8) |
+                 (unsigned char)s.data[i + 2];
+    buf[o++] = alpha[(v >> 18) & 63];
+    buf[o++] = alpha[(v >> 12) & 63];
+    buf[o++] = alpha[(v >> 6) & 63];
+    buf[o++] = alpha[v & 63];
+    i += 3;
+    if ((i & 0x3ffff) == 0) mou_budget_checkpoint();
+  }
+  int64_t rem = s.len - i;
+  if (rem == 1) {
+    unsigned v = (unsigned char)s.data[i] << 16;
+    buf[o++] = alpha[(v >> 18) & 63];
+    buf[o++] = alpha[(v >> 12) & 63];
+    if (!urlsafe) { buf[o++] = '='; buf[o++] = '='; }
+  } else if (rem == 2) {
+    unsigned v = ((unsigned char)s.data[i] << 16) |
+                 ((unsigned char)s.data[i + 1] << 8);
+    buf[o++] = alpha[(v >> 18) & 63];
+    buf[o++] = alpha[(v >> 12) & 63];
+    buf[o++] = alpha[(v >> 6) & 63];
+    if (!urlsafe) buf[o++] = '=';
+  }
+  buf[o] = 0;
+  MouStr r = {buf, (int64_t)o};
+  return r;
+}
+MouStr mou_enc_base64_encode(MouStr s) { return b64_encode(s, 0); }
+MouStr mou_enc_base64_url_encode(MouStr s) { return b64_encode(s, 1); }
+static int b64_value(unsigned char ch, int urlsafe) {
+  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+  if (urlsafe) {
+    if (ch == '-') return 62;
+    if (ch == '_') return 63;
+  } else {
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+  }
+  return -1;
+}
+static MouResult b64_decode(MouStr s, int urlsafe) {
+  const char *fn = urlsafe ? "enc.base64_url_decode"
+                           : "enc.base64_decode";
+  const char *expected = urlsafe ? "valid base64url" : "valid base64";
+  int64_t pad = 0;
+  while (pad < s.len && s.data[s.len - 1 - pad] == '=') pad++;
+  if (pad > 2)
+    return enc_err(fn, "too much padding", s.len - pad, expected);
+  int64_t core = s.len - pad;
+  for (int64_t i = 0; i < core; i++) {
+    if (b64_value((unsigned char)s.data[i], urlsafe) < 0)
+      return enc_err(fn, "invalid character", i, expected);
+  }
+  if (pad > 0) {
+    if (s.len % 4 != 0 || (pad == 1 && core % 4 != 3) ||
+        (pad == 2 && core % 4 != 2))
+      return enc_err(fn, "misplaced padding", core, expected);
+  } else if (core % 4 == 1) {
+    return enc_err(fn, "invalid length", s.len, expected);
+  }
+  /* canonical form: the unused low bits of a final partial
+     group must be zero, so one payload has one spelling */
+  if (core % 4 == 2 &&
+      (b64_value((unsigned char)s.data[core - 1], urlsafe) & 0x0f) != 0)
+    return enc_err(fn, "non-canonical padding bits", core - 1, expected);
+  if (core % 4 == 3 &&
+      (b64_value((unsigned char)s.data[core - 1], urlsafe) & 0x03) != 0)
+    return enc_err(fn, "non-canonical padding bits", core - 1, expected);
+  size_t out_cap = (size_t)(core / 4) * 3 + 3;
+  char *buf = mou_alloc(out_cap + 1);
+  size_t o = 0;
+  int64_t i = 0;
+  while (i + 4 <= core) {
+    unsigned v = (unsigned)b64_value((unsigned char)s.data[i], urlsafe) << 18 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 1], urlsafe) << 12 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 2], urlsafe) << 6 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 3], urlsafe);
+    buf[o++] = (char)(v >> 16);
+    buf[o++] = (char)(v >> 8);
+    buf[o++] = (char)v;
+    i += 4;
+    if ((i & 0x3ffff) == 0) mou_budget_checkpoint();
+  }
+  if (core - i == 2) {
+    unsigned v = (unsigned)b64_value((unsigned char)s.data[i], urlsafe) << 18 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 1], urlsafe) << 12;
+    buf[o++] = (char)(v >> 16);
+  } else if (core - i == 3) {
+    unsigned v = (unsigned)b64_value((unsigned char)s.data[i], urlsafe) << 18 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 1], urlsafe) << 12 |
+                 (unsigned)b64_value((unsigned char)s.data[i + 2], urlsafe) << 6;
+    buf[o++] = (char)(v >> 16);
+    buf[o++] = (char)(v >> 8);
+  }
+  buf[o] = 0;
+  MouStr r = {buf, (int64_t)o};
+  return mou_result_ok(mou_box_str(r));
+}
+MouResult mou_enc_base64_decode(MouStr s) { return b64_decode(s, 0); }
+MouResult mou_enc_base64_url_decode(MouStr s) { return b64_decode(s, 1); }
+MouStr mou_enc_hex_encode(MouStr s) {
+  return hex_of((const unsigned char *)s.data, (size_t)s.len);
+}
+static int hex_value(unsigned char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+MouResult mou_enc_hex_decode(MouStr s) {
+  if (s.len % 2 != 0)
+    return enc_err("enc.hex_decode", "odd length", s.len, "valid hex");
+  char *buf = mou_alloc((size_t)s.len / 2 + 1);
+  for (int64_t i = 0; i < s.len; i += 2) {
+    int hi = hex_value((unsigned char)s.data[i]);
+    if (hi < 0)
+      return enc_err("enc.hex_decode", "invalid character", i,
+                     "valid hex");
+    int lo = hex_value((unsigned char)s.data[i + 1]);
+    if (lo < 0)
+      return enc_err("enc.hex_decode", "invalid character", i + 1,
+                     "valid hex");
+    buf[i / 2] = (char)(hi * 16 + lo);
+    if ((i & 0x3ffff) == 0 && i > 0) mou_budget_checkpoint();
+  }
+  buf[s.len / 2] = 0;
+  MouStr r = {buf, s.len / 2};
+  return mou_result_ok(mou_box_str(r));
+}
+/* RFC 3986 component encoding: unreserved bytes pass through,
+   everything else is %XX (uppercase); space is %20, never '+'.
+   url_decode is the query/form inverse and also accepts '+'
+   for space. */
+MouStr mou_enc_url_encode(MouStr s) {
+  static const char hexd[] = "0123456789ABCDEF";
+  char *buf = mou_alloc((size_t)s.len * 3 + 1);
+  size_t o = 0;
+  for (int64_t i = 0; i < s.len; i++) {
+    unsigned char ch = (unsigned char)s.data[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+        ch == '.' || ch == '~') {
+      buf[o++] = (char)ch;
+    } else {
+      buf[o++] = '%';
+      buf[o++] = hexd[ch >> 4];
+      buf[o++] = hexd[ch & 15];
+    }
+    if ((i & 0x3ffff) == 0 && i > 0) mou_budget_checkpoint();
+  }
+  buf[o] = 0;
+  MouStr r = {buf, (int64_t)o};
+  return r;
+}
+MouResult mou_enc_url_decode(MouStr s) {
+  char *buf = mou_alloc((size_t)s.len + 1);
+  size_t o = 0;
+  for (int64_t i = 0; i < s.len; i++) {
+    unsigned char ch = (unsigned char)s.data[i];
+    if (ch == '+') {
+      buf[o++] = ' ';
+    } else if (ch == '%') {
+      if (i + 2 >= s.len)
+        return enc_err("enc.url_decode", "truncated % escape", i,
+                       "valid percent-encoding");
+      int hi = hex_value((unsigned char)s.data[i + 1]);
+      int lo = hex_value((unsigned char)s.data[i + 2]);
+      if (hi < 0 || lo < 0)
+        return enc_err("enc.url_decode", "invalid % escape", i,
+                       "valid percent-encoding");
+      buf[o++] = (char)(hi * 16 + lo);
+      i += 2;
+    } else {
+      buf[o++] = (char)ch;
+    }
+  }
+  buf[o] = 0;
+  MouStr r = {buf, (int64_t)o};
+  return mou_result_ok(mou_box_str(r));
+}
+
+/* glob.match: pure path-pattern matching over scope-relative
+   paths (the shape IoReadDir.walk returns). '*' matches any run
+   within one component, '?' one code point, '[...]' one code
+   point from a set/range ('!' negates), and '**' as a whole
+   component matches zero or more whole components -- so
+   a globstar-slash-star-dot-log pattern matches "a.log" and
+   "x/y/a.log", and a trailing globstar component matches
+   "a" itself and everything under it. No hidden-file special
+   case ('*' matches a leading dot), case-sensitive, no escape
+   mechanism (backslash is a literal byte). Invalid patterns
+   (empty, absolute, empty/./.. components, '**' inside a
+   component, unterminated or reversed character class) are
+   Err E_GLOB_001; a non-normalized path simply does not match.
+   Matching is DP over components and bytes: no exponential
+   backtracking on adversarial patterns. */
+static unsigned glob_cp(const char *data, int64_t len, int64_t at,
+                        int *unit) {
+  int n = utf8_unit_len((const unsigned char *)data + at, len - at);
+  *unit = n;
+  const unsigned char *p = (const unsigned char *)data + at;
+  if (n == 1) return p[0];
+  unsigned cp = p[0] & (n == 2 ? 0x1f : n == 3 ? 0x0f : 0x07);
+  for (int i = 1; i < n; i++) cp = (cp << 6) | (p[i] & 0x3f);
+  return cp;
+}
+/* validate one [...] class starting at pat[at]=='['; returns the
+   index just past ']', or -1 when malformed */
+static int64_t glob_class_end(const char *pat, int64_t len, int64_t at) {
+  int64_t i = at + 1;
+  if (i < len && pat[i] == '!') i++;
+  int items = 0;
+  if (i < len && pat[i] == ']') { i++; items = 1; } /* literal ] first */
+  while (i < len && pat[i] != ']') {
+    int unit;
+    unsigned lo = glob_cp(pat, len, i, &unit);
+    i += unit;
+    items++;
+    if (i + 1 < len && pat[i] == '-' && pat[i + 1] != ']') {
+      int unit2;
+      unsigned hi = glob_cp(pat, len, i + 1, &unit2);
+      if (hi < lo) return -1; /* reversed range */
+      i += 1 + unit2;
+    }
+  }
+  if (i >= len || items == 0) return -1;
+  return i + 1;
+}
+static int glob_class_match(const char *pat, int64_t start, int64_t end,
+                            unsigned cp) {
+  /* items live in (start, end-1): end is just past the closing ']' */
+  int64_t i = start + 1;
+  int negate = 0;
+  if (i < end - 1 && pat[i] == '!') { negate = 1; i++; }
+  int hit = 0;
+  while (i < end - 1) {
+    int unit;
+    unsigned lo = glob_cp(pat, end, i, &unit);
+    i += unit;
+    if (i + 1 < end - 1 && pat[i] == '-') {
+      int unit2;
+      unsigned hi = glob_cp(pat, end, i + 1, &unit2);
+      if (cp >= lo && cp <= hi) hit = 1;
+      i += 1 + unit2;
+    } else if (cp == lo) {
+      hit = 1;
+    }
+  }
+  return negate ? !hit : hit;
+}
+static int glob_comp_match(const char *pat, int64_t plen,
+                           const char *str, int64_t slen) {
+  /* dp over (pattern byte, string byte); '?' and classes step
+     one code point in str, '*' any byte run (a component holds
+     no '/', so '*' cannot cross one by construction) */
+  size_t cols = (size_t)slen + 1;
+  unsigned char *dp = mou_alloc(((size_t)plen + 1) * cols);
+  dp[(size_t)plen * cols + (size_t)slen] = 1;
+  for (int64_t pi = plen - 1; pi >= 0; pi--) {
+    for (int64_t si = slen; si >= 0; si--) {
+      unsigned char ok = 0;
+      char pc = pat[pi];
+      if (pc == '*') {
+        ok = dp[(size_t)(pi + 1) * cols + (size_t)si] ||
+             (si < slen && dp[(size_t)pi * cols + (size_t)(si + 1)]);
+      } else if (si < slen) {
+        int unit;
+        unsigned cp = glob_cp(str, slen, si, &unit);
+        if (pc == '?') {
+          ok = dp[(size_t)(pi + 1) * cols + (size_t)(si + unit)];
+        } else if (pc == '[') {
+          int64_t end = glob_class_end(pat, plen, pi);
+          if (end > 0 && glob_class_match(pat, pi, end, cp))
+            ok = dp[(size_t)end * cols + (size_t)(si + unit)];
+        } else if ((unsigned char)pc == (unsigned char)str[si]) {
+          ok = dp[(size_t)(pi + 1) * cols + (size_t)(si + 1)];
+        }
+      }
+      dp[(size_t)pi * cols + (size_t)si] = ok;
+    }
+  }
+  int r = dp[0];
+  mou_scratch_free(dp, ((size_t)plen + 1) * cols);
+  return r;
+}
+typedef struct { const char *ptr; int64_t len; } GlobComp;
+static int glob_split(const char *data, int64_t len, GlobComp **out,
+                      int64_t *count) {
+  int64_t n = len == 0 ? 0 : 1;
+  for (int64_t i = 0; i < len; i++) if (data[i] == '/') n++;
+  GlobComp *comps = mou_alloc(sizeof(GlobComp) * (size_t)(n ? n : 1));
+  int64_t at = 0, start = 0;
+  for (int64_t i = 0; i <= len && len > 0; i++) {
+    if (i == len || data[i] == '/') {
+      comps[at].ptr = data + start;
+      comps[at].len = i - start;
+      at++;
+      start = i + 1;
+    }
+  }
+  *out = comps;
+  *count = n;
+  return 1;
+}
+static const char *glob_validate(MouStr pat) {
+  if (pat.len == 0) return "empty pattern";
+  if (memchr(pat.data, '\0', (size_t)pat.len))
+    return "pattern contains NUL";
+  if (pat.data[0] == '/') return "absolute pattern (paths are scope-relative)";
+  if (pat.data[pat.len - 1] == '/') return "trailing '/' in pattern";
+  GlobComp *comps;
+  int64_t n;
+  glob_split(pat.data, pat.len, &comps, &n);
+  const char *bad = NULL;
+  for (int64_t i = 0; i < n && !bad; i++) {
+    GlobComp c = comps[i];
+    if (c.len == 0) bad = "empty component in pattern";
+    else if ((c.len == 1 && c.ptr[0] == '.') ||
+             (c.len == 2 && c.ptr[0] == '.' && c.ptr[1] == '.'))
+      bad = "'.'/'..' component in pattern";
+    else if (c.len == 2 && c.ptr[0] == '*' && c.ptr[1] == '*')
+      continue; /* whole-component ** */
+    else {
+      for (int64_t j = 0; j < c.len; j++) {
+        if (c.ptr[j] == '*' && j + 1 < c.len && c.ptr[j + 1] == '*') {
+          bad = "'**' must be a whole component";
+          break;
+        }
+        if (c.ptr[j] == '[') {
+          int64_t end = glob_class_end(c.ptr, c.len, j);
+          if (end < 0) { bad = "malformed character class"; break; }
+          j = end - 1;
+        }
+      }
+    }
+  }
+  mou_scratch_free(comps, sizeof(GlobComp) * (size_t)(n ? n : 1));
+  return bad;
+}
+MouResult mou_glob_match(MouStr pattern, MouStr path) {
+  if (pattern.len > 4096 || path.len > 4096)
+    return mou_err_result_expected(
+      "E_GLOB_001", "glob.match: pattern/path over 4096 bytes",
+      "valid glob pattern");
+  const char *bad = glob_validate(pattern);
+  if (bad) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "glob.match: %s", bad);
+    return mou_err_result_expected("E_GLOB_001", msg,
+                                   "valid glob pattern");
+  }
+  /* a non-normalized path (absolute, empty/./.. component) is
+     not in walk's output shape and never matches */
+  if (path.len > 0) {
+    GlobComp *sc;
+    int64_t sn;
+    glob_split(path.data, path.len, &sc, &sn);
+    int normalized = 1;
+    for (int64_t i = 0; i < sn; i++) {
+      if (sc[i].len == 0 ||
+          (sc[i].len == 1 && sc[i].ptr[0] == '.') ||
+          (sc[i].len == 2 && sc[i].ptr[0] == '.' && sc[i].ptr[1] == '.'))
+        normalized = 0;
+    }
+    mou_scratch_free(sc, sizeof(GlobComp) * (size_t)sn);
+    if (!normalized || memchr(path.data, '\0', (size_t)path.len))
+      return mou_result_ok(mou_box_bool(0));
+  }
+  GlobComp *pc, *sc;
+  int64_t pn, sn;
+  glob_split(pattern.data, pattern.len, &pc, &pn);
+  glob_split(path.data, path.len, &sc, &sn);
+  size_t cols = (size_t)sn + 1;
+  unsigned char *dp = mou_alloc(((size_t)pn + 1) * cols);
+  dp[(size_t)pn * cols + (size_t)sn] = 1;
+  for (int64_t pi = pn - 1; pi >= 0; pi--) {
+    int is_globstar = pc[pi].len == 2 && pc[pi].ptr[0] == '*' &&
+                      pc[pi].ptr[1] == '*';
+    for (int64_t si = sn; si >= 0; si--) {
+      unsigned char ok = 0;
+      if (is_globstar) {
+        ok = dp[(size_t)(pi + 1) * cols + (size_t)si] ||
+             (si < sn && dp[(size_t)pi * cols + (size_t)(si + 1)]);
+      } else if (si < sn &&
+                 glob_comp_match(pc[pi].ptr, pc[pi].len,
+                                 sc[si].ptr, sc[si].len)) {
+        ok = dp[(size_t)(pi + 1) * cols + (size_t)(si + 1)];
+      }
+      dp[(size_t)pi * cols + (size_t)si] = ok;
+    }
+    mou_budget_checkpoint();
+  }
+  int r = dp[0];
+  mou_scratch_free(dp, ((size_t)pn + 1) * cols);
+  mou_scratch_free(pc, sizeof(GlobComp) * (size_t)pn);
+  mou_scratch_free(sc, sizeof(GlobComp) * (size_t)(sn ? sn : 1));
+  return mou_result_ok(mou_box_bool(r));
+}
+
+
 /* ---------- entry ---------- */
 int mou_main_result(MouResult r) {
   mou_handles_cleanup();
@@ -7872,6 +8730,71 @@ void mou_asm_html_unescape(MouVal *out, MouVal *s) {
 void mou_asm_html_strip_tags(MouVal *out, MouVal *s) {
   MouStr x = s->s;
   *out = mou_box_str(mou_html_strip_tags(x));
+}
+/* round 8 asm adapters: hash/enc/glob + walk */
+void mou_asm_hash_sha256(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_hash_sha256(x));
+}
+void mou_asm_hash_sha1(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_hash_sha1(x));
+}
+void mou_asm_hash_md5(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_hash_md5(x));
+}
+void mou_asm_hash_hmac_sha256(MouVal *out, MouVal *key, MouVal *msg) {
+  MouStr k = key->s, m = msg->s;
+  *out = mou_box_str(mou_hash_hmac_sha256(k, m));
+}
+void mou_asm_hash_hmac_sha1(MouVal *out, MouVal *key, MouVal *msg) {
+  MouStr k = key->s, m = msg->s;
+  *out = mou_box_str(mou_hash_hmac_sha1(k, m));
+}
+void mou_asm_enc_base64_encode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_enc_base64_encode(x));
+}
+void mou_asm_enc_base64_decode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_result(mou_enc_base64_decode(x));
+}
+void mou_asm_enc_base64_url_encode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_enc_base64_url_encode(x));
+}
+void mou_asm_enc_base64_url_decode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_result(mou_enc_base64_url_decode(x));
+}
+void mou_asm_enc_hex_encode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_enc_hex_encode(x));
+}
+void mou_asm_enc_hex_decode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_result(mou_enc_hex_decode(x));
+}
+void mou_asm_enc_url_encode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_enc_url_encode(x));
+}
+void mou_asm_enc_url_decode(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_result(mou_enc_url_decode(x));
+}
+void mou_asm_glob_match(MouVal *out, MouVal *pattern, MouVal *path) {
+  MouStr p = pattern->s, x = path->s;
+  *out = mou_box_result(mou_glob_match(p, x));
+}
+void mou_asm_cap_io_read_dir_walk(MouVal *out, MouVal *cap,
+                                  MouVal *path, MouVal *max_depth,
+                                  MouVal *max_entries) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  int64_t d = max_depth->i, n = max_entries->i;
+  *out = mou_box_result(mou_cap_io_read_dir_walk(c, p, d, n));
 }
 void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat) {
   MouStr x = text->s, p = pat->s;

@@ -108,7 +108,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   最小权限分开授权。
 - **效应覆盖**：调用方效应集必须覆盖被调用方；直接用能力方法也一样
   （`Net.get`/`Net.request` 需 `net`，`*.narrow` 需该能力自身效应，`IoWrite.write`/`IoWriteDir.write` 需 `io.write`，
-  `IoRead.read`/`IoReadDir.read`/`IoReadDir.list_dir` 需 `io.read`，
+  `IoRead.read`/`IoReadDir.read`/`IoReadDir.list_dir`/`IoReadDir.walk` 需 `io.read`，
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
   `Args.list` 需 `args`，`Sys.*` 需 `sys`，
   `IoReadDir.realpath/stat/stat_size/stat_mtime` 需 `io.read`，
@@ -186,7 +186,9 @@ total = total + 1  // 只有 mut 可赋值
 
 - 给 `let` 变量或参数赋值报 E_SEMA_007。字段/索引赋值不支持（E_SEMA_007）。
 - 同作用域重声明 `let`/`mut`（含与参数同名）报 E_SEMA_008；嵌套块里遮蔽外层合法。
-- 字符串字面量无长度上限；`\0` 不支持，Str 不能含 NUL 字节（E_LEX_004），源码文件含 NUL 同样拒绝。
+- 字符串字面量无长度上限；`\0` 不支持，字面量不能含 NUL 字节（E_LEX_004），源码文件含 NUL 同样拒绝。
+  运行时 Str 是长度计数字节串：io/net 读入与 `enc.*_decode` 产出的 Str 可含 NUL 等任意字节
+  （字节透明，`.len`/相等/哈希/编码都按字节）；把含 NUL 的 Str 当路径/URL 用仍被能力层拒绝。
 - `if <Bool> { } else { }`、`while <Bool> { }`：条件必须是 Bool，无真值性（E_SEMA_011）。
 - `for x in <List<T>> { }`（第 2 轮）：遍历列表，`x: T` 为每轮新建的
   不可变绑定（遮蔽同名外层变量）；迭代对象只求值一次，循环中对原
@@ -393,6 +395,47 @@ total = total + 1  // 只有 mut 可赋值
     （标签内引号感知、注释去除）；非标签起始的 `<` 与未闭合
     标签字面保留；script/style 文本保留、不解实体（与
     unescape 组合）；非 HTML parser。
+  - `hash.sha256(s)`→`Str`（第 8 轮）：小写 hex 摘要，下载校验对
+    checksum 文件直接比对。`hash.sha1(s)`/`hash.md5(s)` 同形——
+    旧校验和/旧签名兼容用，不是安全原语，新用途用 sha256。
+    `hash.hmac_sha256(key, msg)`→`Str`（hex）、
+    `hash.hmac_sha1(key, msg)`→`Str`：请求签名用；key 超过
+    64 字节先哈希（RFC 2104）。要 base64 形签名就组合：
+    `enc.base64_encode(enc.hex_decode(hash.hmac_sha256(k, m))?)`。
+    全部纯函数、无效应，按输入字节算（含 NUL 的 body 可直接哈希）。
+  - `enc.base64_encode(s)`→`Str`（第 8 轮）：标准字母表、带
+    padding、无换行。`enc.base64_url_encode(s)`→`Str`：
+    urlsafe 字母表（`-`/`_`）、不带 padding。
+    `enc.base64_decode(s)`/`enc.base64_url_decode(s)`→
+    `Result<Str, Err>`：严格解码——空白/换行不跳过、字母表
+    不混用（标准版拒 `-_`、url 版拒 `+/`）、padding 位置与
+    尾部位须规范（`Zh==` 这类非规范拼写拒绝），padding 可
+    省略；违例 Err `E_ENC_001`，message 带字节偏移、
+    `expected` 为 `valid base64`/`valid base64url`。
+    `enc.hex_encode(s)`→`Str`（小写）、
+    `enc.hex_decode(s)`→`Result<Str, Err>`（偶数长、大小写
+    均可、无 `0x`/空白，违例 `E_ENC_001`）。
+    `enc.url_encode(s)`→`Str`：RFC 3986 分量编码——
+    unreserved（`A-Za-z0-9-_.~`）直通、其余 `%XX` 大写，
+    空格是 `%20` 不是 `+`；拼查询串逐分量编码再 `&` 连接。
+    `enc.url_decode(s)`→`Result<Str, Err>`：`%XX` 解码且
+    `+` 读作空格（query/form 语义，与 encode 的 `%20`
+    不对称、明示）；截断/非法 `%` 转义 Err `E_ENC_001`。
+    解码结果可含 NUL（字节透明，见变量节）。
+  - `glob.match(pattern, path)`→`Result<Bool, Err>`（第 8 轮）：
+    纯函数路径模式匹配，path 是作用域相对路径（`walk` 的
+    输出形）。`*` 匹配单个分量内任意串（不跨 `/`），`?`
+    匹配一个码点（中文一字一个 `?`，同 `str.char_len`
+    口径），`[...]` 匹配一个码点（范围 `[a-z]`、`!` 取反、
+    `]` 作首字是字面量），`**` 作**完整分量**匹配零个或
+    多个完整分量：`**/*.log` 命中 `a.log` 与 `x/y/a.log`，
+    `a/**` 命中 `a` 本身与 `a` 下一切，`a/**/b` 命中 `a/b`。
+    无隐藏文件特例（`*` 命中 `.hidden`）、大小写敏感、
+    无转义机制（反斜杠是字面字节）。非法 pattern（空、
+    绝对路径、空/`.`/`..` 分量、`**` 出现在分量内部、
+    未闭合或逆序字符类）Err `E_GLOB_001`；非规范 path
+    （绝对、空/`.`/`..` 分量）直接不匹配返回 `false`。
+    DP 匹配，无指数回溯；pattern/path 超 4096 字节 Err `E_GLOB_001`。
   - 相等是深的：`[1,2]==[1,2]`、`some(p)==some(p)`、Map 与插入序无关地相等、
     结构体按字段递归相等（M5 前容器相等是表头字节比较，恒假，属 bug 已修）。
 - 能力方法：`net.get(url: Str)`→`Result<Response, Err>`（不跟随重定向）；
@@ -424,6 +467,22 @@ total = total + 1  // 只有 mut 可赋值
   列作用域内目录（rel 为 `"."` 表作用域根，或相对子目录），返回排序后
   的名字（不含 `.`/`..`）；词法+realpath 包含复查，符号链接子目录
   不能列到作用域外（Err E_CAP_001）。
+  `dir_in.walk(rel, max_depth, max_entries)`→
+  `Result<List<Str>, Err>`（第 8 轮，效应 `io.read`，每次调用
+  扣一次 `@limit`）：递归列目录，返回**作用域相对路径**
+  （可直接喂 `read`/`rename`/`remove`），文件/目录/符号链接
+  都列、排序升序，不含起始目录本身；rel 为 `"."` 或相对
+  子目录（`sub/../sub` 规范化后作前缀）。`max_depth`
+  [1, 64] 是搜索界（1 = 只列直接子项，更深的不列、不报错），
+  `max_entries` [1, 1000000] 是预算：超限 Err `E_BUDGET`
+  且不给部分列表（永不静默截断）；参数越界 Err `E_IO_003`。
+  **符号链接只列不跟**：链接目录（指内指外都一样）不下钻，
+  环路与链接逃逸都漏不出作用域外的名字；起始路径同
+  `list_dir` 做词法+realpath 包含复查（链接指向作用域外
+  Err `E_CAP_001`），打开后对 fd 再复查 realpath，下钻用
+  `O_NOFOLLOW`（中途被换成链接的目录拒绝跟随）。子目录
+  不可读/条目消失整次 Err `E_IO_002`，不给部分结果。
+  批量找文件形态：`walk` 后逐条 `glob.match("**/*.log", p)?`。
   目录元数据（M6）：`dir_in.realpath(rel)`→`Result<Str, Err>`（规范路径，
   可指向作用域外——只暴露存在性与规范拼写、不暴露内容，编译器靠它诊断
   import 符号链接逃逸）、`dir_in.stat(rel)`→`Result<Int, Err>`
@@ -576,6 +635,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_TIME_001 | time.parse 格式不符 / 字段越界（含闰年校验） |
 | E_CSV_001 | csv.parse 未闭合引号（第 3 轮） |
 | E_STR_002 | str.format 占位/参数不匹配或孤花括号、str.repeat 超大（结构化 panic，退出码 3；第 3 轮） |
+| E_ENC_001 | enc.*_decode 输入非法（字母表/空白/padding/百分号转义；message 带字节偏移，`expected` 为合法形描述；第 8 轮） |
+| E_GLOB_001 | glob.match pattern 非法（空/绝对/空或 ./.. 分量/** 非整分量/字符类畸形；第 8 轮） |
+| E_IO_003 | IoReadDir.walk 参数越界（max_depth [1, 64]、max_entries [1, 1000000]；超条目预算是 E_BUDGET；第 8 轮） |
 
 ## 运行时行为（M5，M8 更新）
 
@@ -700,6 +762,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   树内 `a/../b.txt` 合法。写语义同 io.write（首次截断、后续追加，按解析后完整路径计）。
   编译器自举用法：`io.read_dir("src")` 读多文件源码、`io.write_dir("build")` 写生成代码。
   旧单文件作用域不变。列目录用 `list_dir`（M8，见能力方法），同样受作用域复查。
+  递归列目录用 `walk`（第 8 轮）：起始路径包含复查同 `list_dir` 并对打开的 fd
+  复查 realpath，下钻 `openat(O_NOFOLLOW)`、符号链接只列不跟，深度是搜索界、
+  条数是预算（超限 `E_BUDGET` 无部分列表）。
   第 6 轮收紧：目录写（`write/append/open_writer/open_appender`）末段是符号链接时，
   其目标 realpath 必须在作用域内，否则 `E_CAP_001`（此前只查父目录、fopen 跟随
   末段链接可写出作用域，已修复）；`rename/remove` 作用于链接本身不变。

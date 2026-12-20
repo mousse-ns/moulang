@@ -1009,7 +1009,8 @@ static void undefined_name(Node *n, const char *name) {
   for (int i = 0; i < nfns && np < 240; i++) pool[np++] = fns[i].name;
   static const char *bi[] = {"ok","err","some","none","unit","json","map",
                              "str","list","err","option","result","int",
-                             "float","time","re","csv","html",NULL};
+                             "float","time","re","csv","html","hash","enc",
+                             "glob",NULL};
   for (int i = 0; bi[i] && np < 256; i++) pool[np++] = bi[i];
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", n, "defined name",
@@ -1022,13 +1023,14 @@ static void undefined_name(Node *n, const char *name) {
 static int is_module_name(const char *name) {
   static const char *mods[] = {"json","map","str","list","err","option",
                                "result","int","float","time","re","csv",
-                               "html",NULL};
+                               "html","hash","enc","glob",NULL};
   for (int i = 0; mods[i]; i++) if (!strcmp(name, mods[i])) return 1;
   return 0;
 }
 
 static const char *module_names[] = {"json","map","str","list","err",
-  "option","result","int","float","time","re","csv","html",NULL};
+  "option","result","int","float","time","re","csv","html","hash",
+  "enc","glob",NULL};
 
 /* `yaml.parse(...)`: base is neither a variable nor a module.
    The plain undefined-name diagnostic taught nothing here (its
@@ -1036,11 +1038,12 @@ static const char *module_names[] = {"json","map","str","list","err",
    module table so a zero-context reader can self-correct. */
 static void undefined_module_diag(Node *base) {
   char cand[512];
-  candidates_json(base->text, module_names, 13, cand, sizeof cand);
+  candidates_json(base->text, module_names, 16, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", base,
     "defined name or stdlib module",
     "stdlib modules are json/map/str/list/err/option/result/int/"
-    "float/time/re/csv/html; if you meant a value, declare it "
+    "float/time/re/csv/html/hash/enc/glob; if you meant a "
+    "value, declare it "
     "with let/mut first",
     cand, NULL,
     "undefined name '%s' (not a variable or stdlib module)",
@@ -1834,6 +1837,42 @@ static Type *check_call(Node *n) {
           return &ty_str;
         }
       }
+      if (!strcmp(mod, "hash")) {
+        if (!strcmp(m, "sha256") || !strcmp(m, "sha1") ||
+            !strcmp(m, "md5")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "hmac_sha256") || !strcmp(m, "hmac_sha1")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return &ty_str;
+        }
+      }
+      if (!strcmp(mod, "enc")) {
+        if (!strcmp(m, "base64_encode") ||
+            !strcmp(m, "base64_url_encode") ||
+            !strcmp(m, "hex_encode") || !strcmp(m, "url_encode")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "base64_decode") ||
+            !strcmp(m, "base64_url_decode") ||
+            !strcmp(m, "hex_decode") || !strcmp(m, "url_decode")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return ty_make(TY_RESULT, "Result", &ty_str, err_ty);
+        }
+      }
+      if (!strcmp(mod, "glob")) {
+        if (!strcmp(m, "match")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return ty_make(TY_RESULT, "Result", &ty_bool, err_ty);
+        }
+      }
       static const char *pool[] = {"int","str","float","bool","empty","put",
         "keys","find","slice","byte_at","intern","to_int","push","sort",
         "make","or","is_ok","split","trim","contains","join","to_float",
@@ -1849,7 +1888,10 @@ static Type *check_call(Node *n) {
         "bump","values","keys_by_value","captures","find_captures",
         "unescape","strip_tags","format_row","char_len","char_slice",
         "format_offset","parse_offset","copy","put_in_place",
-        "bump_in_place", "unwrap"};
+        "bump_in_place", "unwrap", "sha256", "sha1", "md5",
+        "hmac_sha256", "hmac_sha1", "base64_encode", "base64_decode",
+        "base64_url_encode", "base64_url_decode", "hex_encode",
+        "hex_decode", "url_encode", "url_decode", "match"};
       char cand[512];
       candidates_json(m, pool, (int)(sizeof pool / sizeof pool[0]),
                       cand, sizeof cand);
@@ -1870,7 +1912,11 @@ static Type *check_call(Node *n) {
         "max/floor/ceil/round/sqrt; time: "
         "format/parse/format_offset/parse_offset; re: "
         "find_all/is_match/replace/captures/find_captures; csv: "
-        "parse/format_row; html: unescape/strip_tags",
+        "parse/format_row; html: unescape/strip_tags; hash: "
+        "sha256/sha1/md5/hmac_sha256/hmac_sha1; enc: "
+        "base64_encode/base64_decode/base64_url_encode/"
+        "base64_url_decode/hex_encode/hex_decode/url_encode/"
+        "url_decode; glob: match",
         cand, NULL, "unknown function '%s.%s'", mod, m);
       for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
       return &ty_unknown;
@@ -2005,6 +2051,15 @@ static Type *check_call(Node *n) {
       Type *want[1] = {&ty_str};
       check_args(n, 1, want, 1, "IoReadDir.list_dir");
       require_effect("io.read", n, "IoReadDir.list_dir");
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_LIST, "List", &ty_str, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir") &&
+        !strcmp(m, "walk")) {
+      Type *want[3] = {&ty_str, &ty_int, &ty_int};
+      check_args(n, 1, want, 3, "IoReadDir.walk");
+      require_effect("io.read", n, "IoReadDir.walk");
       return ty_make(TY_RESULT, "Result",
                      ty_make(TY_LIST, "List", &ty_str, NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
@@ -3517,11 +3572,17 @@ static void gen_call_inner(Node *n) {
       fprintf(out, "mou_cap_io_read_dir%s(", !strcmp(m, "read") ? "" :
               !strcmp(m, "realpath") ? "_realpath" :
               !strcmp(m, "list_dir") ? "_list_dir" :
+              !strcmp(m, "walk") ? "_walk" :
               !strcmp(m, "open_reader") ? "_open_reader" :
               !strcmp(m, "stat_size") ? "_stat_size" :
               !strcmp(m, "stat_mtime") ? "_stat_mtime" : "_stat");
       gen_expr(base); fputs(", ", out);
-      gen_expr(n->kids[1]); fputc(')', out); return;
+      gen_expr(n->kids[1]);
+      if (!strcmp(m, "walk")) {
+        fputs(", ", out); gen_expr(n->kids[2]);
+        fputs(", ", out); gen_expr(n->kids[3]);
+      }
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir")) {
       if (!strcmp(m, "mkdir") || !strcmp(m, "remove") ||
@@ -4528,11 +4589,12 @@ static void asm_gen_call(Node *n, int dest) {
       { helper = !strcmp(m, "read") ? "mou_asm_cap_io_read_dir" :
                  !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath" :
                  !strcmp(m, "list_dir") ? "mou_asm_cap_io_read_dir_list_dir" :
+                 !strcmp(m, "walk") ? "mou_asm_cap_io_read_dir_walk" :
                  !strcmp(m, "open_reader") ? "mou_asm_cap_io_read_dir_open_reader" :
                  !strcmp(m, "stat_size") ? "mou_asm_cap_io_read_dir_stat_size" :
                  !strcmp(m, "stat_mtime") ? "mou_asm_cap_io_read_dir_stat_mtime"
                                         : "mou_asm_cap_io_read_dir_stat";
-        helper_args = 1; }
+        helper_args = !strcmp(m, "walk") ? 3 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
       { static char hbuf[128];
         if (!strcmp(m, "write")) helper = "mou_asm_cap_io_write_dir";

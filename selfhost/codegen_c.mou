@@ -481,10 +481,12 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         helper = "mou_cap_io_read_dir_stat_mtime"
       }
       if m == "list_dir" { helper = "mou_cap_io_read_dir_list_dir" }
+      if m == "walk" { helper = "mou_cap_io_read_dir_walk" }
       if m == "open_reader" {
         helper = "mou_cap_io_read_dir_open_reader"
       }
       helper_args = 1
+      if m == "walk" { helper_args = 3 }
     }
     if bkind == 11 && bname == "IoWriteDir" {
       if m == "mkdir" {

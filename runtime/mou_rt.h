@@ -397,6 +397,26 @@ MouResult mou_csv_parse(MouStr body);
 MouStr mou_csv_format_row(MouList fields);
 MouStr mou_html_unescape(MouStr s);
 MouStr mou_html_strip_tags(MouStr s);
+/* generality round 8: hash/enc/glob pure modules (hex digests,
+   strict decoders E_ENC_001, glob E_GLOB_001) and IoReadDir.walk
+   (budgeted recursion, symlinks listed never followed) */
+MouStr mou_hash_sha256(MouStr s);
+MouStr mou_hash_sha1(MouStr s);
+MouStr mou_hash_md5(MouStr s);
+MouStr mou_hash_hmac_sha256(MouStr key, MouStr msg);
+MouStr mou_hash_hmac_sha1(MouStr key, MouStr msg);
+MouStr mou_enc_base64_encode(MouStr s);
+MouResult mou_enc_base64_decode(MouStr s);
+MouStr mou_enc_base64_url_encode(MouStr s);
+MouResult mou_enc_base64_url_decode(MouStr s);
+MouStr mou_enc_hex_encode(MouStr s);
+MouResult mou_enc_hex_decode(MouStr s);
+MouStr mou_enc_url_encode(MouStr s);
+MouResult mou_enc_url_decode(MouStr s);
+MouResult mou_glob_match(MouStr pattern, MouStr path);
+MouResult mou_cap_io_read_dir_walk(MouCap cap, MouStr path,
+                                   int64_t max_depth,
+                                   int64_t max_entries);
 MouMap mou_map_bump(MouMap m, MouStr key, int64_t by);
 /* round 6 in-place accumulator update: existing key allocates
    nothing, insert copies the key once; older headers may observe
@@ -642,6 +662,23 @@ void mou_asm_json_get_str(MouVal *out, MouVal *j, MouVal *key);
 void mou_asm_json_get_float(MouVal *out, MouVal *j, MouVal *key);
 void mou_asm_json_get_bool(MouVal *out, MouVal *j, MouVal *key);
 void mou_asm_csv_parse(MouVal *out, MouVal *body);
+void mou_asm_hash_sha256(MouVal *out, MouVal *s);
+void mou_asm_hash_sha1(MouVal *out, MouVal *s);
+void mou_asm_hash_md5(MouVal *out, MouVal *s);
+void mou_asm_hash_hmac_sha256(MouVal *out, MouVal *key, MouVal *msg);
+void mou_asm_hash_hmac_sha1(MouVal *out, MouVal *key, MouVal *msg);
+void mou_asm_enc_base64_encode(MouVal *out, MouVal *s);
+void mou_asm_enc_base64_decode(MouVal *out, MouVal *s);
+void mou_asm_enc_base64_url_encode(MouVal *out, MouVal *s);
+void mou_asm_enc_base64_url_decode(MouVal *out, MouVal *s);
+void mou_asm_enc_hex_encode(MouVal *out, MouVal *s);
+void mou_asm_enc_hex_decode(MouVal *out, MouVal *s);
+void mou_asm_enc_url_encode(MouVal *out, MouVal *s);
+void mou_asm_enc_url_decode(MouVal *out, MouVal *s);
+void mou_asm_glob_match(MouVal *out, MouVal *pattern, MouVal *path);
+void mou_asm_cap_io_read_dir_walk(MouVal *out, MouVal *cap,
+                                  MouVal *path, MouVal *max_depth,
+                                  MouVal *max_entries);
 void mou_asm_csv_format_row(MouVal *out, MouVal *fields);
 void mou_asm_html_unescape(MouVal *out, MouVal *s);
 void mou_asm_html_strip_tags(MouVal *out, MouVal *s);

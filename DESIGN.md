@@ -781,3 +781,33 @@ Pager 句柄两种形态：游标（模板占位+点分 JSON 字段）与
 sleep_ms 与 option.unwrap。明确不做：连接复用/并发、
 Link 头游标、Retry-After HTTP-date、非 JSON 分页体。
 版本续记未发布 1.2。
+
+## 通用性打磨第 8 轮决议：哈希/编码 + glob/目录递归（2026-12-20）
+
+场景证据先行（探针不进仓库，结论进 SCENARIOS.md 第 8 轮）：
+`hash.sha256`/`enc.base64_encode`/`enc.url_encode` 编译期
+E_SEMA_001（模块不存在），`IoReadDir.glob/walk` E_SEMA_006；
+此前下载校验靠 proc 外部 sha256sum（多一个 proc cap + 临时
+文件），查询串百分号转义手写，递归找文件靠 list_dir+stat
+手滚且 stat 跟随链接、环路无防护。
+
+决议（通解）：纯函数模块 hash/enc/glob（无效应、无 cap，
+契约里可用）；摘要一律小写 hex（checksum 文件形），
+md5/sha1 只作旧兼容并明示，HMAC 给签名场景（sha256 默认、
+sha1 旧 API），base64 形签名用 hex_decode 组合而非再加
+API 变体。解码严格且结构化报错（E_ENC_001 带偏移）：
+空白不跳过、字母表不混用、padding 位规范——签名/校验
+场景里宽容解码等于多义。url 编码取 RFC 3986 分量形
+（空格 %20），解码接受 form 的 `+` 并明示不对称。解码
+产出字节透明 Str（含 NUL，与 io/net body 同口径），
+SPEC 的 NUL 禁令收窄为字面量。glob 只做纯匹配
+（`*`/`?`/`[...]` 分量内、`?` 按码点、`**` 整分量零到
+多分量、非法 pattern E_GLOB_001、DP 无回溯），递归
+列目录挂 IoReadDir.walk（作用域相对路径可直接喂
+read/rename）：深度是搜索界不报错、条数是预算超限
+E_BUDGET 无部分列表（同 Pager 不静默截断），符号链接
+只列不跟（环路/逃逸一并关掉），起始包含复查同 list_dir
+并对 fd 复查 realpath、下钻 O_NOFOLLOW 防中途换链接。
+不做：cap.glob 便利组合（walk+glob.match 已组合，一种
+操作一个入口）、字符类转义、隐藏文件特例、并发遍历。
+版本续记未发布 1.2。

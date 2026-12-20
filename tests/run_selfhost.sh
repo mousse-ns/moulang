@@ -48,7 +48,8 @@ GEN_SUBSET="examples/hello.mou examples/price_watch_local.mou
   tests/asm_edge.mou examples/fetch_report.mou tests/m6_sys.mou
   tests/m8_stdlib.mou tests/m11_stdlib.mou tests/m12_stdlib.mou tests/m12_proc.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou
   tests/m14_stream.mou tests/m14_atomic_lock.mou scenarios/stream_log.mou
-  tests/m15_net_session.mou tests/m15_net_bytes.mou"
+  tests/m15_net_session.mou tests/m15_net_bytes.mou
+  tests/m16_stdlib.mou tests/m16_walk.mou"
 
 # ast_parity <compiler> <label>: AST stdout, diagnostics stderr and
 # exit code must match the bootstrap on every file.

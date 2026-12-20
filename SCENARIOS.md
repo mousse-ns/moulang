@@ -598,3 +598,29 @@ Pager 游标/页码两形态（max_pages/max_bytes 预算、游标
 页码拼全 sum=60、游标环路 E_NET_003、max_pages/
 max_bytes/deadline/@limit/net_bytes 超限均 E_BUDGET。
 剩余：Link 头游标、连接复用、并发（明确不做）。
+
+## 第 8 轮：哈希/编码 + glob/目录递归（2026-12-20）
+
+探针证据：`hash.sha256`/`enc.base64_encode`/`enc.url_encode`
+编译期 E_SEMA_001（fix_hint 列出现有模块表、无 hash/enc），
+`caps.inp.glob("**/*.log", 100)` 与 `caps.inp.walk(".", 8, 1000)`
+E_SEMA_006。此前形态：下载校验靠 proc 调外部 sha256sum
+（proc_orchestrate 场景即如此，多声明一个 proc cap 且要
+落临时文件），URL query 百分号转义手写，递归找文件靠
+list_dir+stat 手滚——stat 跟随符号链接，链接环路/指向
+作用域外的目录都会被手滚递归跟进去，无深度/条数预算。
+
+补能力（CHANGELOG 未发布 1.2 第 8 轮）：hash（sha256/
+sha1/md5 hex 摘要、hmac_sha256/hmac_sha1 签名）、enc
+（base64/base64url/hex/url 编解码，严格解码 E_ENC_001）、
+glob.match（分量语义 + `**` 整分量，E_GLOB_001）、
+IoReadDir.walk（深度搜索界 + 条数预算 E_BUDGET、符号
+链接只列不跟、fd realpath 复查 + O_NOFOLLOW 下钻）。
+回归：`tests/m16_stdlib.mou` 标准向量（FIPS 180-4、
+RFC 1321/2104/2202/4231/4648、56 字节填充边界、百万
+'a'、256 字节全值经 hex/base64/sha256）与负面表，
+`tests/run_m16.sh` 双后端 + 链接逃逸 fixture（指外
+链接起始 walk E_CAP_001、链接目录不下钻、预算/参数
+负面）+ ASan 运行时 + E_ENC_001 诊断形状断言。
+剩余：压缩/zip、SQLite 仍无（proc 绕）；Bytes 类型仍
+无操作入口（二进制靠 Str 字节透明，本轮文档化）。

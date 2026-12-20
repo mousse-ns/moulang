@@ -1,0 +1,91 @@
+program m16_walk {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout"), inp: io.read_dir("root") }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+fn err_code(r: Result<List<Str>, Err>) -> Str {
+  let e = result.error(r)
+  if option.is_none(e) { return "ok" }
+  return option.or(e, err.make("", "")).code
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write, io.read]
+  requires true
+{
+  mut f = ""
+  // full recursion: sorted, scope-relative, symlinks listed but
+  // never descended (no link_dir_in/*, no link_out/secret.log)
+  let all = caps.inp.walk(".", 10, 1000)?
+  f = check(f, str.join(all, ",") ==
+    ".hidden,a.log,b.txt,empty,link_broken,link_dir_in," +
+    "link_file,link_out,sub,sub/c.log,sub/deep,sub/deep/d.log," +
+    "sub/deep/e.txt", "walk-full")
+  // depth bound: 1 = direct children only
+  let shallow = caps.inp.walk(".", 1, 1000)?
+  f = check(f, str.join(shallow, ",") ==
+    ".hidden,a.log,b.txt,empty,link_broken,link_dir_in," +
+    "link_file,link_out,sub", "walk-depth1")
+  let two = caps.inp.walk(".", 2, 1000)?
+  f = check(f, list.contains(two, "sub/deep") &&
+    !list.contains(two, "sub/deep/d.log"), "walk-depth2")
+  // start subdirectory: paths stay scope-relative (read/rename-ready)
+  let sub = caps.inp.walk("sub", 10, 1000)?
+  f = check(f, str.join(sub, ",") ==
+    "sub/c.log,sub/deep,sub/deep/d.log,sub/deep/e.txt", "walk-subdir")
+  let norm = caps.inp.walk("sub/../sub", 10, 1000)?
+  f = check(f, norm == sub, "walk-normalized-prefix")
+  // start through a symlink that stays inside the scope is
+  // allowed (same as list_dir); only escapes are refused
+  let via_link = caps.inp.walk("link_dir_in", 10, 1000)?
+  f = check(f, str.join(via_link, ",") ==
+    "link_dir_in/c.log,link_dir_in/deep,link_dir_in/deep/d.log," +
+    "link_dir_in/deep/e.txt", "walk-symlink-start-inside")
+  // batch-find composition: walk + glob.match
+  mut logs: List<Str> = []
+  for p in all {
+    if glob.match("**/*.log", p)? { logs = list.push(logs, p) }
+  }
+  f = check(f, str.join(logs, ",") ==
+    "a.log,sub/c.log,sub/deep/d.log", "walk-glob-logs")
+  // entry budget: exceeding is Err E_BUDGET, no partial list
+  f = check(f, err_code(caps.inp.walk(".", 10, 3)) == "E_BUDGET",
+    "walk-budget-entries")
+  f = check(f, err_code(caps.inp.walk(".", 10, 13)) == "ok",
+    "walk-budget-exact")
+  // parameter ranges are structured Err E_IO_003
+  f = check(f, err_code(caps.inp.walk(".", 0, 10)) == "E_IO_003",
+    "walk-depth-zero")
+  f = check(f, err_code(caps.inp.walk(".", 65, 10)) == "E_IO_003",
+    "walk-depth-too-deep")
+  f = check(f, err_code(caps.inp.walk(".", 10, 0)) == "E_IO_003",
+    "walk-entries-zero")
+  f = check(f, err_code(caps.inp.walk(".", 10, 1000001)) == "E_IO_003",
+    "walk-entries-too-many")
+  // scope escapes: .., absolute, symlinked start pointing outside
+  f = check(f, err_code(caps.inp.walk("../outside", 10, 100)) ==
+    "E_CAP_001", "walk-escape-dotdot")
+  f = check(f, err_code(caps.inp.walk("/etc", 10, 100)) == "E_CAP_001",
+    "walk-escape-absolute")
+  f = check(f, err_code(caps.inp.walk("link_out", 10, 100)) ==
+    "E_CAP_001", "walk-escape-symlink-start")
+  f = check(f, err_code(caps.inp.walk("sub/../../outside", 10, 100)) ==
+    "E_CAP_001", "walk-escape-nested-dotdot")
+  // missing / not-a-directory start
+  f = check(f, err_code(caps.inp.walk("nope", 10, 100)) == "E_IO_002",
+    "walk-missing")
+  f = check(f, err_code(caps.inp.walk("a.log", 10, 100)) == "E_IO_002",
+    "walk-not-dir")
+  // download-verify shape: read bytes, compare digest to the
+  // published checksum (fixture a.log is "hello\n")
+  let body = caps.inp.read("a.log")?
+  f = check(f, hash.sha256(body) ==
+    "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    "verify-sha256")
+  caps.stdout.write("m16_walk failures=[" + f + "]\n")?
+  return ok(unit)
+}

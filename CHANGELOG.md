@@ -4,7 +4,30 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
-## 未发布 1.2 — 通用性打磨第 6–7 轮（2026-12-20）
+## 未发布 1.2 — 通用性打磨第 6–8 轮（2026-12-20）
+
+第 8 轮：哈希/编码 + glob/目录递归。新增纯模块 `hash`
+（`sha256/sha1/md5` 小写 hex 摘要、`hmac_sha256/hmac_sha1`
+请求签名；md5/sha1 明示仅旧校验和/旧签名兼容）、`enc`
+（`base64_encode/decode`、`base64_url_encode/decode`、
+`hex_encode/decode`、`url_encode/decode`；解码严格——空白
+不跳过、字母表不混用、padding 规范，违例新码 `E_ENC_001`
+带字节偏移与 `expected`；url 编码 RFC 3986 分量形、空格
+`%20`，解码 `+` 读作空格明示不对称；解码结果字节透明
+可含 NUL，base64 形签名靠 hex_decode 组合）、`glob`
+（`glob.match(pattern, path)`→`Result<Bool, Err>`：`*`/`?`/
+`[...]` 不跨分量、`?` 与字符类按码点、`**` 整分量匹配
+零到多分量，非法 pattern 新码 `E_GLOB_001`，DP 无回溯）。
+新增 `IoReadDir.walk(rel, max_depth, max_entries)`：
+递归列作用域相对路径（排序、文件/目录/链接都列），深度
+[1, 64] 是搜索界、条数 [1, 1000000] 是预算（超限
+`E_BUDGET` 无部分列表，参数越界新码 `E_IO_003`）；
+符号链接只列不跟，起始路径词法+realpath 复查并对打开
+的 fd 复查，下钻 `O_NOFOLLOW`。回归 `tests/m16_stdlib.mou`
+（FIPS/RFC 已知向量、256 字节全值、严格解码负面、glob
+语义表）+ `tests/run_m16.sh`（双后端、链接逃逸负面、
+ASan 运行时、诊断形状），进 make test 与 selfhost
+生成代码对照子集。
 
 第 7 轮：net 重试/退避/限速 + 分页迭代。新增句柄类型
 `NetSession/Pager`：`net.open_session(min_interval_ms,
