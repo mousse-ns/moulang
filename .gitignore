@@ -6,3 +6,4 @@ bench/work/
 bench/results/
 __pycache__/
 dist/
+scenarios/work/

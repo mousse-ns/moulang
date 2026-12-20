@@ -1,0 +1,144 @@
+// Scenario: convert CSV (quoted commas, doubled quotes, embedded
+// newline, empty fields) to JSON Lines, plus numeric column stats.
+// No csv module and no json serializer: both are hand-rolled here.
+program csv_json_scenario {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("scenarios/fixtures"),
+    out_dir: io.write_dir("scenarios/work"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+struct Csv { rows: List<List<Str>> }
+
+// Byte-at-a-time CSV state machine (RFC 4180 subset).
+fn parse_csv(body: Str) -> Csv {
+  mut rows: List<List<Str>> = []
+  mut row: List<Str> = []
+  mut field = ""
+  mut in_quotes = false
+  mut i = 0
+  while i < body.len {
+    let b = str.byte_at(body, i)
+    if in_quotes {
+      if b == 34 {
+        if i + 1 < body.len && str.byte_at(body, i + 1) == 34 {
+          field = field + "\""
+          i = i + 1
+        } else {
+          in_quotes = false
+        }
+      } else {
+        field = field + str.slice(body, i, i + 1)
+      }
+    } else {
+      if b == 34 && field.len == 0 {
+        in_quotes = true
+      } else {
+        if b == 44 {
+          row = list.push(row, field)
+          field = ""
+        } else {
+          if b == 10 {
+            row = list.push(row, field)
+            field = ""
+            rows = list.push(rows, row)
+            row = []
+          } else {
+            if b != 13 {
+              field = field + str.slice(body, i, i + 1)
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  if field.len > 0 || row.len > 0 {
+    row = list.push(row, field)
+    rows = list.push(rows, row)
+  }
+  return Csv { rows: rows }
+}
+
+fn json_escape(s: Str) -> Str {
+  mut out = ""
+  mut i = 0
+  while i < s.len {
+    let b = str.byte_at(s, i)
+    if b == 34 { out = out + "\\\"" }
+    if b == 92 { out = out + "\\\\" }
+    if b == 10 { out = out + "\\n" }
+    if b == 9 { out = out + "\\t" }
+    if b == 13 { out = out + "\\r" }
+    if b != 34 && b != 92 && b != 10 && b != 9 && b != 13 {
+      out = out + str.slice(s, i, i + 1)
+    }
+    i = i + 1
+  }
+  return out
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let csv = parse_csv(caps.inp.read("data.csv")?)
+  let header = csv.rows[0]
+  mut amount_col = 0 - 1
+  mut i = 0
+  while i < header.len {
+    if header[i] == "amount" { amount_col = i }
+    i = i + 1
+  }
+  mut out = ""
+  mut count = 0
+  mut n_amount = 0
+  mut sum = 0.0
+  mut min_v = 0.0
+  mut max_v = 0.0
+  i = 1
+  while i < csv.rows.len {
+    let row = csv.rows[i]
+    mut line = "{"
+    mut j = 0
+    while j < header.len {
+      if j > 0 { line = line + ", " }
+      let value = option.or(row.get(j), "")
+      line = line + "\"" + json_escape(header[j]) + "\": "
+      if j == amount_col && value.len > 0 {
+        let amount = str.to_float(value)?
+        // Float.str is %g ("80"), JSON consumers expect "80.0"
+        mut amount_text = amount.str
+        if !str.contains(amount_text, ".") &&
+            !str.contains(amount_text, "e") {
+          amount_text = amount_text + ".0"
+        }
+        line = line + amount_text
+        sum = sum + amount
+        if n_amount == 0 || amount < min_v { min_v = amount }
+        if n_amount == 0 || amount > max_v { max_v = amount }
+        n_amount = n_amount + 1
+      } else {
+        if j == amount_col {
+          line = line + "null"
+        } else {
+          line = line + "\"" + json_escape(value) + "\""
+        }
+      }
+      j = j + 1
+    }
+    out = out + line + "}\n"
+    count = count + 1
+    i = i + 1
+  }
+  let avg = sum / int.to_float(n_amount)
+  out = out + "# rows=" + count.str +
+    " amount_sum=" + float.format_fixed(sum, 2) +
+    " amount_avg=" + float.format_fixed(avg, 2) +
+    " amount_min=" + float.format_fixed(min_v, 2) +
+    " amount_max=" + float.format_fixed(max_v, 2) + "\n"
+  caps.out_dir.write("data.jsonl", out)?
+  caps.stdout.write(out)?
+  return ok(unit)
+}

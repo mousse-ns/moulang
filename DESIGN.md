@@ -656,3 +656,37 @@ M7 节定的达标标准是「目标全达或仅剩明确记录的未达项且
 验收：`make test` 全绿、`make selfhost` 完整 A/B 逐字节
 一致、`make dist` 产物清单与 `sha256sum -c` 验证（数字见
 提交汇报）。tag 与 Release 由协调者验收后打。
+
+## 通用性打磨（第 1 轮：场景覆盖矩阵，2026-12-20）
+
+v1.0.0 后第一轮通用性实测：8 个 agent 日常胶水场景（抓取+
+报告、日志批处理、API 数据拼装、文件整理/批量改名、
+JSON/CSV 转换、定时检查+diff 告警、文本抽取汇总、子进程
+编排）各写一份 Moulang 和一份同输入同输出的 Python，合成
+fixture、离线可跑，程序在 scenarios/（通解命名），验证脚本
+scenarios/run_scenarios.sh 已接入 make test（stdout 逐字一致
++ 退出码一致 + 副作用差距单独断言）。完整矩阵、逐场景缺口、
+探针证据见 SCENARIOS.md。要点：
+
+- 8/8 核心逻辑跑通、输出与 Python 逐字一致；行数合计
+  1052 vs 250（4.21×，bench 窄口径任务为 1.60–1.78×，
+  差距主要来自 Python 标准库模块）。
+- 2 个场景终态不对（S1）：文件整理无 rename/delete 只能
+  复制（原件 8/8 留下）；定时检查无跨运行 append（历史
+  日志每跑一次截断，实测 2 跑剩 1 行 vs Python 2 行）。
+- 其余 S1：net 只有 GET（无 POST/请求头/重定向跟随/响应
+  头，本地探针 302 原样返回）；caps 作用域编译期字面量
+  （通用工具改不了目标路径/host/命令）；Err 不可达，
+  批处理无法 log-and-continue 并报原因。
+- S2 手滚项：无正则（文本抽取 8.60× 全场最痛）、JSON
+  只进不出（无 stringify/类型查询）、字符串库薄
+  （replace/lower/starts_with 缺位，helper 在场景间重复
+  手写）、无 CSV/HTML 模块、日期时间只有 epoch 秒、
+  proc 无 stdin 管道/env/cwd/并行、stat 无 size/mtime。
+- 意外可用但未文档化：io.read("/dev/stdin")、二进制经
+  Str 字节透明复制（全字节值 sha256 一致）、Option 存在性
+  `m.get(k) != none()`。Bytes 类型无任何操作入口。
+- 本轮只记录不补能力。下一轮候选与排序见 SCENARIOS.md
+  末节，与 1.1+ 队列（内存回收、record update）并行评估；
+  其中 rename/remove/append、result.err、str 小件、
+  json.stringify 是小步加法，正则与 net 扩展要单独审计。

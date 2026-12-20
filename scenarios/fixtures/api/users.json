@@ -1,0 +1,1 @@
+[{"email":"u1@example.com","id":1,"name":"user-001","region":"eu","tags":["beta"]},{"email":null,"id":2,"name":"user-002","region":"us","tags":[]},{"id":3,"name":"user-003","region":"eu","tags":["beta","vip"]},{"email":"u4@example.com","id":4,"name":"user-004","region":"ap","tags":[]}]

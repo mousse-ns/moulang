@@ -1,0 +1,61 @@
+// Scenario: orchestrate external tools per file (wc, grep,
+// sha256sum), aggregate results, tolerate a non-zero exit
+// (grep finds nothing). Each command needs its own capability
+// declaration: the command set is fixed at compile time, there
+// is no stdin pipe, env/cwd control, parallelism, or timeout knob.
+program proc_orchestrate_scenario {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("scenarios/fixtures/proc"),
+    wc: proc.allow("wc"),
+    grep: proc.allow("grep"),
+    sha: proc.allow("sha256sum"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn first_field(s: Str) -> Str {
+  return str.split(str.trim(s), " ")[0]
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write, proc]
+  requires true
+{
+  let entries = caps.inp.list_dir(".")?
+  mut report = "# Proc report\n\n"
+  mut total_lines = 0
+  mut total_todos = 0
+  mut i = 0
+  while i < entries.len {
+    let name = entries[i]
+    let path = "scenarios/fixtures/proc/" + name
+    let wc = caps.wc.run(["-l", path])?
+    if wc.exit_code != 0 {
+      return err(err.make("E_SCENARIO",
+        "wc failed for " + name + ": " + wc.stderr))
+    }
+    let lines = str.to_int(first_field(wc.stdout))?
+    let grep = caps.grep.run(["-c", "TODO", path])?
+    // grep exit 1 = no matches, still Ok(ProcResult) with count 0
+    mut todos = 0
+    if grep.exit_code == 0 {
+      todos = str.to_int(str.trim(grep.stdout))?
+    }
+    let sha = caps.sha.run([path])?
+    if sha.exit_code != 0 {
+      return err(err.make("E_SCENARIO",
+        "sha256sum failed for " + name + ": " + sha.stderr))
+    }
+    let digest = str.slice(first_field(sha.stdout), 0, 12)
+    report = report + "- " + name + ": lines=" + lines.str +
+      " todos=" + todos.str + " sha256=" + digest + "\n"
+    total_lines = total_lines + lines
+    total_todos = total_todos + todos
+    i = i + 1
+  }
+  report = report + "\ntotal_lines: " + total_lines.str + "\n"
+  report = report + "total_todos: " + total_todos.str + "\n"
+  caps.stdout.write(report)?
+  return ok(unit)
+}

@@ -1,0 +1,7 @@
+name,city,amount,note
+"Alpha, Inc",Berlin,120.50,"said ""hello"""
+Beta,Paris,80.00,plain
+Gamma,"New York",200.25,"line one
+line two"
+Delta,Berlin,,empty amount
+Epsilon,Madrid,49.75,

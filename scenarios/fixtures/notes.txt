@@ -1,0 +1,8 @@
+Meeting notes 2026-01-05 with Alice <alice@example.com> and bob@test.org.
+Follow up by 2026-01-12, see https://example.com/docs/guide and http://status.example.net/health.
+TODO: [P1] send summary to alice@example.com
+TODO: [P0] fix login redirect
+TODO: [P2] archive old notes (2025-12-31)
+Contact CAROL@example.com or alice@example.com again.
+Reference https://example.com/docs/guide duplicated.
+Not a date: 2026-13-45 and not-an-email@ and plain text.

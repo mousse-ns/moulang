@@ -1,0 +1,10 @@
+2026-01-01T09:15:00 INFO api request ok ms=12
+2026-01-01T09:16:00 INFO api request ok ms=9
+2026-01-01T09:17:00 WARN api slow query ms=900
+2026-01-01T10:01:00 ERROR api db timeout id=101
+2026-01-01T10:02:00 ERROR api db timeout id=102
+2026-01-01T10:03:00 INFO worker job done ms=50
+this line is malformed
+2026-01-01T11:00:00 ERROR worker disk full id=7
+    at worker.write (worker.py:10)
+    at worker.main (worker.py:20)

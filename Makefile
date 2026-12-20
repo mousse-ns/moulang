@@ -131,6 +131,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	if sh tests/run_m3_net_bytes.sh > "$$TMP/err" 2>&1; then echo "PASS m3 net_bytes (exit 1)"; else echo "FAIL m3 net_bytes"; cat "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_asm_parity.sh > "$$TMP/asm_parity.log" 2>&1; then cat "$$TMP/asm_parity.log"; else cat "$$TMP/asm_parity.log"; echo "FAIL asm parity suite"; fail=1; fi; \
 	if sh tests/run_m5.sh > "$$TMP/m5.log" 2>&1; then cat "$$TMP/m5.log"; else cat "$$TMP/m5.log"; echo "FAIL m5 suite"; fail=1; fi; \
+	if sh scenarios/run_scenarios.sh > "$$TMP/scenarios.log" 2>&1; then cat "$$TMP/scenarios.log"; else cat "$$TMP/scenarios.log"; echo "FAIL scenarios suite"; fail=1; fi; \
 	if ./mouc build tests/m6_sys.mou -o build/m6_sys 2>"$$TMP/err" && \
 	   MOU_TEST_HOME=hello-home ./build/m6_sys > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q 'home=hello-home missing=unset kind=1 dkind=2 mkind=2 isok=true' "$$TMP/out" && \

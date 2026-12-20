@@ -1,0 +1,140 @@
+// Scenario: fetch a table page (offline snapshot fixture standing in
+// for net.get) and write a Markdown report sorted by current value,
+// with change percent and threshold alerts. Generic rows: no label
+// is hard-coded. Run from repo root via scenarios/run_scenarios.sh.
+program fetch_report_scenario {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("scenarios/fixtures"),
+    out_dir: io.write_dir("scenarios/work"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn replace_all(s: Str, from: Str, to: Str) -> Str {
+  return str.join(str.split(s, from), to)
+}
+
+fn unescape_html(s: Str) -> Str {
+  mut out = replace_all(s, "&quot;", "\"")
+  out = replace_all(out, "&lt;", "<")
+  out = replace_all(out, "&gt;", ">")
+  out = replace_all(out, "&#39;", "'")
+  out = replace_all(out, "&amp;", "&")
+  return out
+}
+
+fn strip_tags(s: Str) -> Str {
+  mut out = ""
+  mut i = 0
+  mut in_tag = false
+  while i < s.len {
+    let b = str.byte_at(s, i)
+    if b == 60 { in_tag = true }
+    if !in_tag { out = out + str.slice(s, i, i + 1) }
+    if b == 62 { in_tag = false }
+    i = i + 1
+  }
+  return out
+}
+
+fn cell_text(raw: Str) -> Str {
+  return str.trim(unescape_html(strip_tags(raw)))
+}
+
+fn parse_number(raw: Str) -> Result<Float, Err> {
+  return str.to_float(replace_all(str.trim(raw), ",", ""))
+}
+
+struct Row { name: Str, current: Float, previous: Float }
+struct Rows { rows: List<Row> }
+
+fn parse_rows(body: Str) -> Result<Rows, Err> {
+  mut rows: List<Row> = []
+  mut pos = 0
+  mut done = false
+  while !done {
+    let tr = str.find(body, "<tr>", pos)
+    if tr < 0 { done = true }
+    if !done {
+      let tr_end = str.find(body, "</tr>", tr)
+      if tr_end < 0 { done = true }
+      if !done {
+        mut cells: List<Str> = []
+        mut cpos = tr
+        mut cdone = false
+        while !cdone {
+          let td = str.find(body, "<td>", cpos)
+          if td < 0 || td > tr_end { cdone = true }
+          if !cdone {
+            let td_end = str.find(body, "</td>", td)
+            if td_end < 0 || td_end > tr_end {
+              return err(err.make("E_SCENARIO", "unclosed table cell"))
+            }
+            cells = list.push(cells,
+              cell_text(str.slice(body, td + 4, td_end)))
+            cpos = td_end + 5
+          }
+        }
+        if cells.len == 3 {
+          rows = list.push(rows, Row { name: cells[0],
+            current: parse_number(cells[1])?,
+            previous: parse_number(cells[2])? })
+        }
+        pos = tr_end + 5
+      }
+    }
+  }
+  return ok(Rows { rows: rows })
+}
+
+fn pct_text(pct: Float) -> Str {
+  if pct >= 0.0 { return "+" + float.format_fixed(pct, 1) + "%" }
+  return float.format_fixed(pct, 1) + "%"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let body = caps.inp.read("table.html")?
+  let parsed = parse_rows(body)?
+  mut names: List<Str> = []
+  mut currents: List<Float> = []
+  mut previouses: List<Float> = []
+  mut neg_cents: List<Int> = []
+  mut i = 0
+  while i < parsed.rows.len {
+    let row = parsed.rows[i]
+    names = list.push(names, row.name)
+    currents = list.push(currents, row.current)
+    previouses = list.push(previouses, row.previous)
+    neg_cents = list.push(neg_cents,
+      0 - float.to_int(row.current * 100.0))
+    i = i + 1
+  }
+  names = list.sort_by(names, neg_cents)
+  currents = list.sort_by(currents, neg_cents)
+  previouses = list.sort_by(previouses, neg_cents)
+  mut report = "# Table report\n\nrows: " + names.len.str + "\n\n"
+  report = report + "| Item | Current | Previous | Change |\n"
+  report = report + "|---|---|---|---|\n"
+  mut alerts = ""
+  i = 0
+  while i < names.len {
+    let pct = (currents[i] - previouses[i]) / previouses[i] * 100.0
+    report = report + "| " + names[i] + " | " +
+      float.format_fixed(currents[i], 2) + " | " +
+      float.format_fixed(previouses[i], 2) + " | " +
+      pct_text(pct) + " |\n"
+    if pct >= 10.0 || pct <= 0.0 - 10.0 {
+      alerts = alerts + "- " + names[i] + ": " + pct_text(pct) + "\n"
+    }
+    i = i + 1
+  }
+  report = report + "\n## Alerts (|change| >= 10%)\n\n"
+  if alerts.len == 0 { alerts = "- none\n" }
+  report = report + alerts
+  caps.out_dir.write("fetch_report.md", report)?
+  caps.stdout.write(report)?
+  return ok(unit)
+}
