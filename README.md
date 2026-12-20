@@ -53,15 +53,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：v1.0 仅 Linux x86-64；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.2.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.0.0-linux-x86_64.tar.gz`）：
+`moulang-1.2.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.0.0-linux-x86_64/
+moulang-1.2.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -77,22 +77,24 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
-v1.0.0（M10 收尾，2026-12-20）：运行时诊断 `expected` 定版
-（E_CAP_001 填声明 scope、E_BUDGET 填上限描述）、发布形态
-定版（`make dist` + SHA256SUMS）、平台明写仅 Linux x86-64
-（ARM64 未验证）、`mem_mb` 累计分配语义定版；兼容承诺见
-SPEC_FOR_AI.md。M9 全量复测：三类场景任务（抓取报告、日志
-批处理、API 数据拼装）同输入同输出对比 Python，Moulang
-均更快；9 项目标 6 项全达、3 项半达。还输的如实记着：
-自编峰值内存 378MiB、mouc 体积 985KB、日志任务 RSS 高于
-Python。数据与方法见 [BENCH.md](BENCH.md)，版本记录见
-[CHANGELOG.md](CHANGELOG.md)，设计决议见 [DESIGN.md](DESIGN.md)。
-未发布 1.2（第 6–7 轮）：流式读写（Reader/Writer 句柄、
-next_lines chunk、借用视图）、原子写（临时文件+rename）、
-flock 文件锁；1M 行日志流式版内存 2130MiB→12–24MiB、
-mem_mb 16 通过（逐行 re.captures 形态仍输，见 BENCH.md）。
-net 会话重试/退避/限速（NetSession）+ 游标/页码分页
-（Pager，预算与环路保护）、clock.now_ms/sleep_ms。
+v1.2.0（2026-12-20）：v1.0.0 后八轮通用性打磨定版
+（原未发布 1.1 的第 1–5 轮一并并入）。标准库大补
+（re/csv/html/json/time/str/list、hash/enc/glob）、
+io rename/remove/append + 目录递归 walk、net.request
++ 显式代理出口 + 会话重试/退避/限速 + 游标/页码分页、
+流式读写（Reader/Writer、next_lines chunk、借用视图）、
+原子写 + flock 文件锁、cap.narrow、for-in、
+proc.run_with。场景矩阵复测：原 8 场景对 Python 同输入
+同输出 8/8 逐字一致，行数 533 vs 250（2.13×）；含流式
+场景 9/9，621 vs 300（2.07×）。1M 行日志流式版内存
+2130MiB→12–24MiB、mem_mb 16 通过。还输的如实记着：
+逐行 re.captures 形态 12.5s/375MiB（Python 2.85s/
+13.0MiB）、无生态库、无 REPL、proc 无并行/长驻。
+验收：make test 382 PASS、make selfhost 551 PASS
+A/B 逐字节一致、CI 绿。平台仅 Linux x86-64（ARM64
+未验证）；兼容承诺见 SPEC_FOR_AI.md。数据与方法见
+[BENCH.md](BENCH.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)，
+设计决议与诚实评估见 [DESIGN.md](DESIGN.md)。
 
 ## 文档
 

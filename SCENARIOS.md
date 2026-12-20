@@ -624,3 +624,17 @@ RFC 1321/2104/2202/4231/4648、56 字节填充边界、百万
 负面）+ ASan 运行时 + E_ENC_001 诊断形状断言。
 剩余：压缩/zip、SQLite 仍无（proc 绕）；Bytes 类型仍
 无操作入口（二进制靠 Str 字节透明，本轮文档化）。
+
+## v1.2.0 收尾复测（2026-12-20）
+
+`sh scenarios/run_scenarios.sh` 全量重跑：原 8 场景
+8/8 stdout 与 Python 逐字一致、退出码一致，行数
+533 vs 250（2.13×，同第 3 轮定版——第 6–8 轮补
+能力面不缩场景行数）；含 stream_log 共 9 场景 9/9，
+621 vs 300（2.07×），file_organize 副作用与
+watch_diff 历史 append 断言均过。第 6–8 轮新能力
+（流式/原子/锁、重试限速/分页、hash/enc/glob/walk）
+的证据在 tests/run_m14.sh、run_m15.sh、run_m16.sh
+与 BENCH.md 第 6 轮节，不进 fixture 对照矩阵。
+仍输项与愿意/不愿意替代结论见 DESIGN.md
+「v1.2.0 收尾评估」。

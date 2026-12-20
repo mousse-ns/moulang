@@ -811,3 +811,47 @@ E_BUDGET 无部分列表（同 Pager 不静默截断），符号链接
 不做：cap.glob 便利组合（walk+glob.match 已组合，一种
 操作一个入口）、字符类转义、隐藏文件特例、并发遍历。
 版本续记未发布 1.2。
+
+## v1.2.0 收尾评估（2026-12-20）
+
+六项真缺口（流式、原子写+锁、重试/限速、分页、哈希/
+编码、glob/递归）补完后收尾复测，原未发布 1.1（第
+1–5 轮）与 1.2（第 6–8 轮）合并定版 v1.2.0。
+
+场景矩阵复测（`sh scenarios/run_scenarios.sh`，同输入
+同输出对 Python，stdout 逐字一致 + 退出码一致 + 副作用
+断言）：原 8 场景 8/8 通过，行数 533 vs 250（2.13×，
+与第 3 轮定版数相同——第 6–8 轮补能力面，场景程序
+未再缩行）；含第 6 轮新增 stream_log 共 9 场景 9/9，
+621 vs 300（2.07×）。逐场景行数比：file_organize
+1.64×、log_batch 1.77×、stream_log 1.76×、watch_diff
+2.03×、csv_json_convert 2.12×、api_merge 2.28×、
+fetch_report 2.38×、proc_orchestrate 2.61×、
+text_extract 2.85×。全量验收：make test 382 PASS /
+0 FAIL（含场景矩阵、ASan/UBSan、双后端 parity、自举
+子集 124 PASS），make selfhost 551 PASS A/B 逐字节
+一致，CI（push master）绿。
+
+愿意替代（在第 5 轮评估基础上扩）：本地文件/日志/
+CSV/JSON 批处理、抓取+报告（含代理出口）、定时检查
+diff、文件整理；新增——长批处理大文件的固定列/分块
+流式形态（1M 行 asm 1.44s/24.1MiB、C 0.89s/12.3MiB，
+Python 2.85s/13.0MiB，mem_mb 16 通过）、需要崩溃安全
+落盘与多进程互斥的报告/计数（原子写+flock）、flaky
+API 抓取（会话重试/退避/限速/分页，预算与环路保护）、
+下载校验/请求签名/编码转换（hash/enc，不再 proc 调
+外部 sha256sum）、递归找文件（walk+glob.match，链接
+不跟、条数预算）。理由不变：权限一处可审计、诊断
+结构化、运行快，代价约 2× 行数，值。
+
+不愿意替代（如实）：逐行 re.captures 形态的长批处理
+仍输——1M 行 12.5s/375MiB vs Python 2.85s/13.0MiB
+（捕获表逐行分配未治，下一步若治是 captures 借用/
+复用）；整文件读入 + 持久化 map bump 的旧形态仍按
+累计分配吃内存（程序值 arena 不回收）；需要丰富生态
+库的任务（图像/ML/浏览器自动化、压缩/zip、SQLite，
+只能 proc 绕）；交互式探索（无 REPL）；并行/长驻
+服务（proc 无并行、超时不可调、无连接复用/并发）；
+字符串插值与 record update 仍缺（行数比压不下
+2× 的主要剩余项）。平台仅 Linux x86-64，ARM64
+未验证不承诺。
