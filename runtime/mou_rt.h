@@ -1,4 +1,4 @@
-/* Moulang runtime (M8). Zero third-party dependencies.
+/* Moulang runtime (v1.0). Zero third-party dependencies.
    Values: scalars are native C values; Str is an immutable byte string;
    List/Map/Option/Result elements are boxed in MouVal.
    Capabilities are values built from the program block; every effectful
@@ -164,6 +164,11 @@ MouOption mou_none(void);
 MouResult mou_result_ok(MouVal v);
 MouResult mou_result_err(MouVal errv);
 MouResult mou_err_result(const char *code, const char *message);
+/* M10: like mou_err_result, plus the diagnostic "expected" field
+   (declared capability scope for E_CAP_001, limit description for
+   E_BUDGET), captured for mou_main_result's JSON diagnostic */
+MouResult mou_err_result_expected(const char *code, const char *message,
+                                  const char *expected);
 
 /* integer division with structured failure instead of SIGFPE */
 int64_t mou_idiv(int64_t a, int64_t b);
@@ -235,6 +240,9 @@ void mou_deferred_run(int mark, MouVal result);
 /* program entry helpers: print Err as JSON, return exit code */
 int mou_main_result(MouResult r);
 _Noreturn void mou_panic(const char *code, const char *message);
+/* M10: like mou_panic, plus the diagnostic "expected" field */
+_Noreturn void mou_panic_expected(const char *code, const char *message,
+                                  const char *expected);
 _Noreturn void mou_contract_panic(const char *fn, const char *contract,
                                   int line, int col, const char *file);
 

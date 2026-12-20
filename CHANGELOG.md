@@ -1,0 +1,68 @@
+# Changelog
+
+Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md，
+性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
+全量复测数据，2026-12-20，7 轮中位）。
+
+## v1.0.0 — 2026-12-20（M10 收尾）
+
+M9 复测后按 DESIGN.md「M9 复测结论与 1.0 评估」的四项清单
+收尾，不加新语法：
+
+- **运行时诊断 `expected` 定版**：`E_CAP_001` 的 `expected`
+  填声明的 capability scope 原文（如 `"api.example.com"`）；
+  `E_BUDGET` 填上限描述（`"cpu_ms <= 5000"`、`"mem_mb <= 64"`、
+  `"net_bytes <= 1048576"`、`"io.write @limit <= 1 in fn f"`）。
+  此前运行时诊断的 `expected` 为空字符串。编译期诊断不变。
+- **发布形态定版**：`make dist` 产出
+  `dist/moulang-1.0.0-linux-x86_64/`（预编译 `mouc` +
+  `runtime/mou_rt.h` + `runtime/mou_rt.o` + 文档 +
+  `SHA256SUMS`）与同名 `.tar.gz`。`runtime/` 必须与 `mouc`
+  同级（mouc 按此定位运行时对象）。
+- **平台定版**：v1.0 仅 Linux x86-64（C 后端与 asm 后端
+  均是）。ARM64 C 后端未验证——运行时是可移植 C、生成 C
+  无 x86 假设只是预期，未实测，不承诺可用；asm 后端只有
+  x86-64 版。
+- **`mem_mb` 语义定版**：按累计分配计、arena 不回收
+  （SPEC_FOR_AI.md 预算节写明并给出长批处理的估算指导）。
+- **兼容承诺**（SPEC_FOR_AI.md v1.0）：1.x 内错误码只增
+  不改义、诊断字段只增不删；破坏性变更升 major 并在此明示。
+
+已知未达（M9 数据，不阻塞日常胶水替代，排 1.1+）：
+mouc 自编峰值 RSS 378MiB（目标 ≤256MiB）、mouc 体积
+985KB（目标 ≤768KiB）、日志任务改需求 diff 2.75×
+（目标 ≤1.5×）、日志任务 RSS 33.7MiB（Python 12.1MiB）。
+根因与排期见 DESIGN.md M9 节「1.0 后排期」。
+
+## 里程碑摘要（M0–M9）
+
+- **M0**：lexer + parser + AST 打印。
+- **M1**：语义检查（类型/效应/能力）+ 单行 JSON 诊断
+  （稳定错误码、`expected`/`fix_hint`/`candidates`）。
+- **M2**：C 后端 + 运行时，示例程序真跑通；能力作用域
+  运行时逐次复查。
+- **M3**：预算强制（cpu/mem/net_bytes）+ `@limit` 效应
+  扣费 + 契约运行时检查 + proc/args 能力 + 递归深度
+  保护。验收 `make test` 115/115。
+- **M4**：x86-64 汇编后端（直出汇编、只调 as/ld），
+  C 后端保留为对照；双后端 parity 测试。`make test` 136/136。
+- **M5**：模块系统（`import` 平铺合并、限主文件目录树）+
+  io 目录作用域 + 标准库补齐 + 真实任务（SSD 行情）验收。
+- **M6**：自举达成——编译器本体用 Moulang 写（`selfhost/`，
+  约 6800 行），A 编 B、全部用例诊断/AST/生成代码逐字节
+  一致；C 版退役为 `bootstrap/` 存档。MIT 许可证、CI、
+  `-Werror`、net 作用域加固。
+- **M7**：三类真实任务（SSD 行情/日志批处理/API 拼装）
+  与 Python 同输入同输出对比 + 赛马实测（BENCH.md）；
+  权限面/诊断/启动赢，文本批处理慢 Python 68 倍等输项
+  如实记录并定 M8 改善清单与目标值。
+- **M8**：逐项修 M7 输项——cpu 预算检查摊销（1024:1）、
+  asm 后端标量拆箱、Map 改持久化 treap、块式 arena、
+  标准库扩充（str.split/trim/contains/join/to_float、
+  json 树 API、list.sort_by、io.list_dir 等）、运行时
+  诊断补触发点位置/尝试值/fix_hint、DNS rebinding 防护
+  （解析校验 + curl `--resolve` 固定）。
+- **M9**：同任务同脚本全量复测（7 轮中位）：9 项目标
+  6 项全达、3 项半达、无全未达；三类任务均快于 Python
+  （日志 4341.5→47.2ms，快 Python 1.24 倍）；自举编译
+  10.94→1.63s。结论：M10 收尾后进 v1.0.0。

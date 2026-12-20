@@ -1,5 +1,6 @@
 #!/bin/sh
 # M3 acceptance: net_bytes budget exceeded -> Err E_BUDGET, exit 1.
+# M10: diagnostic expected carries the limit description.
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build/www
@@ -26,4 +27,5 @@ if [ "$code" -ne 1 ]; then
   exit 1
 fi
 grep -q '"code":"E_BUDGET"' build/m3_net_bytes.err
+grep -q '"expected":"net_bytes <= 10"' build/m3_net_bytes.err
 echo "m3_net_bytes ok: $(cat build/m3_net_bytes.err)"

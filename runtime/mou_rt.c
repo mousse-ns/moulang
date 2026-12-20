@@ -1,4 +1,4 @@
-/* Moulang runtime implementation (M8). See mou_rt.h.
+/* Moulang runtime implementation (v1.0). See mou_rt.h.
    Network goes through the system curl binary (fork/exec, no shell),
    after the capability scope (host allowlist) has been checked.
    proc.run fork/execvp's the single command named by its capability. */
@@ -62,11 +62,13 @@ void mou_budget_checkpoint(void) {
   if ((mou_checkpoint_count++ & 1023) != 0) return;
   int64_t used = cpu_now_ms() - mou_budget.start_cpu_ms;
   if (used > mou_budget.cpu_ms_limit) {
-    char msg[256];
+    char msg[256], exp[64];
     snprintf(msg, sizeof msg,
              "cpu budget exceeded: cpu_ms limit %lld, used %lld",
              (long long)mou_budget.cpu_ms_limit, (long long)used);
-    mou_panic("E_BUDGET", msg);
+    snprintf(exp, sizeof exp, "cpu_ms <= %lld",
+             (long long)mou_budget.cpu_ms_limit);
+    mou_panic_expected("E_BUDGET", msg, exp);
   }
 }
 
@@ -80,6 +82,9 @@ int64_t mou_diag_line, mou_diag_col;
 static const char *mou_err_file = "";
 static int64_t mou_err_line, mou_err_col;
 static char mou_err_code[64];
+/* M10: expected captured with the Err (declared cap scope for
+   E_CAP_001, limit description for E_BUDGET; "" when neither) */
+static char mou_err_expected[512];
 static const char *mou_fix_hint(const char *code) {
   if (!strcmp(code, "E_CAP_001"))
     return "declare the attempted host/path/command in the program "
@@ -123,18 +128,39 @@ static void json_escape_out(const char *s, int64_t len) {
     else fputc(c, stderr);
   }
 }
-/* runtime diagnostics share the compiler's JSON field shape */
-_Noreturn void mou_panic(const char *code, const char *message) {
+/* runtime diagnostics share the compiler's JSON field shape.
+   M10: expected is filled where a declared bound exists --
+   E_CAP_001 carries the declared capability scope verbatim,
+   E_BUDGET carries the limit description ("cpu_ms <= 5000",
+   "mem_mb <= 64", "net_bytes <= 1048576",
+   "io.write @limit <= 1 in fn write_twice"); other codes pass "". */
+_Noreturn void mou_panic_expected(const char *code, const char *message,
+                                  const char *expected) {
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
   fputs("\",\"level\":\"error\",\"file\":\"", stderr);
   json_escape_out(mou_diag_file, (int64_t)strlen(mou_diag_file));
   fprintf(stderr, "\",\"line\":%lld,\"col\":%lld,\"message\":\"",
           (long long)mou_diag_line, (long long)mou_diag_col);
   json_escape_out(message, (int64_t)strlen(message));
-  fputs("\",\"expected\":\"\",\"fix_hint\":\"", stderr);
+  fputs("\",\"expected\":\"", stderr);
+  json_escape_out(expected ? expected : "",
+                  (int64_t)strlen(expected ? expected : ""));
+  fputs("\",\"fix_hint\":\"", stderr);
   json_escape_out(mou_fix_hint(code), (int64_t)strlen(mou_fix_hint(code)));
   fputs("\",\"candidates\":[],\"retry\":false}\n", stderr);
   exit(3);
+}
+_Noreturn void mou_panic(const char *code, const char *message) {
+  mou_panic_expected(code, message, "");
+}
+/* host OOM is E_BUDGET too; expected names the declared mem limit
+   when there is one, "" when mem was undeclared (unlimited) */
+static const char *oom_expected(void) {
+  static char buf[64];
+  if (mou_budget.mem_mb_limit < 0) return "";
+  snprintf(buf, sizeof buf, "mem_mb <= %lld",
+           (long long)mou_budget.mem_mb_limit);
+  return buf;
 }
 _Noreturn void mou_contract_panic(const char *fn, const char *contract,
                                   int line, int col, const char *file) {
@@ -180,7 +206,7 @@ void mou_limit_push(const char *fn, const char *effect, int64_t limit) {
     caplimit_frames = caplimit_frames ? caplimit_frames * 2 : 32;
     limit_frames = realloc(limit_frames,
                            (size_t)caplimit_frames * sizeof(LimitFrame));
-    if (!limit_frames) mou_panic("E_BUDGET", "out of memory");
+    if (!limit_frames) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   }
   limit_frames[nlimit_frames++] = (LimitFrame){fn, effect, limit, 0};
 }
@@ -190,6 +216,7 @@ void mou_limit_pop(int count) { nlimit_frames -= count; }
    the exceeded frame; the operation must not be performed. Attempted
    operations count even if they later fail for another reason. */
 static char limit_msg[256];
+static char limit_expected[256];
 static const char *effect_charge(const char *effect) {
   for (int i = 0; i < nlimit_frames; i++) {
     LimitFrame *fr = &limit_frames[i];
@@ -197,6 +224,9 @@ static const char *effect_charge(const char *effect) {
     if (fr->used >= fr->limit) {
       snprintf(limit_msg, sizeof limit_msg,
                "effect limit exceeded: %s @limit=%lld in fn %s",
+               effect, (long long)fr->limit, fr->fn);
+      snprintf(limit_expected, sizeof limit_expected,
+               "%s @limit <= %lld in fn %s",
                effect, (long long)fr->limit, fr->fn);
       return limit_msg;
     }
@@ -207,7 +237,7 @@ static const char *effect_charge(const char *effect) {
 }
 static void effect_charge_or_panic(const char *effect) {
   const char *msg = effect_charge(effect);
-  if (msg) mou_panic("E_BUDGET", msg);
+  if (msg) mou_panic_expected("E_BUDGET", msg, limit_expected);
 }
 
 /* ---------- deferred body-ensure checks ---------- */
@@ -225,7 +255,7 @@ void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
   if (ndeferred == capdeferred) {
     capdeferred = capdeferred ? capdeferred * 2 : 32;
     deferred = realloc(deferred, (size_t)capdeferred * sizeof(Deferred));
-    if (!deferred) mou_panic("E_BUDGET", "out of memory");
+    if (!deferred) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   }
   deferred[ndeferred++] = (Deferred){check, caps, fn, contract, file, line, col};
 }
@@ -236,7 +266,7 @@ void mou_deferred_run(int mark, MouVal result) {
   /* take the entries off the stack first: a check may call pure
      functions, which push and run their own deferred checks */
   Deferred *entries = malloc((size_t)count * sizeof(Deferred));
-  if (!entries) mou_panic("E_BUDGET", "out of memory");
+  if (!entries) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   memcpy(entries, deferred + mark, (size_t)count * sizeof(Deferred));
   ndeferred = mark;
   for (int i = 0; i < count; i++)
@@ -283,13 +313,15 @@ void *mou_alloc(size_t n) {
     int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
       ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
     if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
-      char msg[256];
+      char msg[256], exp[64];
       snprintf(msg, sizeof msg,
                "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
                "requested %zu bytes",
                (long long)mou_budget.mem_mb_limit,
                (long long)mou_budget.mem_bytes_used, n);
-      mou_panic("E_BUDGET", msg);
+      snprintf(exp, sizeof exp, "mem_mb <= %lld",
+               (long long)mou_budget.mem_mb_limit);
+      mou_panic_expected("E_BUDGET", msg, exp);
     }
   }
   /* every allocation carries its capacity in the 16 bytes before
@@ -314,7 +346,7 @@ void *mou_alloc(size_t n) {
   }
   if (!p) {
     char *base = arena_bump(want + 16);
-    if (!base) mou_panic("E_BUDGET", "out of memory");
+    if (!base) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
     *(size_t *)base = want;
     p = base + 16;
   }
@@ -921,15 +953,24 @@ MouResult mou_result_err(MouVal errv) {
   MouResult r; memset(&r, 0, sizeof r);
   r.ok = 0; r.errv = errv; return r;
 }
-MouResult mou_err_result(const char *code, const char *message) {
+MouResult mou_err_result_expected(const char *code, const char *message,
+                                  const char *expected) {
   /* capture the call site so main's JSON diagnostic can point at the
-     operation that failed (M8); matched by code in mou_main_result */
+     operation that failed (M8); matched by code in mou_main_result.
+     M10: expected (declared scope / limit description) rides along
+     the same channel; it is diagnostic metadata, not part of the
+     Err value programs can inspect. */
   mou_err_file = mou_diag_file;
   mou_err_line = mou_diag_line;
   mou_err_col = mou_diag_col;
   snprintf(mou_err_code, sizeof mou_err_code, "%s", code);
+  snprintf(mou_err_expected, sizeof mou_err_expected, "%s",
+           expected ? expected : "");
   MouErr e = {str_from_buf(code), str_from_buf(message)};
   return mou_result_err(mou_box_err(e));
+}
+MouResult mou_err_result(const char *code, const char *message) {
+  return mou_err_result_expected(code, message, "");
 }
 MouResult mou_str_to_int(MouStr s) {
   int64_t i = 0;
@@ -1029,7 +1070,8 @@ static MouResult cap_kind_err(MouCap cap, const char *want) {
            "capability kind mismatch: attempted %s operation on a "
            "'%s' capability (scope '%s')",
            want, cap.kind ? cap.kind : "?", cap.scope ? cap.scope : "?");
-  return mou_err_result("E_CAP_001", msg);
+  return mou_err_result_expected("E_CAP_001", msg,
+                                 cap.scope ? cap.scope : "");
 }
 static MouResult cap_path_escape_err(const char *kind, const char *scope,
                                      MouStr path) {
@@ -1037,7 +1079,7 @@ static MouResult cap_path_escape_err(const char *kind, const char *scope,
   snprintf(msg, sizeof msg,
            "path '%.*s' escapes the %s directory scope '%s'",
            (int)(path.len < 200 ? path.len : 200), path.data, kind, scope);
-  return mou_err_result("E_CAP_001", msg);
+  return mou_err_result_expected("E_CAP_001", msg, scope);
 }
 
 /* io.write: first write to a path in this process truncates, later writes append */
@@ -1067,7 +1109,7 @@ static MouResult io_write_path(const char *path, MouStr text) {
 }
 MouResult mou_cap_io_write(MouCap cap, MouStr text) {
   const char *lim = effect_charge("io.write");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.write"))
     return cap_kind_err(cap, "io.write");
   return io_write_path(cap.scope, text);
@@ -1101,7 +1143,7 @@ static MouResult io_read_path(const char *path) {
 }
 MouResult mou_cap_io_read(MouCap cap) {
   const char *lim = effect_charge("io.read");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.read"))
     return cap_kind_err(cap, "io.read");
   return io_read_path(cap.scope);
@@ -1172,7 +1214,7 @@ static char *io_dir_join(const char *dir, MouStr path, int for_write) {
 }
 MouResult mou_cap_io_read_dir(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.read");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.read_dir"))
     return cap_kind_err(cap, "io.read_dir");
   char *joined = io_dir_join(cap.scope, path, 0);
@@ -1182,7 +1224,7 @@ MouResult mou_cap_io_read_dir(MouCap cap, MouStr path) {
 }
 MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text) {
   const char *lim = effect_charge("io.write");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.write_dir"))
     return cap_kind_err(cap, "io.write_dir");
   char *joined = io_dir_join(cap.scope, path, 1);
@@ -1210,7 +1252,7 @@ static char *io_dir_meta_join(const char *dir, MouStr path) {
 }
 MouResult mou_cap_io_read_dir_realpath(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.read");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.read_dir"))
     return cap_kind_err(cap, "io.read_dir");
   char *joined = io_dir_meta_join(cap.scope, path);
@@ -1229,7 +1271,7 @@ MouResult mou_cap_io_read_dir_realpath(MouCap cap, MouStr path) {
    unstatable paths are Err E_IO_002. */
 MouResult mou_cap_io_read_dir_stat(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.read");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.read_dir"))
     return cap_kind_err(cap, "io.read_dir");
   char *joined = io_dir_meta_join(cap.scope, path);
@@ -1248,7 +1290,7 @@ MouResult mou_cap_io_read_dir_stat(MouCap cap, MouStr path) {
    like write); an existing directory is Ok (ensure-dir semantics). */
 MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.write");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.write_dir"))
     return cap_kind_err(cap, "io.write_dir");
   char *joined = io_dir_join(cap.scope, path, 1);
@@ -1271,7 +1313,7 @@ MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path) {
    realpath), so a symlinked subdir cannot list outside. */
 MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.read");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "io.read_dir"))
     return cap_kind_err(cap, "io.read_dir");
   const char *dir = cap.scope;
@@ -1305,7 +1347,7 @@ MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path) {
    prints JSON and panics exit 3, neither fits). */
 static void sys_cap_check(MouCap cap) {
   effect_charge_or_panic("sys");
-  if (!cap_kind_ok(cap, "sys")) mou_panic("E_CAP_001", "capability kind mismatch: attempted sys operation on a different capability kind");
+  if (!cap_kind_ok(cap, "sys")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted sys operation on a different capability kind", cap.scope ? cap.scope : "");
 }
 int mou_cap_sys_exit(MouCap cap, int64_t code) {
   sys_cap_check(cap);
@@ -1321,7 +1363,7 @@ MouOption mou_cap_sys_env(MouCap cap, MouStr name) {
 }
 MouResult mou_cap_sys_cwd(MouCap cap) {
   const char *lim = effect_charge("sys");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "sys"))
     return cap_kind_err(cap, "sys");
   char buf[PATH_MAX];
@@ -1331,7 +1373,7 @@ MouResult mou_cap_sys_cwd(MouCap cap) {
 }
 MouResult mou_cap_sys_exe_dir(MouCap cap) {
   const char *lim = effect_charge("sys");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "sys"))
     return cap_kind_err(cap, "sys");
   char buf[PATH_MAX];
@@ -1353,12 +1395,12 @@ MouStr mou_cap_sys_prog(MouCap cap) {
 }
 int64_t mou_cap_clock_now(MouCap cap) {
   effect_charge_or_panic("clock");
-  if (!cap_kind_ok(cap, "clock")) mou_panic("E_CAP_001", "capability kind mismatch: attempted clock operation on a different capability kind");
+  if (!cap_kind_ok(cap, "clock")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted clock operation on a different capability kind", cap.scope ? cap.scope : "");
   return (int64_t)time(NULL);
 }
 int64_t mou_cap_rand_int(MouCap cap, int64_t max) {
   effect_charge_or_panic("rand");
-  if (!cap_kind_ok(cap, "rand")) mou_panic("E_CAP_001", "capability kind mismatch: attempted rand operation on a different capability kind");
+  if (!cap_kind_ok(cap, "rand")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted rand operation on a different capability kind", cap.scope ? cap.scope : "");
   if (max <= 0) return 0;
   static int seeded;
   if (!seeded) { srand((unsigned)(now_ms() ^ getpid())); seeded = 1; }
@@ -1468,7 +1510,7 @@ static int url_parse_host(MouStr url, char *host_out, size_t host_cap,
 }
 MouResult mou_cap_net_get(MouCap cap, MouStr url) {
   const char *lim = effect_charge("net");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "net"))
     return cap_kind_err(cap, "net");
   char host[512];
@@ -1479,7 +1521,7 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
              "url '%.*s' is not an allowed http/https URL for net "
              "scope '%s' (scheme, userinfo, host or port invalid)",
              (int)(url.len < 200 ? url.len : 200), url.data, cap.scope);
-    return mou_err_result("E_CAP_001", msg);
+    return mou_err_result_expected("E_CAP_001", msg, cap.scope);
   }
   if (strcmp(host, cap.scope)) {
     char msg[1024];
@@ -1488,7 +1530,7 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
              "(attempted url '%.*s')",
              host, cap.scope,
              (int)(url.len < 200 ? url.len : 200), url.data);
-    return mou_err_result("E_CAP_001", msg);
+    return mou_err_result_expected("E_CAP_001", msg, cap.scope);
   }
   /* DNS-rebinding check + pin (hostname scopes only) */
   char resolve_arg[1024];
@@ -1529,7 +1571,7 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
                  "literal itself in caps to allow a local service)",
                  host, ipstr);
         freeaddrinfo(res);
-        return mou_err_result("E_CAP_001", msg);
+        return mou_err_result_expected("E_CAP_001", msg, cap.scope);
       }
       if (!pinned[0]) {
         snprintf(pinned, sizeof pinned, "%s", ipstr);
@@ -1600,7 +1642,10 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
                "net budget exceeded: net_bytes limit %lld, used %lld",
                (long long)mou_budget.net_bytes_limit,
                (long long)(mou_budget.net_bytes_used + (int64_t)len));
-      return mou_err_result("E_BUDGET", msg);
+      char exp[64];
+      snprintf(exp, sizeof exp, "net_bytes <= %lld",
+               (long long)mou_budget.net_bytes_limit);
+      return mou_err_result_expected("E_BUDGET", msg, exp);
     }
   }
   close(pipefd[0]);
@@ -1632,7 +1677,10 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
              "net budget exceeded: net_bytes limit %lld, used %lld",
              (long long)mou_budget.net_bytes_limit,
              (long long)mou_budget.net_bytes_used);
-    return mou_err_result("E_BUDGET", msg); /* body discarded, not truncated */
+    char exp[64];
+    snprintf(exp, sizeof exp, "net_bytes <= %lld",
+             (long long)mou_budget.net_bytes_limit);
+    return mou_err_result_expected("E_BUDGET", msg, exp); /* body discarded, not truncated */
   }
   MouResponse resp;
   resp.body.data = buf;
@@ -1649,7 +1697,7 @@ void mou_args_init(int argc, char **argv) {
 MouList mou_cap_args_list(MouCap cap) {
   effect_charge_or_panic("args");
   if (!cap_kind_ok(cap, "args"))
-    mou_panic("E_CAP_001", "capability kind mismatch: attempted args operation on a different capability kind");
+    mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted args operation on a different capability kind", cap.scope ? cap.scope : "");
   MouList xs = mou_list_new();
   int n = mou_argc > 1 ? mou_argc - 1 : 0; /* argv[0] excluded */
   if (n > 0) {
@@ -1714,7 +1762,7 @@ static int outbuf_append(OutBuf *b, const char *data, size_t n) {
 
 MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   const char *lim = effect_charge("proc");
-  if (lim) return mou_err_result("E_BUDGET", lim);
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "proc"))
     return cap_kind_err(cap, "proc");
   if (!proc_scope_ok(cap.scope)) {
@@ -1722,7 +1770,7 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
     snprintf(msg, sizeof msg,
              "command '%s' is not an allowed proc scope "
              "(bare name or absolute path, no shell syntax)", cap.scope);
-    return mou_err_result("E_CAP_001", msg);
+    return mou_err_result_expected("E_CAP_001", msg, cap.scope);
   }
   /* build argv before fork: scope + copied NUL-terminated arguments */
   char **argv = mou_alloc(sizeof(char *) * (size_t)(args.len + 2));
@@ -2326,7 +2374,11 @@ int mou_main_result(MouResult r) {
             (long long)(have_site ? mou_err_line : 0),
             (long long)(have_site ? mou_err_col : 0));
     json_escape_out(r.errv.err.message.data, r.errv.err.message.len);
-    fputs("\",\"expected\":\"\",\"fix_hint\":\"", stderr);
+    fputs("\",\"expected\":\"", stderr);
+    if (have_site)
+      json_escape_out(mou_err_expected,
+                      (int64_t)strlen(mou_err_expected));
+    fputs("\",\"fix_hint\":\"", stderr);
     char codebuf[64];
     snprintf(codebuf, sizeof codebuf, "%.*s",
              (int)(code.len < 63 ? code.len : 63), code.data);

@@ -121,7 +121,7 @@ selfhost（asm 后端）产出；`make selfhost` 跑完整验收。
 ## 待定
 
 - 名字（Moulang / 其他）——仍待 NineStars 定名，暂名 Moulang 沿用
-- 目标平台只 Linux x86-64，还是预留 ARM64——M7 节给出路线（C 后端先行）
+- 目标平台——**已定（M10）**：v1.0 仅 Linux x86-64，ARM64 C 后端未验证、不承诺可用（见文末 M10 节）
 - 标准库范围：JSON、HTTP 客户端是否进 v0——已定进 v0（v0.2 修订 6），
   M7 实测后扩充清单见 M7 节
 - 许可证——**已定 MIT**（Copyright (c) 2026 mousse-ns，见 LICENSE）
@@ -460,12 +460,15 @@ match/if-let 继续不做：option.or + result.is_ok 在三任务中
 
 ### ARM64
 
-asm 后端仅 x86-64（MouVal 指针 ABI、SysV 约定）。路线：M8 先让
+asm 后端仅 x86-64（MouVal 指针 ABI、SysV 约定）。原路线：M8 先让
 C 后端在 ARM64 上可 build+test（运行时是可移植 C，生成 C 无
 x86 假设；CI 加 qemu-aarch64 或 ARM runner 跑 make test 子集），
 作为 ARM64 的可用路径；asm 后端 ARM64 版（AAPCS64、拆箱后
-寄存器分配一并设计）排 M9 之后，按真实需求触发。SPEC 明写
-「asm 后端 Linux x86-64，C 后端 Linux x86-64/ARM64」。
+寄存器分配一并设计）排 M9 之后，按真实需求触发。
+**M10 决议（取代上句的 SPEC 措辞计划）**：该路线未实施、无
+ARM64 实测条件，v1.0 明写「仅 Linux x86-64，ARM64 C 后端
+未验证」，不宣称 ARM64 可用；将来真做时以 qemu-aarch64 或
+ARM runner 跑通 hello + 测试子集为验收，再改 SPEC/README。
 
 ### 文档与示例
 
@@ -629,3 +632,38 @@ M7 节定的达标标准是「目标全达或仅剩明确记录的未达项且
 版本节奏：M9 对应 v0.9.x 复测版（不发新功能），M10
 收尾完成打 **v1.0.0**；内存回收与 record update 进
 1.1+，均加法式/行为变更明示，不破坏 1.0 承诺。
+
+## M10 收尾（2026-12-20，v1.0.0 前四项全部关闭）
+
+按上节「1.0 前必须」清单实施，不加新语法：
+
+1. **运行时诊断 `expected` 定版**：`E_CAP_001` 填声明的
+   capability scope 原文，`E_BUDGET` 填上限描述
+   （`cpu_ms <= N` / `mem_mb <= N` / `net_bytes <= N` /
+   `<effect> @limit <= N in fn <fn>`；宿主 OOM 且未声明
+   mem 时为空）。实现只动 runtime（`mou_panic_expected` /
+   `mou_err_result_expected` 捕获通道，与 M8 的 file/line/col
+   同路）；编译期诊断（selfhost 与 bootstrap 两边）本来就填
+   `expected`，格式未变，自举 A/B 逐字节一致不受影响。
+   SPEC 诊断节与错误码表、测试 diag 断言（cap-scope /
+   m3 cpu·mem·limit / net_bytes）同步。
+2. **发布形态定版**：Makefile `dist` 目标产出
+   `dist/moulang-1.0.0-linux-x86_64/`（预编译 `mouc` +
+   `runtime/mou_rt.h` + `runtime/mou_rt.o` + README/SPEC/
+   CHANGELOG/BENCH/LICENSE + `SHA256SUMS`）与同名 tarball；
+   `runtime/` 与 `mouc` 同级即 mouc 的定位约定。新增
+   CHANGELOG.md（M0–M10 摘要 + v1.0.0 条目，引用 BENCH.md
+   M9 数据快照）；SPEC_FOR_AI 升 v1.0 并明写兼容承诺
+   （错误码只增不改义、诊断字段只增不删）；README 加
+   安装/分发节。
+3. **ARM64 二选一落定**：本机 x86-64、无 qemu-aarch64/交叉
+   工具链，未实测；SPEC/README/DESIGN 明写「v1.0 仅
+   Linux x86-64，ARM64 C 后端未验证」，并修正 M7 节 ARM64
+   路线里预告的 SPEC 措辞（见该节 M10 决议注）。
+4. **mem 预算语义定版**：SPEC 预算节明写「按累计分配计、
+   arena 不回收」并给长批处理按累计量估的指导；AGENTS.md
+   同步一句。
+
+验收：`make test` 全绿、`make selfhost` 完整 A/B 逐字节
+一致、`make dist` 产物清单与 `sha256sum -c` 验证（数字见
+提交汇报）。tag 与 Release 由协调者验收后打。

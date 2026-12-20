@@ -53,17 +53,44 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
+平台：v1.0 仅 Linux x86-64；ARM64 C 后端未验证，不承诺可用。
+
+## 安装 / 分发
+
+发布包（`make dist` 产出，或解开
+`moulang-1.0.0-linux-x86_64.tar.gz`）：
+
+```
+moulang-1.0.0-linux-x86_64/
+  mouc                 # 预编译编译器（Linux x86-64）
+  runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
+  runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
+  README.md  SPEC_FOR_AI.md  CHANGELOG.md  BENCH.md  LICENSE
+  SHA256SUMS           # 上述文件的 SHA-256 校验和
+```
+
+`runtime/` 必须与 `mouc` 保持同级——mouc 在自身所在目录的
+`runtime/` 下找运行时对象（找不到时退到当前目录的 `runtime/`），
+缺失报 `E_BUILD_001`。校验完整性：`sha256sum -c SHA256SUMS`。
+使用发布包不需要 cc 构建编译器本身；C 后端编程序时调用系统
+cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
-M9 全量复测完成（2026-12-20）：三类真实任务（SSD 行情、日志批处理、
-API 数据拼装）同输入同输出对比 Python，Moulang 均更快；
-9 项目标 6 项全达、3 项半达。还输的如实记着：自编峰值内存
-378MiB、mouc 体积 985KB、日志任务 RSS 高于 Python。
-数据与方法见 [BENCH.md](BENCH.md)，1.0 前计划见 [DESIGN.md](DESIGN.md)。
+v1.0.0（M10 收尾，2026-12-20）：运行时诊断 `expected` 定版
+（E_CAP_001 填声明 scope、E_BUDGET 填上限描述）、发布形态
+定版（`make dist` + SHA256SUMS）、平台明写仅 Linux x86-64
+（ARM64 未验证）、`mem_mb` 累计分配语义定版；兼容承诺见
+SPEC_FOR_AI.md。M9 全量复测：三类真实任务（SSD 行情、日志
+批处理、API 数据拼装）同输入同输出对比 Python，Moulang
+均更快；9 项目标 6 项全达、3 项半达。还输的如实记着：
+自编峰值内存 378MiB、mouc 体积 985KB、日志任务 RSS 高于
+Python。数据与方法见 [BENCH.md](BENCH.md)，版本记录见
+[CHANGELOG.md](CHANGELOG.md)，设计决议见 [DESIGN.md](DESIGN.md)。
 
 ## 文档
 
+- [CHANGELOG.md](CHANGELOG.md) — 版本与里程碑记录
 - [DESIGN.md](DESIGN.md) — 设计与里程碑
 - [SPEC_FOR_AI.md](SPEC_FOR_AI.md) — 给 agent 的语言手册
 - [AGENTS.md](AGENTS.md) — 在本仓库干活的路由表

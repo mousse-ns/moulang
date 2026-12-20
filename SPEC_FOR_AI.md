@@ -1,4 +1,4 @@
-# Moulang 规范（给 agent）v0.8 / M8（自举达成：编译器本体是 Moulang 程序，见 selfhost/；C 版退役为 bootstrap/ 存档；M8 性能与标准库扩充见 DESIGN.md M8 节）
+# Moulang 规范（给 agent）v1.0（自举达成：编译器本体是 Moulang 程序，见 selfhost/；C 版退役为 bootstrap/ 存档；里程碑与版本记录见 CHANGELOG.md，设计决议见 DESIGN.md）
 
 写 `.mou` 程序前读完本文件。每条规则正反例成对。编译器两种模式：
 `./mouc file.mou` 输出 AST；`./mouc build file.mou -o prog` 构建 ELF
@@ -20,6 +20,19 @@
   库目录里直接查找，不向 cc 查询。仅支持 Linux x86-64。
 两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
 生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
+**平台（v1.0 定版）：仅 Linux x86-64**，C 后端与 asm 后端均是。
+ARM64 C 后端未验证——运行时是可移植 C、生成 C 无 x86 假设只是
+未实测的预期，不承诺 ARM64 可用；asm 后端只有 x86-64 版。
+
+## 兼容承诺（v1.0 起）
+
+1.x 内：**错误码只增不改义**（已有码不删除、不改含义，新码可加）；
+**诊断字段只增不删**（已有字段不删除、不改名、不改类型，新字段
+可加；`expected`/`fix_hint` 的语义按本文档，`message` 散文措辞
+不承诺逐字不变——按 `code` 与结构化字段修，不要解析 message）。
+语法与语义的演进以加法式为主；任何行为变更（如将来内存回收
+改变 `mem_mb` 计量口径）在 CHANGELOG.md 明示。破坏性变更升
+major 版本。
 失败在 stderr 输出单行 JSON 诊断（语义错误最多收集 20 个），以 1 退出。
 每条诊断带 `file` 字段（源文件路径，词法规范化后的拼写；运行时诊断带触发点源位置，见「诊断格式」）。
 警告（`level:"warning"`）不导致失败，但应修复。
@@ -278,6 +291,12 @@ total = total + 1  // 只有 mut 可赋值
 cpu 检查摊销（M8）：检查点每 1024 次才读一次时钟（首次必查，
 `cpu_ms: 0` 仍立即失败），超限检出延迟至多 1023 个检查点；超限仍
 panic `E_BUDGET`，预算语义不变，只是精度放宽到该粒度。
+**`mem_mb` 按累计分配计、arena 不回收（v1.0 定版语义）**：计量的是
+进程全程运行时堆分配的累计字节，不是存活峰值——分配过的值不回收
+（运行时内部 scratch 缓冲的复用也按每次请求计数）。写预算时按
+累计量估：长批处理（如逐行/逐文件循环处理）把每轮分配量乘以轮数
+再加余量，不要按单轮峰值估，否则会在中途撞 `E_BUDGET`；日志类
+任务的 RSS 高于 Python 也是同一模型（见 BENCH.md M9 节）。
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
@@ -294,7 +313,15 @@ cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@lim
 调用、while、函数入口、索引、整数除法处记录位置）、message 含尝试值与
 作用域（如尝试的 host/路径 + scope），`fix_hint` 非空。嵌套调用时位置
 取最内层/最后求值的调用点。用户自造 Err（err.make）无捕获位置，
-file 为 `""`、line/col 为 0。运行时诊断的 `expected` 目前为空字符串。
+file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）：
+`E_CAP_001` 填声明的 capability scope 原文（如
+`"expected":"api.example.com"`、目录作用域填声明的目录、proc 填
+声明的命令）；`E_BUDGET` 填上限描述（`"cpu_ms <= 5000"`、
+`"mem_mb <= 64"`、`"net_bytes <= 1048576"`、
+`"io.write @limit <= 1 in fn write_twice"`；宿主内存耗尽且未声明
+`mem_mb` 时为空）。其它运行时码的 `expected` 为空字符串；
+契约违反 `E_CONTRACT_001` 的 `expected` 是契约名（如
+`"requires holds"`）。
 
 ## 错误码表
 
@@ -333,12 +360,12 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected` 目前为空字�
 | E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时（.c 或预编译 .o）缺失 / 系统 crt 对象缺失 |
 | E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
 | E_BUILD_003 | asm 后端 as 组装或 ld 链接失败（诊断含生成 .s 路径） |
-| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符；message 带尝试值+scope，fix_hint 非空） |
+| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符；message 带尝试值+scope，`expected` 为声明 scope 原文，fix_hint 非空） |
 | E_IO_002 | 运行时文件打开/写入失败 |
 | E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
 | E_JSON_001 | json.* 键不存在 / json.parse 语法错误 |
 | E_JSON_002 | json.* 值类型不符 / json.parse 嵌套超过 512 层 |
-| E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3） |
+| E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3；`expected` 为上限描述，如 `mem_mb <= 64`） |
 | E_CONTRACT_001 | 契约违反（结构化 panic，退出码 3，含 function/contract/line/col） |
 | E_STACK_001 | 递归深度超过 8192（结构化 panic，退出码 3） |
 | E_PROC_001 | proc.run 执行失败（无法 exec / 被信号杀 / 120 秒超时 / 输出超 16 MiB） |
@@ -383,7 +410,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected` 目前为空字�
   16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
 - 内存不回收（块式 arena，M8 起 4MiB 块 bump 分配；运行时内部 scratch
-  缓冲走 free list 复用，程序值仍不回收），长驻程序等后续里程碑再评估。
+  缓冲走 free list 复用，程序值仍不回收）。`mem_mb` 因此按累计分配
+  计，估算方法见「预算强制」节；内存回收排 1.1+，届时计量口径
+  变化会在 CHANGELOG 明示。
 - **asm 后端值表示（M8）**：运行时装箱模型 `MouVal` 缩为 40 字节
   （tag+union payload），复杂值占 48 字节栈槽、按指针传参；
   Int/Float/Bool 局部/参数拆箱为 8 字节槽，算术与比较、短路逻辑、
@@ -398,15 +427,17 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected` 目前为空字�
   asm 后端有一次堆装箱），所以恰好卡在边界的程序超限时点可能不同。
   cpu/net_bytes/@limit 计量两后端一致。
 
-## M8 边界（还没做）
+## 已知边界（v1.0）
 
 无 match/if-let（Option 取值靠 `option.or`，Result 检查靠 `result.is_ok` + `?`）；
 无 starts_with（`str.contains`+`str.slice` 代替）；字段/索引不可赋值
 （容器更新靠 push/put 返回新表头赋值回去，结构体里的 List 字段不能
 原地追加——AST 类结构用下标/表头线程化设计）；
-asm 后端仅 Linux x86-64，
+v1.0 仅 Linux x86-64（两后端均是；ARM64 C 后端未验证，
+不承诺可用，asm 后端无 ARM64 版），
 运行时仍是 cc 预编译的 bootstrap 对象（生成代码不依赖 cc，运行时
-对象由 `make runtime` 产出一次；C 后端同样链该预编译对象）；
+对象由 `make runtime` 产出一次、或随 `make dist` 发布包分发；
+C 后端同样链该预编译对象）；
 asm 后端栈帧仍比 C 后端大（复杂值 48 字节槽），局部变量很多的函数
 深递归可能在触到 8192 层深度上限前先耗尽系统栈；
 `err(e)` 的成功类型靠上下文匹配；深相等递归深度随嵌套深度（极深嵌套可能爆栈）；

@@ -1,5 +1,8 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
+VERSION ?= 1.0.0
+DIST_NAME = moulang-$(VERSION)-linux-x86_64
+DIST_DIR = dist/$(DIST_NAME)
 
 all: mouc runtime/mou_rt.o
 
@@ -94,7 +97,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	   grep -q 'hello moulang' build/hello_out.txt && grep -q 'hello moulang' build/hello.txt; then \
 	  echo "PASS build+run hello"; else echo "FAIL build+run hello"; cat "$$TMP/err"; fail=1; fi; \
 	if ./mouc build tests/err_cap_scope.mou -o build/cap_scope 2>"$$TMP/err" && \
-	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err" && grep -q '"file":"tests/err_cap_scope.mou","line":7' "$$TMP/err" && grep -q 'evil.example.net' "$$TMP/err" && grep -q 'api.example.com' "$$TMP/err" && grep -q '"fix_hint":"[^"]' "$$TMP/err"; then \
+	   ! ./build/cap_scope 2>"$$TMP/err" && grep -q 'E_CAP_001' "$$TMP/err" && grep -q '"file":"tests/err_cap_scope.mou","line":7' "$$TMP/err" && grep -q 'evil.example.net' "$$TMP/err" && grep -q '"expected":"api.example.com"' "$$TMP/err" && grep -q '"fix_hint":"[^"]' "$$TMP/err"; then \
 	  echo "PASS runtime cap-scope intercept+diag"; else echo "FAIL runtime cap-scope intercept"; cat "$$TMP/err"; fail=1; fi; \
 	for ns in scheme userinfo; do \
 	  if ./mouc build tests/err_net_$$ns.mou -o build/net_$$ns 2>"$$TMP/err" && \
@@ -112,9 +115,9 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	    echo "PASS m3 $$m3_name (exit $$m3_code)"; \
 	  else echo "FAIL m3 $$m3_name (exit $$m3_code, want $$m3_exit, pattern $$m3_pat)"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	}; \
-	run_m3 cpu 3 E_BUDGET; \
-	run_m3 mem 3 E_BUDGET; \
-	run_m3 limit 1 E_BUDGET; \
+	run_m3 cpu 3 '"expected":"cpu_ms <= 5"'; \
+	run_m3 mem 3 '"expected":"mem_mb <= 1"'; \
+	run_m3 limit 1 '"expected":"io.write @limit <= 1 in fn write_twice"'; \
 	run_m3 limit_ok 0 once; \
 	run_m3 requires 3 '"contract":"requires"'; \
 	run_m3 ensures 3 '"contract":"ensures"'; \
@@ -149,8 +152,26 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 selfhost: bootstrap/mouc runtime/mou_rt.o
 	sh tests/run_selfhost.sh full
 
+# M10 release form (v1.0): prebuilt mouc + runtime/mou_rt.h +
+# runtime/mou_rt.o (runtime/ must stay next to mouc -- that is where
+# mouc looks for it, see mn_locate_runtime in selfhost/main.mou),
+# docs, SHA256SUMS over every shipped file, and a tarball.
+# Linux x86-64 only; ARM64 is unverified (see SPEC_FOR_AI.md).
+dist: mouc runtime/mou_rt.o
+	rm -rf $(DIST_DIR) dist/$(DIST_NAME).tar.gz
+	mkdir -p $(DIST_DIR)/runtime
+	cp mouc $(DIST_DIR)/mouc
+	cp runtime/mou_rt.h runtime/mou_rt.o $(DIST_DIR)/runtime/
+	cp README.md SPEC_FOR_AI.md CHANGELOG.md BENCH.md LICENSE $(DIST_DIR)/
+	cd $(DIST_DIR) && sha256sum mouc runtime/mou_rt.h runtime/mou_rt.o \
+	  README.md SPEC_FOR_AI.md CHANGELOG.md BENCH.md LICENSE > SHA256SUMS
+	cd dist && tar --sort=name --owner=0 --group=0 --numeric-owner \
+	  -cf - $(DIST_NAME) | gzip -n > $(DIST_NAME).tar.gz
+	@echo "dist: $(DIST_DIR)/ + dist/$(DIST_NAME).tar.gz"
+	@cat $(DIST_DIR)/SHA256SUMS
+
 clean:
 	rm -f mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
-	rm -rf build
+	rm -rf build dist
 
-.PHONY: all runtime test selfhost clean
+.PHONY: all runtime test selfhost dist clean
