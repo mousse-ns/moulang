@@ -1075,6 +1075,14 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, lt.ss, node, 1, [4, lt.ty], what)
       return CR { ss: cur, ty: 4 }
     }
+    if m == "char_len" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return CR { ss: cur, ty: 1 }
+    }
+    if m == "char_slice" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 1, 1], what)
+      return CR { ss: cur, ty: 4 }
+    }
   }
   if mod == "int" {
     if m == "to_float" {
@@ -1559,6 +1567,14 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
       return sm_result_ty(cur, 1)
     }
+    if m == "format_offset" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [1, 4, 1], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "parse_offset" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4, 1], what)
+      return sm_result_ty(cur, 1)
+    }
   }
   if mod == "re" {
     if m == "find_all" {
@@ -1619,10 +1635,11 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     "pad_right", "repeat", "abs", "min", "max", "floor", "ceil",
     "sqrt", "round", "format_signed", "unique", "sum", "bump",
     "values", "keys_by_value", "captures", "find_captures",
-    "unescape", "strip_tags", "format_row"]
+    "unescape", "strip_tags", "format_row", "char_len",
+    "char_slice", "format_offset", "parse_offset"]
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", callee,
     "known module function",
-    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/stringify_pretty/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put/items/get_int/get_str/get_float/get_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace/pad_left/pad_right/repeat/format; list: push/sort/sort_by/slice/reverse/remove/contains/index_of/unique/sum/min/max; map: empty/put/keys/values/remove/bump/keys_by_value; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float/abs/min/max; float: to_int/format_fixed/format_signed/abs/min/max/floor/ceil/round/sqrt; time: format/parse; re: find_all/is_match/replace/captures/find_captures; csv: parse/format_row; html: unescape/strip_tags",
+    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/stringify_pretty/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put/items/get_int/get_str/get_float/get_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace/pad_left/pad_right/repeat/format/char_len/char_slice; list: push/sort/sort_by/slice/reverse/remove/contains/index_of/unique/sum/min/max; map: empty/put/keys/values/remove/bump/keys_by_value; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float/abs/min/max; float: to_int/format_fixed/format_signed/abs/min/max/floor/ceil/round/sqrt; time: format/parse/format_offset/parse_offset; re: find_all/is_match/replace/captures/find_captures; csv: parse/format_row; html: unescape/strip_tags",
     sm_candidates(m, pool), "", 0,
     "unknown function '" + mod + "." + m + "'")
   mut i = 1

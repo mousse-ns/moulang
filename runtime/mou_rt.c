@@ -440,6 +440,64 @@ MouStr mou_str_slice(MouStr s, int64_t start, int64_t end) {
   MouStr r = {buf, n};
   return r;
 }
+/* generality round 5: code-point view of Str. The byte view stays
+   primary (.len, str.slice/find/byte_at, pad widths are bytes);
+   char_len/char_slice count Unicode code points for text metrics
+   (a Chinese log line's character count, truncation that never
+   splits a character). A valid UTF-8 sequence is one unit; an
+   invalid byte (bad lead, bad/truncated continuation, overlong,
+   surrogate, above U+10FFFF) is one unit of one byte, so counting
+   is total and char_slice of a valid string is always valid.
+   Combining marks / grapheme clusters are NOT merged: one code
+   point is one unit, documented in SPEC_FOR_AI.md. */
+static int utf8_unit_len(const unsigned char *p, int64_t avail) {
+  unsigned char c = p[0];
+  if (c < 0x80) return 1;
+  int need;
+  unsigned char lo = 0x80, hi = 0xBF;
+  if (c >= 0xC2 && c <= 0xDF) need = 2;
+  else if (c == 0xE0) { need = 3; lo = 0xA0; }
+  else if (c >= 0xE1 && c <= 0xEC) need = 3;
+  else if (c == 0xED) { need = 3; hi = 0x9F; }
+  else if (c >= 0xEE && c <= 0xEF) need = 3;
+  else if (c == 0xF0) { need = 4; lo = 0x90; }
+  else if (c >= 0xF1 && c <= 0xF3) need = 4;
+  else if (c == 0xF4) { need = 4; hi = 0x8F; }
+  else return 1; /* continuation, C0/C1 overlong lead, F5..FF */
+  if (avail < need) return 1;
+  if (p[1] < lo || p[1] > hi) return 1;
+  for (int i = 2; i < need; i++)
+    if (p[i] < 0x80 || p[i] > 0xBF) return 1;
+  return need;
+}
+int64_t mou_str_char_len(MouStr s) {
+  int64_t n = 0, i = 0;
+  while (i < s.len) {
+    i += utf8_unit_len((const unsigned char *)s.data + i, s.len - i);
+    n++;
+    if ((n & 4095) == 0) mou_budget_checkpoint();
+  }
+  return n;
+}
+MouStr mou_str_char_slice(MouStr s, int64_t start, int64_t end) {
+  if (start < 0) start = 0;
+  if (end < start) end = start;
+  int64_t ci = 0, i = 0, byte_start = -1, byte_end = -1;
+  while (i < s.len) {
+    if (ci == start) byte_start = i;
+    if (ci == end) { byte_end = i; break; }
+    i += utf8_unit_len((const unsigned char *)s.data + i, s.len - i);
+    ci++;
+  }
+  if (byte_start < 0) byte_start = s.len;
+  if (byte_end < 0) byte_end = s.len;
+  if (byte_end < byte_start) byte_end = byte_start;
+  int64_t n = byte_end - byte_start;
+  char *buf = mou_alloc((size_t)n + 1);
+  memcpy(buf, s.data + byte_start, (size_t)n);
+  MouStr r = {buf, n};
+  return r;
+}
 /* first index >= start where needle occurs, else -1; empty needle
    matches at clamp(start). The start parameter is what makes repeated
    scanning (HTML tables, lexer) one entry instead of slice-and-search. */
@@ -3881,7 +3939,7 @@ static int64_t epoch_from_civil(Civil c) {
   int64_t days = era * 146097 + doe - 719468;
   return days * 86400 + c.hour * 3600 + c.min * 60 + c.sec;
 }
-MouStr mou_time_format(int64_t epoch, MouStr fmt) {
+static MouStr time_format_civil(int64_t epoch, MouStr fmt) {
   Civil c = civil_from_epoch(epoch);
   StrBuf b = {NULL, 0, 0};
   for (int64_t i = 0; i < fmt.len; i++) {
@@ -3913,10 +3971,34 @@ MouStr mou_time_format(int64_t epoch, MouStr fmt) {
   MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
   return r;
 }
+MouStr mou_time_format(int64_t epoch, MouStr fmt) {
+  return time_format_civil(epoch, fmt);
+}
+/* generality round 5: fixed-offset formatting for local report
+   timestamps (time.format stays UTC). offset_minutes is minutes
+   east of UTC (480 = UTC+8), clamped to +-24h; the shifted epoch
+   goes through the same civil conversion, so day/month/year
+   rollover is exact. No timezone database / DST: the caller
+   supplies the offset, results stay host-independent. */
+static int64_t time_offset_seconds(int64_t offset_minutes) {
+  if (offset_minutes < -1440) offset_minutes = -1440;
+  if (offset_minutes > 1440) offset_minutes = 1440;
+  return offset_minutes * 60;
+}
+static int64_t saturating_add(int64_t a, int64_t b) {
+  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+  if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+  return a + b;
+}
+MouStr mou_time_format_offset(int64_t epoch, MouStr fmt,
+                              int64_t offset_minutes) {
+  return time_format_civil(
+      saturating_add(epoch, time_offset_seconds(offset_minutes)), fmt);
+}
 static MouResult time_err(const char *msg) {
   return mou_err_result("E_TIME_001", msg);
 }
-MouResult mou_time_parse(MouStr s, MouStr fmt) {
+static MouResult time_parse_civil(MouStr s, MouStr fmt) {
   Civil c = {1970, 1, 1, 0, 0, 0};
   int64_t si = 0;
   for (int64_t i = 0; i < fmt.len; i++) {
@@ -3964,6 +4046,19 @@ MouResult mou_time_parse(MouStr s, MouStr fmt) {
   if (c.hour > 23 || c.min > 59 || c.sec > 59)
     return time_err("time.parse: time of day out of range");
   return mou_result_ok(mou_box_int(epoch_from_civil(c)));
+}
+
+MouResult mou_time_parse(MouStr s, MouStr fmt) {
+  return time_parse_civil(s, fmt);
+}
+/* inverse of format_offset: the fields are wall time at the fixed
+   offset, so the epoch is the UTC parse minus the offset */
+MouResult mou_time_parse_offset(MouStr s, MouStr fmt,
+                                int64_t offset_minutes) {
+  MouResult r = time_parse_civil(s, fmt);
+  if (!r.ok) return r;
+  return mou_result_ok(mou_box_int(saturating_add(
+      r.val.i, -time_offset_seconds(offset_minutes))));
 }
 
 /* ---------- regex subset (generality round 2) ----------
@@ -5957,6 +6052,27 @@ void mou_asm_time_format(MouVal *out, MouVal *epoch, MouVal *fmt) {
 void mou_asm_time_parse(MouVal *out, MouVal *s, MouVal *fmt) {
   MouStr x = s->s, f = fmt->s;
   *out = mou_box_result(mou_time_parse(x, f));
+}
+void mou_asm_time_format_offset(MouVal *out, MouVal *epoch, MouVal *fmt,
+                                MouVal *offset) {
+  int64_t e = epoch->i, o = offset->i;
+  MouStr f = fmt->s;
+  *out = mou_box_str(mou_time_format_offset(e, f, o));
+}
+void mou_asm_time_parse_offset(MouVal *out, MouVal *s, MouVal *fmt,
+                               MouVal *offset) {
+  MouStr x = s->s, f = fmt->s;
+  int64_t o = offset->i;
+  *out = mou_box_result(mou_time_parse_offset(x, f, o));
+}
+void mou_asm_str_char_len(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_int(mou_str_char_len(x));
+}
+void mou_asm_str_char_slice(MouVal *out, MouVal *s, MouVal *a, MouVal *b) {
+  MouStr x = s->s;
+  int64_t i = a->i, j = b->i;
+  *out = mou_box_str(mou_str_char_slice(x, i, j));
 }
 void mou_asm_re_find_all(MouVal *out, MouVal *text, MouVal *pat) {
   MouStr x = text->s, p = pat->s;

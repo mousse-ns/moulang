@@ -178,6 +178,14 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	else echo "FAIL m11 io"; cat "$$TMP/m11io/out.txt" "$$TMP/m11io/err.txt" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_m11_net.sh > "$$TMP/m11net.log" 2>&1; then cat "$$TMP/m11net.log"; else cat "$$TMP/m11net.log"; echo "FAIL m11 net suite"; fail=1; fi; \
 	if sh tests/run_m13_net_proxy.sh > "$$TMP/m13proxy.log" 2>&1; then cat "$$TMP/m13proxy.log"; else cat "$$TMP/m13proxy.log"; echo "FAIL m13 net proxy suite"; fail=1; fi; \
+	if ./mouc build tests/m13_stdlib.mou -o build/m13_stdlib 2>"$$TMP/err" && \
+	   ./build/m13_stdlib > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm13 failures=\[\]' "$$TMP/out" && \
+	   ./mouc build --backend=asm tests/m13_stdlib.mou -o build/m13_stdlib_asm 2>"$$TMP/err" && \
+	   ./build/m13_stdlib_asm > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm13 failures=\[\]' "$$TMP/out"; then \
+	  echo "PASS m13 stdlib round5 (both backends)"; \
+	else echo "FAIL m13 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \

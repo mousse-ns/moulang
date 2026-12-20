@@ -1,0 +1,90 @@
+program m13_stdlib {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write]
+  requires true
+{
+  mut f = ""
+  let fmt = "%Y-%m-%d %H:%M:%S"
+  // time.format_offset: fixed offset east of UTC, exact rollover
+  // 2026-12-20T16:30Z at UTC+8 is next-day 00:30
+  f = check(f, time.format_offset(1797784200, fmt, 480) ==
+    "2026-12-21 00:30:00", "offset-day-rollover")
+  f = check(f, time.format(1797784200, fmt) ==
+    "2026-12-20 16:30:00", "utc-unchanged")
+  // year rollover both directions
+  f = check(f, time.format_offset(1798747200, fmt, 480) ==
+    "2027-01-01 04:00:00", "offset-year-forward")
+  f = check(f, time.format_offset(1767232800, fmt, -300) ==
+    "2025-12-31 21:00:00", "offset-year-back")
+  // leap day: 2024-02-28T20:30Z +8h lands on Feb 29, 2023 on Mar 1
+  f = check(f, time.format_offset(1709152200, fmt, 480) ==
+    "2024-02-29 04:30:00", "offset-leap")
+  f = check(f, time.format_offset(1677616200, fmt, 480) ==
+    "2023-03-01 04:30:00", "offset-nonleap")
+  // sub-hour offset (UTC+5:45) and pre-epoch
+  f = check(f, time.format_offset(1797784200, fmt, 345) ==
+    "2026-12-20 22:15:00", "offset-345")
+  f = check(f, time.format_offset(-14400, fmt, 480) ==
+    "1970-01-01 04:00:00", "offset-pre-epoch")
+  // offset clamps to +-24h
+  f = check(f, time.format_offset(0, fmt, 99999) ==
+    "1970-01-02 00:00:00", "offset-clamp")
+  // parse_offset is the inverse; round trip at several offsets
+  f = check(f, time.parse_offset("2026-12-21 00:30:00", fmt, 480)? ==
+    1797784200, "parse-offset")
+  mut off = -720
+  while off <= 840 {
+    let text = time.format_offset(1797784200, fmt, off)
+    f = check(f, time.parse_offset(text, fmt, off)? == 1797784200,
+      "offset-roundtrip")
+    off = off + 45
+  }
+  f = check(f, !result.is_ok(
+    time.parse_offset("2023-02-29 00:00:00", fmt, 480)),
+    "parse-offset-invalid-day")
+  // str.char_len / char_slice: code points, byte view unchanged
+  let s = "price_table_abc"
+  f = check(f, s.len == 15, "byte-len-ascii")
+  f = check(f, str.char_len(s) == 15, "char-len-ascii")
+  let zh = "价格"
+  f = check(f, zh.len == 6, "byte-len-zh")
+  f = check(f, str.char_len(zh) == 2, "char-len-zh")
+  let mixed = "a价b😀cd"
+  f = check(f, str.char_len(mixed) == 6, "char-len-mixed")
+  f = check(f, str.char_slice(mixed, 1, 4) == "价b😀",
+    "char-slice-mixed")
+  f = check(f, str.char_slice(mixed, 0, 1) == "a",
+    "char-slice-first")
+  f = check(f, str.char_slice(mixed, 4, 99) == "cd",
+    "char-slice-clamp-end")
+  f = check(f, str.char_slice(mixed, -5, 2) == "a价",
+    "char-slice-clamp-start")
+  f = check(f, str.char_slice(mixed, 3, 3) == "", "char-slice-empty")
+  f = check(f, str.char_slice(mixed, 5, 2) == "", "char-slice-reversed")
+  f = check(f, str.char_slice(mixed, 99, 100) == "",
+    "char-slice-past-end")
+  // emoji is one code point (4 bytes); combining mark is its own
+  // code point -- no grapheme merging, by design
+  f = check(f, str.char_len("😀x") == 2, "char-len-emoji")
+  f = check(f, str.char_slice("😀x", 0, 1).len == 4,
+    "char-slice-emoji-bytes")
+  f = check(f, str.char_len("é") == 2, "char-len-combining")
+  // invalid UTF-8 bytes count one unit each, never merge or split
+  let trunc = str.slice("价", 0, 1)
+  f = check(f, str.char_len(trunc) == 1, "char-len-truncated")
+  let cont = str.slice("价", 1, 3)
+  f = check(f, str.char_len(cont) == 2, "char-len-continuations")
+  f = check(f, str.char_len("") == 0, "char-len-empty")
+  f = check(f, str.char_slice("", 0, 5) == "", "char-slice-empty-str")
+  caps.stdout.write("m13 failures=[" + f + "]\n")?
+  return ok(unit)
+}

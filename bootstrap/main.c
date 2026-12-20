@@ -1349,6 +1349,16 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 2, what);
           return &ty_str;
         }
+        if (!strcmp(m, "char_len")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "char_slice")) {
+          Type *want[3] = {&ty_str, &ty_int, &ty_int};
+          check_args(n, 1, want, 3, what);
+          return &ty_str;
+        }
       }
       if (!strcmp(mod, "int")) {
         if (!strcmp(m, "to_float")) {
@@ -1721,6 +1731,16 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 2, what);
           return ty_make(TY_RESULT, "Result", &ty_int, err_ty);
         }
+        if (!strcmp(m, "format_offset")) {
+          Type *want[3] = {&ty_int, &ty_str, &ty_int};
+          check_args(n, 1, want, 3, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "parse_offset")) {
+          Type *want[3] = {&ty_str, &ty_str, &ty_int};
+          check_args(n, 1, want, 3, what);
+          return ty_make(TY_RESULT, "Result", &ty_int, err_ty);
+        }
       }
       if (!strcmp(mod, "re")) {
         if (!strcmp(m, "find_all")) {
@@ -1791,7 +1811,8 @@ static Type *check_call(Node *n) {
         "get_bool","pad_left","pad_right","repeat","abs","min","max",
         "floor","ceil","sqrt","round","format_signed","unique","sum",
         "bump","values","keys_by_value","captures","find_captures",
-        "unescape","strip_tags","format_row"};
+        "unescape","strip_tags","format_row","char_len","char_slice",
+        "format_offset","parse_offset"};
       char cand[512];
       candidates_json(m, pool, (int)(sizeof pool / sizeof pool[0]),
                       cand, sizeof cand);
@@ -1802,13 +1823,14 @@ static Type *check_call(Node *n) {
         "items/get_int/get_str/get_float/get_bool; str: find/slice/"
         "byte_at/intern/to_int/to_float/split/trim/contains/join/"
         "replace/lower/upper/starts_with/ends_with/split_whitespace/"
-        "pad_left/pad_right/repeat/format; "
+        "pad_left/pad_right/repeat/format/char_len/char_slice; "
         "list: push/sort/sort_by/slice/reverse/remove/contains/"
         "index_of/unique/sum/min/max; map: empty/put/keys/values/"
         "remove/bump/keys_by_value; err: make; option: "
         "or/is_some/is_none; result: is_ok/error; int: to_float/abs/"
         "min/max; float: to_int/format_fixed/format_signed/abs/min/"
-        "max/floor/ceil/round/sqrt; time: format/parse; re: "
+        "max/floor/ceil/round/sqrt; time: "
+        "format/parse/format_offset/parse_offset; re: "
         "find_all/is_match/replace/captures/find_captures; csv: "
         "parse/format_row; html: unescape/strip_tags",
         cand, NULL, "unknown function '%s.%s'", mod, m);

@@ -310,6 +310,16 @@ MouResult mou_json_put(MouJson j, MouStr key, MouJson v);
    ranges including leap years; failure is Err E_TIME_001. */
 MouStr mou_time_format(int64_t epoch, MouStr fmt);
 MouResult mou_time_parse(MouStr s, MouStr fmt);
+/* generality round 5: fixed-offset variants (offset_minutes east
+   of UTC, clamped to +-24h; exact civil rollover, no tz database)
+   and the code-point string view (byte semantics stay primary;
+   invalid UTF-8 bytes count as one unit each) */
+MouStr mou_time_format_offset(int64_t epoch, MouStr fmt,
+                              int64_t offset_minutes);
+MouResult mou_time_parse_offset(MouStr s, MouStr fmt,
+                                int64_t offset_minutes);
+int64_t mou_str_char_len(MouStr s);
+MouStr mou_str_char_slice(MouStr s, int64_t start, int64_t end);
 /* generality round 2: regex subset compiled to a Thompson NFA and
    simulated without backtracking, so match time is linear in the
    input for a fixed pattern (no ReDoS). Leftmost-longest matches.
@@ -488,6 +498,12 @@ void mou_asm_json_array(MouVal *out, MouVal *xs);
 void mou_asm_json_put(MouVal *out, MouVal *j, MouVal *key, MouVal *v);
 void mou_asm_time_format(MouVal *out, MouVal *epoch, MouVal *fmt);
 void mou_asm_time_parse(MouVal *out, MouVal *s, MouVal *fmt);
+void mou_asm_time_format_offset(MouVal *out, MouVal *epoch, MouVal *fmt,
+                                MouVal *offset);
+void mou_asm_time_parse_offset(MouVal *out, MouVal *s, MouVal *fmt,
+                               MouVal *offset);
+void mou_asm_str_char_len(MouVal *out, MouVal *s);
+void mou_asm_str_char_slice(MouVal *out, MouVal *s, MouVal *a, MouVal *b);
 void mou_asm_re_find_all(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_is_match(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_replace(MouVal *out, MouVal *text, MouVal *pat, MouVal *repl);
