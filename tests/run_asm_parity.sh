@@ -63,6 +63,7 @@ parity_case m3_mem tests/m3_mem.mou
 parity_case m5_stdlib tests/m5_stdlib.mou
 parity_case m8_stdlib tests/m8_stdlib.mou
 parity_case m11_stdlib tests/m11_stdlib.mou
+parity_case m11_io tests/m11_io.mou
 parity_case m5_io_dir tests/m5_io_dir.mou
 parity_case m5_io_escape tests/m5_io_escape.mou
 parity_case m5_mod tests/m5_mod/main.mou

@@ -107,7 +107,8 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   `IoRead.read`/`IoReadDir.read`/`IoReadDir.list_dir` 需 `io.read`，
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
   `Args.list` 需 `args`，`Sys.*` 需 `sys`，
-  `IoReadDir.realpath/stat` 需 `io.read`，`IoWriteDir.mkdir` 需 `io.write`）。
+  `IoReadDir.realpath/stat/stat_size/stat_mtime` 需 `io.read`，
+  `IoWriteDir.mkdir/append/rename/remove` 与 `IoWrite.append/remove` 需 `io.write`）。
   违反报 E_SEMA_004 并给出传播链。
 - **`@limit=N` 语义**：该函数**每次调用（激活）期间**，该效应的原始操作
   （能力方法调用，含被调用函数里发生的）至多 N 次；每次新调用重新计数，
@@ -308,6 +309,16 @@ total = total + 1  // 只有 mut 可赋值
   （1 普通文件 / 2 目录 / 3 其它，缺失为 Err E_IO_002）、
   `dir_out.mkdir(rel)`→`Result<Unit, Err>`（在写作用域内建一层目录，
   已存在且是目录为 Ok）；
+  追加/移动/删除（第 2 轮）：`dir_in.stat_size(rel)`→`Result<Int, Err>`
+  （字节数）、`dir_in.stat_mtime(rel)`→`Result<Int, Err>`（epoch 秒，
+  同 stat 元数据类）；`dir_out.append(rel, s)`→`Result<Unit, Err>`
+  （永远追加、跨运行不截断，历史日志用它；同进程 append 后 write
+  亦追加）、`out.append(s)`（单文件同理）、
+  `dir_out.rename(from, to)`→`Result<Unit, Err>`（两端逐次复查含
+  父目录 realpath；目标存在则覆盖；跨文件系统 E_IO_002）、
+  `dir_out.remove(rel)`→`Result<Unit, Err>`（非递归：文件/链接
+  unlink、空目录 rmdir、非空 Err）、`out.remove()`。
+  rename/remove 作用于作用域内的链接本身，不动链接目标。
   `sys.exit(code: Int)`→`Unit`（永不返回，静默以该码退出——CLI 程序打印
   自己的诊断后以 1/2 退出靠它；返回 Err 会打印 JSON、panic 退 3）、
   `sys.env(name: Str)`→`Option<Str>`、`sys.cwd()`→`Result<Str, Err>`、
@@ -436,7 +447,7 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   无 TOCTOU），并 `--noproxy "*"` 防代理环境变量绕过。剩余边界：只固定
   第一个已校验地址、无多地址回退；TLS 仍按 hostname 校验证书/SNI。
   URL 拒绝 userinfo 与非法 port；支持 IPv6 字面量 `[::1]:port`。
-- `io.write` 作用域是文件路径：进程内首次写截断、后续追加。打印到终端用
+- `io.write` 作用域是文件路径：进程内首次写截断、后续追加；跨运行追加用 `append`（永不截断）。打印到终端用
   `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
 - `io.read_dir("dir")` / `io.write_dir("dir")`（M5）：作用域是目录，每次调用传相对路径。
   运行时逐次复查：绝对路径、空路径、含 NUL、`..` 逃出目录一律 Err `E_CAP_001` 且不开文件；

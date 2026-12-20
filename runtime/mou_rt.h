@@ -216,6 +216,19 @@ MouResult mou_cap_io_write_dir_mkdir(MouCap cap, MouStr path);
 /* M8: list names inside an io.read_dir scope (sorted, "." and ".."
    excluded); rel may be "." for the scope root itself */
 MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path);
+/* generality round 2 io: append (cross-run, never truncates),
+   rename/remove inside a write_dir scope (containment re-checked
+   on both paths; remove is non-recursive), single-file
+   append/remove, stat size/mtime metadata */
+MouResult mou_cap_io_append(MouCap cap, MouStr text);
+MouResult mou_cap_io_remove(MouCap cap);
+MouResult mou_cap_io_write_dir_append(MouCap cap, MouStr path,
+                                      MouStr text);
+MouResult mou_cap_io_write_dir_rename(MouCap cap, MouStr from,
+                                      MouStr to);
+MouResult mou_cap_io_write_dir_remove(MouCap cap, MouStr path);
+MouResult mou_cap_io_read_dir_stat_size(MouCap cap, MouStr path);
+MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path);
 /* M6 sys capability (sys.system()): process/host interaction a CLI
    program needs -- exit code, environment, cwd, executable directory.
    One capability, one effect (sys), audited in the program block like
@@ -408,5 +421,17 @@ void mou_asm_time_parse(MouVal *out, MouVal *s, MouVal *fmt);
 void mou_asm_re_find_all(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_is_match(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_replace(MouVal *out, MouVal *text, MouVal *pat, MouVal *repl);
+void mou_asm_cap_io_append(MouVal *out, MouVal *cap, MouVal *text);
+void mou_asm_cap_io_remove(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_write_dir_append(MouVal *out, MouVal *cap,
+                                     MouVal *path, MouVal *text);
+void mou_asm_cap_io_write_dir_rename(MouVal *out, MouVal *cap,
+                                     MouVal *from, MouVal *to);
+void mou_asm_cap_io_write_dir_remove(MouVal *out, MouVal *cap,
+                                     MouVal *path);
+void mou_asm_cap_io_read_dir_stat_size(MouVal *out, MouVal *cap,
+                                       MouVal *path);
+void mou_asm_cap_io_read_dir_stat_mtime(MouVal *out, MouVal *cap,
+                                        MouVal *path);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

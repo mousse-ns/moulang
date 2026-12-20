@@ -1512,10 +1512,19 @@ static Type *check_call(Node *n) {
                      ty_make(TY_NAMED, intern("Response"), NULL, NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
-    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite") && !strcmp(m, "write")) {
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite") &&
+        (!strcmp(m, "write") || !strcmp(m, "append"))) {
       Type *want[1] = {&ty_str};
-      check_args(n, 1, want, 1, "IoWrite.write");
-      require_effect("io.write", n, "IoWrite.write");
+      char what[64]; snprintf(what, sizeof what, "IoWrite.%s", m);
+      check_args(n, 1, want, 1, what);
+      require_effect("io.write", n, what);
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite") &&
+        !strcmp(m, "remove")) {
+      check_args(n, 1, NULL, 0, "IoWrite.remove");
+      require_effect("io.write", n, "IoWrite.remove");
       return ty_make(TY_RESULT, "Result", &ty_unit,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
@@ -1541,15 +1550,27 @@ static Type *check_call(Node *n) {
                      ty_make(TY_LIST, "List", &ty_str, NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
-    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") && !strcmp(m, "write")) {
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") &&
+        (!strcmp(m, "write") || !strcmp(m, "append") ||
+         !strcmp(m, "rename"))) {
       Type *want[2] = {&ty_str, &ty_str};
-      check_args(n, 1, want, 2, "IoWriteDir.write");
-      require_effect("io.write", n, "IoWriteDir.write");
+      char what[64]; snprintf(what, sizeof what, "IoWriteDir.%s", m);
+      check_args(n, 1, want, 2, what);
+      require_effect("io.write", n, what);
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir") &&
+        !strcmp(m, "remove")) {
+      Type *want[1] = {&ty_str};
+      check_args(n, 1, want, 1, "IoWriteDir.remove");
+      require_effect("io.write", n, "IoWriteDir.remove");
       return ty_make(TY_RESULT, "Result", &ty_unit,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir") &&
-        (!strcmp(m, "realpath") || !strcmp(m, "stat"))) {
+        (!strcmp(m, "realpath") || !strcmp(m, "stat") ||
+         !strcmp(m, "stat_size") || !strcmp(m, "stat_mtime"))) {
       Type *want[1] = {&ty_str};
       char what[64]; snprintf(what, sizeof what, "IoReadDir.%s", m ? m : "");
       check_args(n, 1, want, 1, what);
@@ -2778,7 +2799,12 @@ static void gen_call_inner(Node *n) {
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite")) {
-      fputs("mou_cap_io_write(", out); gen_expr(base); fputs(", ", out);
+      if (!strcmp(m, "remove")) {
+        fputs("mou_cap_io_remove(", out); gen_expr(base);
+        fputc(')', out); return;
+      }
+      fprintf(out, "mou_cap_io_%s(", !strcmp(m, "append") ? "append" : "write");
+      gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead")) {
@@ -2787,16 +2813,22 @@ static void gen_call_inner(Node *n) {
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir")) {
       fprintf(out, "mou_cap_io_read_dir%s(", !strcmp(m, "read") ? "" :
               !strcmp(m, "realpath") ? "_realpath" :
-              !strcmp(m, "list_dir") ? "_list_dir" : "_stat");
+              !strcmp(m, "list_dir") ? "_list_dir" :
+              !strcmp(m, "stat_size") ? "_stat_size" :
+              !strcmp(m, "stat_mtime") ? "_stat_mtime" : "_stat");
       gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir")) {
-      if (!strcmp(m, "mkdir")) {
-        fputs("mou_cap_io_write_dir_mkdir(", out); gen_expr(base);
+      if (!strcmp(m, "mkdir") || !strcmp(m, "remove")) {
+        fprintf(out, "mou_cap_io_write_dir_%s(", m);
+        gen_expr(base);
         fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out); return;
       }
-      fputs("mou_cap_io_write_dir(", out); gen_expr(base); fputs(", ", out);
+      fprintf(out, "mou_cap_io_write_dir%s(",
+              !strcmp(m, "append") ? "_append" :
+              !strcmp(m, "rename") ? "_rename" : "");
+      gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
       fputc(')', out); return;
     }
@@ -3688,7 +3720,10 @@ static void asm_gen_call(Node *n, int dest) {
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net"))
       { helper = "mou_asm_cap_net_get"; helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite"))
-      { helper = "mou_asm_cap_io_write"; helper_args = 1; }
+      { helper = !strcmp(m, "append") ? "mou_asm_cap_io_append" :
+                 !strcmp(m, "remove") ? "mou_asm_cap_io_remove"
+                                      : "mou_asm_cap_io_write";
+        helper_args = !strcmp(m, "remove") ? 0 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead"))
       { helper = "mou_asm_cap_io_read"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Proc"))
@@ -3698,13 +3733,19 @@ static void asm_gen_call(Node *n, int dest) {
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir"))
       { helper = !strcmp(m, "read") ? "mou_asm_cap_io_read_dir" :
                  !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath" :
-                 !strcmp(m, "list_dir") ? "mou_asm_cap_io_read_dir_list_dir"
+                 !strcmp(m, "list_dir") ? "mou_asm_cap_io_read_dir_list_dir" :
+                 !strcmp(m, "stat_size") ? "mou_asm_cap_io_read_dir_stat_size" :
+                 !strcmp(m, "stat_mtime") ? "mou_asm_cap_io_read_dir_stat_mtime"
                                         : "mou_asm_cap_io_read_dir_stat";
         helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
-      { helper = !strcmp(m, "mkdir") ? "mou_asm_cap_io_write_dir_mkdir"
+      { helper = !strcmp(m, "mkdir") ? "mou_asm_cap_io_write_dir_mkdir" :
+                 !strcmp(m, "remove") ? "mou_asm_cap_io_write_dir_remove" :
+                 !strcmp(m, "append") ? "mou_asm_cap_io_write_dir_append" :
+                 !strcmp(m, "rename") ? "mou_asm_cap_io_write_dir_rename"
                                      : "mou_asm_cap_io_write_dir";
-        helper_args = !strcmp(m, "mkdir") ? 1 : 2; }
+        helper_args = (!strcmp(m, "mkdir") || !strcmp(m, "remove"))
+                        ? 1 : 2; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Sys"))
       { helper = !strcmp(m, "exit") ? "mou_asm_cap_sys_exit" :
                  !strcmp(m, "env") ? "mou_asm_cap_sys_env" :

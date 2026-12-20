@@ -1486,6 +1486,152 @@ MouResult mou_cap_io_read_dir_list_dir(MouCap cap, MouStr path) {
   return mou_result_ok(mou_box_list(mou_list_sort(names)));
 }
 
+
+/* generality round 2 io: append / rename / remove / stat size+mtime.
+   append always opens in append mode (cross-run history logs: the
+   first write in a new process no longer truncates), and marks the
+   path written so a later write() in the same process appends too
+   instead of truncating what append just wrote. rename/remove
+   forget the path's written mark, so recreating it with write()
+   truncates afresh. Containment is re-checked exactly like write:
+   lexical normalization plus realpath of the parent directory, so
+   a symlinked directory component cannot redirect the operation
+   outside the scope. Renaming/removing a symlink itself acts on
+   the link inside the scope, never its target. remove is
+   non-recursive: files/symlinks unlink, empty directories rmdir,
+   anything else is E_IO_002. */
+static void io_forget_written(const char *path) {
+  for (int i = 0; i < nwritten_paths; i++) {
+    if (!strcmp(written_paths[i], path)) {
+      written_paths[i] = written_paths[--nwritten_paths];
+      return;
+    }
+  }
+}
+static void io_mark_written(const char *path) {
+  for (int i = 0; i < nwritten_paths; i++)
+    if (!strcmp(written_paths[i], path)) return;
+  if (nwritten_paths < 256) {
+    size_t n = strlen(path) + 1;
+    char *copy = mou_alloc(n);
+    memcpy(copy, path, n);
+    written_paths[nwritten_paths++] = copy;
+  }
+}
+static MouResult io_append_path(const char *path, MouStr text) {
+  FILE *f = fopen(path, "ab");
+  if (!f) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot open '%s' for appending", path);
+    return mou_err_result("E_IO_002", msg);
+  }
+  io_mark_written(path);
+  if (text.len > 0 &&
+      fwrite(text.data, 1, (size_t)text.len, f) != (size_t)text.len) {
+    fclose(f);
+    return mou_err_result("E_IO_002", "append failed");
+  }
+  fclose(f);
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_io_append(MouCap cap, MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write"))
+    return cap_kind_err(cap, "io.write");
+  return io_append_path(cap.scope, text);
+}
+MouResult mou_cap_io_remove(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write"))
+    return cap_kind_err(cap, "io.write");
+  if (unlink(cap.scope) != 0 && rmdir(cap.scope) != 0) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot remove '%s': %s", cap.scope,
+             strerror(errno));
+    return mou_err_result("E_IO_002", msg);
+  }
+  io_forget_written(cap.scope);
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_io_write_dir_append(MouCap cap, MouStr path,
+                                      MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined)
+    return cap_path_escape_err("io.write_dir", cap.scope, path);
+  return io_append_path(joined, text);
+}
+MouResult mou_cap_io_write_dir_rename(MouCap cap, MouStr from,
+                                      MouStr to) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *src = io_dir_join(cap.scope, from, 1);
+  if (!src)
+    return cap_path_escape_err("io.write_dir", cap.scope, from);
+  char *dst = io_dir_join(cap.scope, to, 1);
+  if (!dst)
+    return cap_path_escape_err("io.write_dir", cap.scope, to);
+  if (rename(src, dst) != 0) {
+    char msg[1024];
+    snprintf(msg, sizeof msg, "cannot rename '%s' to '%s': %s", src,
+             dst, strerror(errno));
+    return mou_err_result("E_IO_002", msg);
+  }
+  io_forget_written(src);
+  io_forget_written(dst);
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_io_write_dir_remove(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined)
+    return cap_path_escape_err("io.write_dir", cap.scope, path);
+  if (unlink(joined) != 0 && rmdir(joined) != 0) {
+    char msg[1024];
+    snprintf(msg, sizeof msg, "cannot remove '%s': %s", joined,
+             strerror(errno));
+    return mou_err_result("E_IO_002", msg);
+  }
+  io_forget_written(joined);
+  return mou_result_ok(mou_box_unit(0));
+}
+/* stat size (bytes) and mtime (epoch seconds): same metadata class
+   as stat kind -- existence/size/time only, never contents */
+static MouResult io_stat_field(MouCap cap, MouStr path, int which) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return cap_kind_err(cap, "io.read_dir");
+  char *joined = io_dir_meta_join(cap.scope, path);
+  if (!joined)
+    return cap_path_escape_err("io.read_dir", cap.scope, path);
+  struct stat st;
+  if (stat(joined, &st) != 0) {
+    char msg[512];
+    snprintf(msg, sizeof msg, "cannot stat '%s'", joined);
+    return mou_err_result("E_IO_002", msg);
+  }
+  int64_t v = which == 0 ? (int64_t)st.st_size
+                         : (int64_t)st.st_mtime;
+  return mou_result_ok(mou_box_int(v));
+}
+MouResult mou_cap_io_read_dir_stat_size(MouCap cap, MouStr path) {
+  return io_stat_field(cap, path, 0);
+}
+MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path) {
+  return io_stat_field(cap, path, 1);
+}
+
 /* M6 sys capability: exit/env/cwd/exe_dir under one declared cap and
    the sys effect. exit never returns (a CLI tool must be able to exit
    1/2 silently after printing its own diagnostics; returning Err
@@ -3949,6 +4095,46 @@ void mou_asm_re_replace(MouVal *out, MouVal *text, MouVal *pat,
                         MouVal *repl) {
   MouStr x = text->s, p = pat->s, r = repl->s;
   *out = mou_box_result(mou_re_replace(x, p, r));
+}
+
+void mou_asm_cap_io_append(MouVal *out, MouVal *cap, MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr t = text->s;
+  *out = mou_box_result(mou_cap_io_append(c, t));
+}
+void mou_asm_cap_io_remove(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_remove(c));
+}
+void mou_asm_cap_io_write_dir_append(MouVal *out, MouVal *cap,
+                                     MouVal *path, MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr p = path->s, t = text->s;
+  *out = mou_box_result(mou_cap_io_write_dir_append(c, p, t));
+}
+void mou_asm_cap_io_write_dir_rename(MouVal *out, MouVal *cap,
+                                     MouVal *from, MouVal *to) {
+  MouCap c = cap->cap;
+  MouStr f = from->s, t = to->s;
+  *out = mou_box_result(mou_cap_io_write_dir_rename(c, f, t));
+}
+void mou_asm_cap_io_write_dir_remove(MouVal *out, MouVal *cap,
+                                     MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_remove(c, p));
+}
+void mou_asm_cap_io_read_dir_stat_size(MouVal *out, MouVal *cap,
+                                       MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir_stat_size(c, p));
+}
+void mou_asm_cap_io_read_dir_stat_mtime(MouVal *out, MouVal *cap,
+                                        MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir_stat_mtime(c, p));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

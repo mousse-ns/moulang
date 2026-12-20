@@ -1,0 +1,77 @@
+program m11_io {
+  budget { cpu_ms: 5000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    single: io.write("m11_single.txt"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+  caps.out_dir.mkdir("m11box")?
+  caps.out_dir.write("m11box/a.txt", "hello")?
+  // append: same process and (by construction) across runs
+  caps.out_dir.append("m11box/a.txt", " world")?
+  f = check(f, caps.inp.read("m11box/a.txt")? == "hello world",
+    "append")
+  f = check(f, caps.inp.stat_size("m11box/a.txt")? == 11, "stat-size")
+  f = check(f, caps.inp.stat_mtime("m11box/a.txt")? > 0, "stat-mtime")
+  // write after append in one process appends, does not truncate
+  caps.out_dir.write("m11box/a.txt", "!")?
+  f = check(f, caps.inp.read("m11box/a.txt")? == "hello world!",
+    "write-after-append")
+  // rename moves, source gone
+  caps.out_dir.rename("m11box/a.txt", "m11box/b.txt")?
+  f = check(f, !result.is_ok(caps.inp.read("m11box/a.txt")),
+    "rename-source-gone")
+  f = check(f, caps.inp.read("m11box/b.txt")? == "hello world!",
+    "rename-dest")
+  // recreate source after rename: write truncates afresh
+  caps.out_dir.write("m11box/a.txt", "new")?
+  f = check(f, caps.inp.read("m11box/a.txt")? == "new",
+    "recreate-after-rename")
+  // remove file, then empty dir; non-empty dir refuses
+  caps.out_dir.remove("m11box/a.txt")?
+  f = check(f, !result.is_ok(caps.inp.stat("m11box/a.txt")),
+    "remove-file")
+  f = check(f, !result.is_ok(caps.out_dir.remove("m11box")),
+    "remove-nonempty-dir")
+  caps.out_dir.remove("m11box/b.txt")?
+  caps.out_dir.remove("m11box")?
+  f = check(f, !result.is_ok(caps.inp.stat("m11box")), "remove-dir")
+  // scope escapes are E_CAP_001 on every new operation
+  let esc1 = caps.out_dir.rename("../evil.txt", "x.txt")
+  f = check(f, option.or(result.error(esc1),
+    err.make("", "")).code == "E_CAP_001", "rename-escape-src")
+  caps.out_dir.write("keep.txt", "k")?
+  let esc2 = caps.out_dir.rename("keep.txt", "../evil.txt")
+  f = check(f, option.or(result.error(esc2),
+    err.make("", "")).code == "E_CAP_001", "rename-escape-dst")
+  f = check(f, caps.inp.read("keep.txt")? == "k", "rename-escape-kept")
+  let esc3 = caps.out_dir.remove("../evil.txt")
+  f = check(f, option.or(result.error(esc3),
+    err.make("", "")).code == "E_CAP_001", "remove-escape")
+  let esc4 = caps.out_dir.append("/tmp/evil.txt", "x")
+  f = check(f, option.or(result.error(esc4),
+    err.make("", "")).code == "E_CAP_001", "append-escape")
+  caps.out_dir.remove("keep.txt")?
+  // single-file cap append/remove
+  caps.single.write("one")?
+  caps.single.append(" two")?
+  f = check(f, caps.inp.read("m11_single.txt")? == "one two",
+    "single-append")
+  caps.single.remove()?
+  f = check(f, !result.is_ok(caps.inp.stat("m11_single.txt")),
+    "single-remove")
+  caps.stdout.write("m11_io failures=[" + f + "]\n")?
+  return ok(unit)
+}

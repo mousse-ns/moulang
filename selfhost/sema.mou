@@ -602,11 +602,18 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
       let resp = sm_named_ty(cur, "Response")
       return sm_result_ty(resp.ss, resp.ty)
     }
-    if bkind == 11 && bname == "IoWrite" && m == "write" {
-      cur = sm_check_args(caps, nodes, cur, node, 1, [4],
-                          "IoWrite.write")
+    if bkind == 11 && bname == "IoWrite" &&
+       (m == "write" || m == "append") {
+      let what = "IoWrite." + m
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node, what)
+      return sm_result_ty(cur, 6)
+    }
+    if bkind == 11 && bname == "IoWrite" && m == "remove" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [],
+                          "IoWrite.remove")
       cur = sm_require_effect(caps, nodes, cur, "io.write", node,
-                              "IoWrite.write")
+                              "IoWrite.remove")
       return sm_result_ty(cur, 6)
     }
     if bkind == 11 && bname == "IoRead" && m == "read" {
@@ -630,15 +637,23 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
       let lt = sm_ty_make(cur, 7, "List", 4, -1)
       return sm_result_ty(lt.ss, lt.ty)
     }
-    if bkind == 11 && bname == "IoWriteDir" && m == "write" {
-      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4],
-                          "IoWriteDir.write")
+    if bkind == 11 && bname == "IoWriteDir" &&
+       (m == "write" || m == "append" || m == "rename") {
+      let what = "IoWriteDir." + m
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node, what)
+      return sm_result_ty(cur, 6)
+    }
+    if bkind == 11 && bname == "IoWriteDir" && m == "remove" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4],
+                          "IoWriteDir.remove")
       cur = sm_require_effect(caps, nodes, cur, "io.write", node,
-                              "IoWriteDir.write")
+                              "IoWriteDir.remove")
       return sm_result_ty(cur, 6)
     }
     if bkind == 11 && bname == "IoReadDir" &&
-       (m == "realpath" || m == "stat") {
+       (m == "realpath" || m == "stat" || m == "stat_size" ||
+        m == "stat_mtime") {
       let what = "IoReadDir." + m
       cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
       cur = sm_require_effect(caps, nodes, cur, "io.read", node, what)

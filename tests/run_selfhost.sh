@@ -46,7 +46,7 @@ GEN_SUBSET="examples/hello.mou examples/price_watch_local.mou
   tests/ok_struct.mou tests/ok_contract_struct.mou tests/m5_stdlib.mou
   tests/m5_mod/main.mou tests/err_cap_scope.mou tests/asm_coverage.mou
   tests/asm_edge.mou examples/fetch_report.mou tests/m6_sys.mou
-  tests/m8_stdlib.mou tests/m11_stdlib.mou"
+  tests/m8_stdlib.mou tests/m11_stdlib.mou tests/m11_io.mou"
 
 # ast_parity <compiler> <label>: AST stdout, diagnostics stderr and
 # exit code must match the bootstrap on every file.
@@ -142,7 +142,7 @@ if [ "$MODE" = full ]; then
 else
   GEN_BACKENDS=c gen_parity "$A" A examples/hello.mou tests/m5_stdlib.mou \
     tests/m5_mod/main.mou examples/fetch_report.mou tests/m6_sys.mou \
-    tests/m8_stdlib.mou tests/m11_stdlib.mou
+    tests/m8_stdlib.mou tests/m11_stdlib.mou tests/m11_io.mou
 fi
 cli_parity "$A" A
 

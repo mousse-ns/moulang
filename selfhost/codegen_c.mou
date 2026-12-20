@@ -372,7 +372,15 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       helper = "mou_cap_net_get" helper_args = 1
     }
     if bkind == 11 && bname == "IoWrite" {
-      helper = "mou_cap_io_write" helper_args = 1
+      if m == "append" {
+        helper = "mou_cap_io_append" helper_args = 1
+      } else {
+        if m == "remove" {
+          helper = "mou_cap_io_remove" helper_args = 0
+        } else {
+          helper = "mou_cap_io_write" helper_args = 1
+        }
+      }
     }
     if bkind == 11 && bname == "IoRead" {
       helper = "mou_cap_io_read" helper_args = 0
@@ -381,6 +389,12 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if m == "read" { helper = "mou_cap_io_read_dir" }
       if m == "realpath" { helper = "mou_cap_io_read_dir_realpath" }
       if m == "stat" { helper = "mou_cap_io_read_dir_stat" }
+      if m == "stat_size" {
+        helper = "mou_cap_io_read_dir_stat_size"
+      }
+      if m == "stat_mtime" {
+        helper = "mou_cap_io_read_dir_stat_mtime"
+      }
       if m == "list_dir" { helper = "mou_cap_io_read_dir_list_dir" }
       helper_args = 1
     }
@@ -388,7 +402,19 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if m == "mkdir" {
         helper = "mou_cap_io_write_dir_mkdir" helper_args = 1
       } else {
-        helper = "mou_cap_io_write_dir" helper_args = 2
+        if m == "remove" {
+          helper = "mou_cap_io_write_dir_remove" helper_args = 1
+        } else {
+          if m == "append" {
+            helper = "mou_cap_io_write_dir_append" helper_args = 2
+          } else {
+            if m == "rename" {
+              helper = "mou_cap_io_write_dir_rename" helper_args = 2
+            } else {
+              helper = "mou_cap_io_write_dir" helper_args = 2
+            }
+          }
+        }
       }
     }
     if bkind == 11 && bname == "Sys" {
