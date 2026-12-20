@@ -54,6 +54,8 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	check_err tests/err_parse.mou E_PARSE_001; \
 	check_err tests/err_toplevel.mou E_PARSE_006; \
 	check_err tests/err_undefined.mou E_SEMA_001; \
+	check_err tests/err_undefined_module.mou E_SEMA_001; \
+	check_err tests/err_for_nonlist.mou E_SEMA_002; \
 	check_err tests/err_type.mou E_SEMA_002; \
 	check_err tests/err_concat.mou E_SEMA_002; \
 	check_err tests/err_effect.mou E_SEMA_004; \

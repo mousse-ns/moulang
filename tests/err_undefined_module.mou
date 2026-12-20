@@ -1,0 +1,11 @@
+program err_undefined_module {
+  budget { cpu_ms: 1000, mem_mb: 16, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  let rows = yaml.parse("a: 1")
+  return ok(unit)
+}

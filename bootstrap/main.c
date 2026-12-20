@@ -1024,6 +1024,46 @@ static int is_module_name(const char *name) {
   return 0;
 }
 
+static const char *module_names[] = {"json","map","str","list","err",
+  "option","result","int","float","time","re","csv","html",NULL};
+
+/* `yaml.parse(...)`: base is neither a variable nor a module.
+   The plain undefined-name diagnostic taught nothing here (its
+   candidates even suggested an unrelated module); list the
+   module table so a zero-context reader can self-correct. */
+static void undefined_module_diag(Node *base) {
+  char cand[512];
+  candidates_json(base->text, module_names, 13, cand, sizeof cand);
+  sema_diag("error", "E_SEMA_001", base,
+    "defined name or stdlib module",
+    "stdlib modules are json/map/str/list/err/option/result/int/"
+    "float/time/re/csv/html; if you meant a value, declare it "
+    "with let/mut first",
+    cand, NULL,
+    "undefined name '%s' (not a variable or stdlib module)",
+    base->text);
+}
+static int is_undefined_base(Node *base) {
+  return base->kind == N_IDENT && !var_lookup(intern(base->text)) &&
+         !find_fn(intern(base->text)) && !is_module_name(base->text);
+}
+/* for-loop desugar temp (_for_xs_N): member/index on it with a
+   non-List type means `for x in <non-List>`; report that, not
+   the desugared .len/index failures. The _for_ prefix is
+   reserved for compiler temps. */
+static int is_for_temp(Node *base) {
+  return base->kind == N_IDENT &&
+         !strncmp(base->text, "_for_xs_", 8);
+}
+static void for_iter_diag(Node *n, Type *bt) {
+  char bs[160]; type_str(bt, bs, sizeof bs);
+  sema_diag("error", "E_SEMA_002", n, "List",
+    "for x in xs iterates a List; wrap the value in a list or "
+    "iterate a list you build (map.keys(m), str.split(...), ...)",
+    NULL, NULL,
+    "for loop cannot iterate %s; expected a List", bs);
+}
+
 /* member access (non-call); returns type */
 static Type *check_member(Node *n) {
   Node *base = n->kids[0];
@@ -1035,8 +1075,16 @@ static Type *check_member(Node *n) {
       "'%s.%s' is a function, not a value", base->text, field);
     return &ty_unknown;
   }
+  if (is_undefined_base(base)) {
+    undefined_module_diag(base);
+    return &ty_unknown;
+  }
   Type *bt = check_expr(base);
   if (bt->kind == TY_UNKNOWN) return &ty_unknown;
+  if (is_for_temp(base) && bt->kind != TY_LIST) {
+    for_iter_diag(n, bt);
+    return !strcmp(field, "len") ? &ty_int : &ty_unknown;
+  }
   if (bt->kind == TY_NAMED && !strcmp(bt->name, "Caps")) {
     CapInfo *c = find_cap(field);
     if (c) return c->type;
@@ -1104,6 +1152,11 @@ static Type *check_call(Node *n) {
   if (callee->kind == N_MEMBER) {
     Node *base = callee->kids[0];
     const char *m = intern(callee->text);
+    if (is_undefined_base(base)) {
+      undefined_module_diag(base);
+      for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
+      return &ty_unknown;
+    }
     /* module calls: json.int(...), str.find(...), list.push(...) */
     if (base->kind == N_IDENT && !var_lookup(intern(base->text)) &&
         is_module_name(base->text)) {
@@ -2070,6 +2123,9 @@ static Type *check_expr_inner(Node *n) {
     case N_INDEX: {
       Type *bt = check_expr(n->kids[0]);
       Type *it = check_expr(n->kids[1]);
+      if (is_for_temp(n->kids[0]) && bt->kind != TY_LIST &&
+          bt->kind != TY_UNKNOWN)
+        return &ty_unknown; /* for-iter diag already reported */
       if (bt->kind == TY_LIST) { expect_type(n->kids[1], &ty_int, it, "list index"); return bt->a; }
       if (bt->kind == TY_MAP) { expect_type(n->kids[1], &ty_str, it, "map index"); return bt->b; }
       if (bt->kind != TY_UNKNOWN) {

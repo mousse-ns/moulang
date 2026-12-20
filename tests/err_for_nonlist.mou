@@ -1,0 +1,13 @@
+program err_for_nonlist {
+  budget { cpu_ms: 1000, mem_mb: 16, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  for x in 5 {
+    caps.stdout.write("hi\n")?
+  }
+  return ok(unit)
+}

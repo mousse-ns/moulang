@@ -452,6 +452,32 @@ fn sm_is_module(name: Str) -> Bool {
     name == "html"
 }
 
+fn sm_undefined_module_diag(caps: Caps, nodes: List<Node>, ss: SS,
+                            base: Int) -> SS
+  effects [io.write, sys]
+  requires true
+{
+  let pool = ["json", "map", "str", "list", "err", "option",
+              "result", "int", "float", "time", "re", "csv", "html"]
+  return sm_diag(caps, nodes, ss, "error", "E_SEMA_001", base,
+    "defined name or stdlib module",
+    "stdlib modules are json/map/str/list/err/option/result/int/" +
+    "float/time/re/csv/html; if you meant a value, declare it " +
+    "with let/mut first",
+    sm_candidates(nodes[base].text, pool), "", 0,
+    "undefined name '" + nodes[base].text +
+    "' (not a variable or stdlib module)")
+}
+fn sm_is_undefined_base(ss: SS, nodes: List<Node>, base: Int) -> Bool {
+  return nodes[base].kind == 21 &&
+    sm_var_lookup(ss, nodes[base].text) < 0 &&
+    sm_find_fn(ss, nodes[base].text) < 0 &&
+    !sm_is_module(nodes[base].text)
+}
+fn sm_is_for_temp(nodes: List<Node>, base: Int) -> Bool {
+  return nodes[base].kind == 21 &&
+    str.starts_with(nodes[base].text, "_for_xs_")
+}
 fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
                    node: Int) -> CR
   effects [io.write, sys]
@@ -469,10 +495,25 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
         "' is a function, not a value")
     return CR { ss: cur, ty: 0 }
   }
+  if sm_is_undefined_base(ss, nodes, base) {
+    let cur = sm_undefined_module_diag(caps, nodes, ss, base)
+    return CR { ss: cur, ty: 0 }
+  }
   let br = sm_check_expr(caps, nodes, ss, base)
   mut cur = br.ss
   let bt = br.ty
   if cur.types[bt].kind == 0 { return CR { ss: cur, ty: 0 } }
+  if sm_is_for_temp(nodes, base) && cur.types[bt].kind != 7 {
+    let bs = sm_type_str(cur.types, bt, 160)
+    cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", node,
+      "List",
+      "for x in xs iterates a List; wrap the value in a list or " +
+      "iterate a list you build (map.keys(m), str.split(...), ...)",
+      "[]", "", 0,
+      "for loop cannot iterate " + bs + "; expected a List")
+    if field == "len" { return CR { ss: cur, ty: 1 } }
+    return CR { ss: cur, ty: 0 }
+  }
   if cur.types[bt].kind == 11 && cur.types[bt].name == "Caps" {
     let ci = sm_find_cap(cur, field)
     if ci >= 0 { return CR { ss: cur, ty: cur.capstab[ci].ty } }
@@ -595,6 +636,16 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
        sm_is_module(nodes[base].text) {
       return sm_check_module_call(caps, nodes, ss, node,
                                   nodes[base].text, m)
+    }
+    if sm_is_undefined_base(ss, nodes, base) {
+      mut cur = sm_undefined_module_diag(caps, nodes, ss, base)
+      mut i = 1
+      while i < n.kids.len {
+        let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+        cur = r.ss
+        i = i + 1
+      }
+      return CR { ss: cur, ty: 0 }
     }
     let br = sm_check_expr(caps, nodes, ss, base)
     mut cur = br.ss
@@ -1709,6 +1760,10 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
     let ir = sm_check_expr(caps, nodes, br.ss, n.kids[1])
     mut cur = ir.ss
     let bt = br.ty
+    if sm_is_for_temp(nodes, n.kids[0]) &&
+       cur.types[bt].kind != 7 && cur.types[bt].kind != 0 {
+      return CR { ss: cur, ty: 0 }
+    }
     if cur.types[bt].kind == 7 {
       cur = sm_expect_type(caps, nodes, cur, n.kids[1], 1, ir.ty,
                            "list index")
