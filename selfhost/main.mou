@@ -144,7 +144,7 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
     main_display: ls.main_display, cur_file: display }
   let src = mn_read_source(caps, display, display)?
   let toks = lx_lex(caps, src, display)
-  let parsed = ps_file(caps, toks, PS { pos: 0, nodes: cur.nodes })
+  let parsed = ps_file(caps, toks, PS { pos: 0, nodes: cur.nodes, fors: 0 })
   cur = LS { nodes: parsed.ps.nodes, merged: cur.merged,
     files: cur.files, stack: cur.stack, depth: cur.depth,
     main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,

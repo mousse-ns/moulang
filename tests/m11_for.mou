@@ -1,0 +1,52 @@
+program m11_for {
+  budget { cpu_ms: 10000, mem_mb: 64 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.write]
+  requires true
+{
+  mut f = ""
+  mut sum = 0
+  for x in [1, 2, 3, 4] { sum = sum + x }
+  f = check(f, sum == 10, "for-sum")
+  mut joined = ""
+  for w in str.split("a,b,c", ",") { joined = joined + w }
+  f = check(f, joined == "abc", "for-expr")
+  mut seen = ""
+  for x in [1, 2, 3, 4, 5] {
+    if x == 2 { continue }
+    if x == 4 { break }
+    seen = seen + x.str
+  }
+  f = check(f, seen == "13", "for-break-continue")
+  mut total = 0
+  for row in [[1, 2], [3]] {
+    for v in row { total = total + v }
+  }
+  f = check(f, total == 6, "for-nested")
+  mut i = 0
+  mut hits = ""
+  while i < 5 {
+    i = i + 1
+    if i == 2 { continue }
+    if i == 4 { break }
+    hits = hits + i.str
+  }
+  f = check(f, hits == "13", "while-break-continue")
+  mut empty = 0
+  for x in list.slice([1], 0, 0) { empty = empty + x }
+  f = check(f, empty == 0, "for-empty")
+  // loop variable is a fresh let; outer name is shadowed, not set
+  mut x = 99
+  for x in [7] { }
+  f = check(f, x == 99, "for-shadow")
+  caps.stdout.write("m11_for failures=[" + f + "]\n")?
+  return ok(unit)
+}

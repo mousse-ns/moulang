@@ -844,6 +844,8 @@ fn cg_stmt(ctx: Ctx, cs: CS, node: Int) -> CS {
     cur = cg_expr(ctx, cur, n.kids[0])
     return cg_emit(cur, ");\n")
   }
+  if n.kind == 31 { return cg_emit(cs, "break;\n") }
+  if n.kind == 32 { return cg_emit(cs, "continue;\n") }
   return cs
 }
 

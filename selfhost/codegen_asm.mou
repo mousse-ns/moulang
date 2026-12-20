@@ -3,44 +3,47 @@
 // in first-use order, same frame layout and temp-slot discipline).
 
 struct Slot { uid: Int, off: Int, kind: Int }
-struct AS { chunks: List<Str>, label: Int, strs: List<Str>, floats: List<Str>, slots: List<Slot>, result_off: Int, epi_label: Int, temp_cursor: Int, temp_top: Int, temp_max: Int, gen_fn: Int, sites: List<Site> }
+struct AS { chunks: List<Str>, label: Int, strs: List<Str>, floats: List<Str>, slots: List<Slot>, result_off: Int, epi_label: Int, temp_cursor: Int, temp_top: Int, temp_max: Int, gen_fn: Int, sites: List<Site>, loops: List<Int> }
 struct AR { a: AS, id: Int }
 
 fn ag_with_chunks(a: AS, v: List<Str>) -> AS {
-  return AS { chunks: v, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: v, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_label(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: v, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: v, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_strs(a: AS, v: List<Str>) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: v, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: v, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_floats(a: AS, v: List<Str>) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: v, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: v, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_slots(a: AS, v: List<Slot>) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: v, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: v, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_result_off(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: v, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: v, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_epi_label(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: v, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: v, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_temp_cursor(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: v, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: v, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_temp_top(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: v, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: v, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_temp_max(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: v, gen_fn: a.gen_fn, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: v, gen_fn: a.gen_fn, sites: a.sites, loops: a.loops }
 }
 fn ag_with_gen_fn(a: AS, v: Int) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: v, sites: a.sites }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: v, sites: a.sites, loops: a.loops }
 }
 fn ag_with_sites(a: AS, v: List<Site>) -> AS {
-  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: v }
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: v, loops: a.loops }
+}
+fn ag_with_loops(a: AS, v: List<Int>) -> AS {
+  return AS { chunks: a.chunks, label: a.label, strs: a.strs, floats: a.floats, slots: a.slots, result_off: a.result_off, epi_label: a.epi_label, temp_cursor: a.temp_cursor, temp_top: a.temp_top, temp_max: a.temp_max, gen_fn: a.gen_fn, sites: a.sites, loops: v }
 }
 fn ag_emit(a: AS, s: Str) -> AS {
   return ag_with_chunks(a, list.push(a.chunks, s))
@@ -1271,11 +1274,15 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     cur = ag_diag_site(ctx, cur, node)
     cur = ag_call(cur, "mou_budget_checkpoint")
     let bodynode = ctx.nodes[n.kids[1]]
+    cur = ag_with_loops(cur,
+      list.push(list.push(cur.loops, lr2.id), lr1.id))
     mut i = 0
     while i < bodynode.kids.len {
       cur = ag_gen_stmt(ctx, cur, bodynode.kids[i])
       i = i + 1
     }
+    cur = ag_with_loops(cur,
+      list.slice(cur.loops, 0, cur.loops.len - 2))
     cur = ag_emit(cur, "    jmp .L" + lr1.id.str + "\n")
     return ag_emit(cur, ".L" + lr2.id.str + ":\n")
   }
@@ -1296,6 +1303,14 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
                           ag_temp_off(tr.a, tr.id))
     return ag_temp_release(cur, 1)
+  }
+  if n.kind == 31 {
+    return ag_emit(a, "    jmp .L" +
+      a.loops[a.loops.len - 2].str + "\n")
+  }
+  if n.kind == 32 {
+    return ag_emit(a, "    jmp .L" +
+      a.loops[a.loops.len - 1].str + "\n")
   }
   return a
 }
@@ -1672,7 +1687,8 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   mut cur = AS { chunks: [], label: 0, strs: [], floats: [],
                  slots: [], result_off: 0, epi_label: 0,
                  temp_cursor: 0, temp_top: 0, temp_max: 0,
-                 gen_fn: -1, sites: df_collect(caps, ctx, cur_file) }
+                 gen_fn: -1, sites: df_collect(caps, ctx, cur_file),
+                 loops: [] }
   cur = ag_emit(cur,
     "# generated by mouc (x86-64 asm backend); do not edit\n")
   cur = ag_emit(cur, "    .text\n")

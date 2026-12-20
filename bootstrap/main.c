@@ -69,7 +69,7 @@ typedef enum {
   T_COMMA, T_COLON, T_SEMI, T_DOT, T_QUESTION, T_ARROW, T_AT,
   T_ASSIGN, T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
   T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_BANG,
-  T_ANDAND, T_OROR
+  T_ANDAND, T_OROR, T_FOR, T_IN, T_BREAK, T_CONTINUE
 } TokKind;
 
 typedef struct {
@@ -86,7 +86,8 @@ static const struct { const char *word; TokKind kind; } KEYWORDS[] = {
   {"requires", T_REQUIRES}, {"ensures", T_ENSURES}, {"effects", T_EFFECTS},
   {"if", T_IF}, {"else", T_ELSE}, {"while", T_WHILE},
   {"true", T_TRUE}, {"false", T_FALSE}, {"struct", T_STRUCT},
-  {"import", T_IMPORT},
+  {"import", T_IMPORT}, {"for", T_FOR}, {"in", T_IN},
+  {"break", T_BREAK}, {"continue", T_CONTINUE},
   {NULL, T_EOF}
 };
 
@@ -205,7 +206,8 @@ typedef enum {
   N_FIELD, N_TYPE,
   N_LET, N_RETURN, N_REQUIRE, N_ENSURE, N_IF, N_WHILE, N_ASSIGN, N_EXPR_STMT,
   N_INT, N_FLOAT, N_STR, N_BOOL, N_IDENT, N_BINARY, N_UNARY,
-  N_CALL, N_MEMBER, N_INDEX, N_TRY, N_LIST, N_STRUCT_LIT, N_IMPORT
+  N_CALL, N_MEMBER, N_INDEX, N_TRY, N_LIST, N_STRUCT_LIT, N_IMPORT,
+  N_BREAK, N_CONTINUE
 } NodeKind;
 
 typedef struct Node Node;
@@ -447,6 +449,59 @@ static Node *parse_stmt(void) {
     add(n, parse_block());
     return n;
   }
+  if (check(T_BREAK) || check(T_CONTINUE)) {
+    advance();
+    match(T_SEMI);
+    return node(t->kind == T_BREAK ? N_BREAK : N_CONTINUE, NULL, t);
+  }
+  if (match(T_FOR)) {
+    /* desugar: for x in xs { body } -> index while loop (see
+       selfhost parser; tree shape and temp names must match) */
+    static int for_seq;
+    Token *name = expect_name(
+      "name the loop variable: for x in xs { ... }");
+    expect(T_IN,
+           "write 'in' after the loop variable: for x in xs { ... }");
+    Node *iter = parse_expr();
+    Node *body = parse_block();
+    int seq = for_seq++;
+    char xsname[32], iname[32];
+    snprintf(xsname, sizeof xsname, "_for_xs_%d", seq);
+    snprintf(iname, sizeof iname, "_for_i_%d", seq);
+    Node *letxs = node(N_LET, xsname, t);
+    add(letxs, iter);
+    Node *leti = node(N_LET, iname, t);
+    add(leti, node(N_IDENT, "mut", t));
+    add(leti, node(N_INT, "0", t));
+    Node *lenm = node(N_MEMBER, "len", t);
+    add(lenm, node(N_IDENT, xsname, t));
+    Node *cond = node(N_BINARY, "<", t);
+    add(cond, node(N_IDENT, iname, t));
+    add(cond, lenm);
+    Node *index = node(N_INDEX, NULL, t);
+    add(index, node(N_IDENT, xsname, t));
+    add(index, node(N_IDENT, iname, t));
+    Node *letx = node(N_LET, name->text, t);
+    add(letx, index);
+    Node *plus = node(N_BINARY, "+", t);
+    add(plus, node(N_IDENT, iname, t));
+    add(plus, node(N_INT, "1", t));
+    Node *incr = node(N_ASSIGN, NULL, t);
+    add(incr, node(N_IDENT, iname, t));
+    add(incr, plus);
+    Node *inner = node(N_EXPR_STMT, "block", t);
+    add(inner, letx);
+    add(inner, incr);
+    for (int i = 0; i < body->nkids; i++) add(inner, body->kids[i]);
+    Node *whilen = node(N_WHILE, NULL, t);
+    add(whilen, cond);
+    add(whilen, inner);
+    Node *outer = node(N_EXPR_STMT, "block", t);
+    add(outer, letxs);
+    add(outer, leti);
+    add(outer, whilen);
+    return outer;
+  }
   Node *e = parse_expr();
   if (match(T_ASSIGN)) {
     Node *n = node(N_ASSIGN, NULL, t);
@@ -633,7 +688,8 @@ static const char *kind_name(NodeKind k) {
     "program_decl","budget","caps","fn","struct","param","effect",
     "field","type","let","return","require","ensure","if","while",
     "assign","expr_stmt","int","float","str","bool","ident","binary",
-    "unary","call","member","index","try","list","struct_lit","import"
+    "unary","call","member","index","try","list","struct_lit","import",
+    "break","continue"
   };
   return names[k];
 }
@@ -830,6 +886,7 @@ static Var *var_lookup(const char *name) {
 }
 
 static FnInfo *cur_fn;
+static int loop_depth;
 static int in_contract;       /* checking a contract expression */
 static int contract_diag_done; /* one E_SEMA_014 per contract clause */
 
@@ -2000,9 +2057,18 @@ static void check_stmt(Node *n) {
         sema_diag("error", "E_SEMA_011", n->kids[0], "Bool",
           "while condition must be Bool; there is no truthiness", NULL, NULL,
           "while condition is not Bool");
+      loop_depth++;
       check_block(n->kids[1]);
+      loop_depth--;
       return;
     }
+    case N_BREAK: case N_CONTINUE:
+      if (loop_depth == 0)
+        sema_diag("error", "E_SEMA_007", n, "enclosing loop",
+          "break/continue only work inside a while/for loop body",
+          NULL, NULL, "%s outside a loop",
+          n->kind == N_BREAK ? "break" : "continue");
+      return;
     case N_ASSIGN: {
       Node *target = n->kids[0];
       Type *got = check_expr(n->kids[1]);
@@ -3280,6 +3346,8 @@ static void gen_stmt(Node *n) {
       if (n->text && !strcmp(n->text, "block")) { gen_block(n); return; }
       fputs("(void)(", out); gen_expr(n->kids[0]); fputs(");\n", out);
       return;
+    case N_BREAK: fputs("break;\n", out); return;
+    case N_CONTINUE: fputs("continue;\n", out); return;
     default: return;
   }
 }
@@ -3605,6 +3673,7 @@ static int asm_intern_float(uint64_t bits) {
 typedef struct { int uid; int off; int kind; } AsmSlot; /* kind: 0 boxed, 1 Int, 2 Float, 3 Bool */
 static AsmSlot *asm_slots; static int asm_nslots, asm_capslots;
 static int asm_result_off, asm_epilogue_label, asm_label_counter;
+static int asm_loop_break[256], asm_loop_cont[256], asm_loop_depth;
 static int asm_temp_cursor; /* frame offset where temp slots start */
 static int asm_temp_top, asm_temp_max;
 static FnInfo *asm_fn;
@@ -4499,14 +4568,24 @@ static void asm_gen_stmt(Node *n) {
       asm_emit("    je .L%d\n", lend);
       asm_diag_site(n);
       asm_call("mou_budget_checkpoint");
+      asm_loop_break[asm_loop_depth] = lend;
+      asm_loop_cont[asm_loop_depth] = lcond;
+      asm_loop_depth++;
       for (int i = 0; i < n->kids[1]->nkids; i++)
         asm_gen_stmt(n->kids[1]->kids[i]);
+      asm_loop_depth--;
       asm_emit("    jmp .L%d\n", lcond);
       asm_emit(".L%d:\n", lend);
       return;
     }
     case N_ASSIGN:
       asm_gen_assign(n->kids[1], n->kids[0]->uid);
+      return;
+    case N_BREAK:
+      asm_emit("    jmp .L%d\n", asm_loop_break[asm_loop_depth - 1]);
+      return;
+    case N_CONTINUE:
+      asm_emit("    jmp .L%d\n", asm_loop_cont[asm_loop_depth - 1]);
       return;
     case N_EXPR_STMT:
       if (n->text && !strcmp(n->text, "block")) {

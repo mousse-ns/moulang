@@ -2,7 +2,7 @@
 // State PS threads the token position and the node table; each parse
 // function returns PR { ps, node } with the node created bottom-up.
 
-struct PS { pos: Int, nodes: List<Node> }
+struct PS { pos: Int, nodes: List<Node>, fors: Int }
 struct PR { ps: PS, node: Int }
 struct MR { ps: PS, hit: Int }
 struct ER { ps: PS, tok: Tok }
@@ -13,7 +13,7 @@ fn ps_check(toks: List<Tok>, ps: PS, kind: Int) -> Bool {
   return toks[ps.pos].kind == kind
 }
 fn ps_advance(ps: PS) -> PS {
-  return PS { pos: ps.pos + 1, nodes: ps.nodes }
+  return PS { pos: ps.pos + 1, nodes: ps.nodes, fors: ps.fors }
 }
 fn ps_match(toks: List<Tok>, ps: PS, kind: Int) -> MR {
   if ps_check(toks, ps, kind) {
@@ -71,7 +71,7 @@ fn ps_node(ps: PS, kind: Int, text: Str, has_text: Int, tok: Tok,
                     line: tok.line, col: tok.col, file: tok.file,
                     kids: kids }
   let nodes = list.push(ps.nodes, node)
-  return PR { ps: PS { pos: ps.pos, nodes: nodes },
+  return PR { ps: PS { pos: ps.pos, nodes: nodes, fors: ps.fors },
               node: nodes.len - 1 }
 }
 
@@ -429,6 +429,82 @@ fn ps_stmt(caps: Caps, toks: List<Tok>, ps: PS) -> PR
     let b = ps_block(caps, toks, cur)
     cur = b.ps
     return ps_node(cur, 14, "", 0, t, [r.node, b.node])
+  }
+  if t.kind == 54 || t.kind == 55 {
+    mut cur = ps_advance(ps)
+    let ms = ps_match(toks, cur, 32)
+    cur = ms.ps
+    mut kind = 31
+    if t.kind == 55 { kind = 32 }
+    return ps_node(cur, kind, "", 0, t, [])
+  }
+  if t.kind == 52 {
+    // for x in xs { body } desugars to an index while loop; the
+    // iterable is evaluated once, x is a fresh let per iteration,
+    // break/continue work as in while. Temp names are reserved
+    // (_for_xs_N/_for_i_N, N = for-statement sequence number).
+    mut cur = ps_advance(ps)
+    let ne = ps_expect_name(caps, toks, cur,
+                            "name the loop variable: for x in xs { ... }")
+    cur = ne.ps
+    let ei = ps_expect(caps, toks, cur, 53,
+                       "write 'in' after the loop variable: for x in xs { ... }")
+    cur = ei.ps
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    let b = ps_block(caps, toks, cur)
+    cur = b.ps
+    let seq = cur.fors
+    cur = PS { pos: cur.pos, nodes: cur.nodes, fors: seq + 1 }
+    let xsname = "_for_xs_" + seq.str
+    let iname = "_for_i_" + seq.str
+    let letxs = ps_node(cur, 9, xsname, 1, t, [r.node])
+    cur = letxs.ps
+    let mutmark = ps_node(cur, 21, "mut", 1, t, [])
+    cur = mutmark.ps
+    let zero = ps_node(cur, 17, "0", 1, t, [])
+    cur = zero.ps
+    let leti = ps_node(cur, 9, iname, 1, t, [mutmark.node, zero.node])
+    cur = leti.ps
+    let idi = ps_node(cur, 21, iname, 1, t, [])
+    cur = idi.ps
+    let idxs1 = ps_node(cur, 21, xsname, 1, t, [])
+    cur = idxs1.ps
+    let lenm = ps_node(cur, 25, "len", 1, t, [idxs1.node])
+    cur = lenm.ps
+    let cond = ps_node(cur, 22, "<", 1, t, [idi.node, lenm.node])
+    cur = cond.ps
+    let idxs2 = ps_node(cur, 21, xsname, 1, t, [])
+    cur = idxs2.ps
+    let idi2 = ps_node(cur, 21, iname, 1, t, [])
+    cur = idi2.ps
+    let index = ps_node(cur, 26, "", 0, t, [idxs2.node, idi2.node])
+    cur = index.ps
+    let letx = ps_node(cur, 9, ne.tok.text, 1, t, [index.node])
+    cur = letx.ps
+    let idi3 = ps_node(cur, 21, iname, 1, t, [])
+    cur = idi3.ps
+    let idi4 = ps_node(cur, 21, iname, 1, t, [])
+    cur = idi4.ps
+    let one = ps_node(cur, 17, "1", 1, t, [])
+    cur = one.ps
+    let plus = ps_node(cur, 22, "+", 1, t, [idi4.node, one.node])
+    cur = plus.ps
+    let incr = ps_node(cur, 15, "", 0, t, [idi3.node, plus.node])
+    cur = incr.ps
+    mut bodykids = [letx.node, incr.node]
+    let bodynode = cur.nodes[b.node]
+    mut bi = 0
+    while bi < bodynode.kids.len {
+      bodykids = list.push(bodykids, bodynode.kids[bi])
+      bi = bi + 1
+    }
+    let inner = ps_node(cur, 16, "block", 1, t, bodykids)
+    cur = inner.ps
+    let whilen = ps_node(cur, 14, "", 0, t, [cond.node, inner.node])
+    cur = whilen.ps
+    return ps_node(cur, 16, "block", 1, t,
+                   [letxs.node, leti.node, whilen.node])
   }
   let e = ps_expr(caps, toks, ps)
   mut cur = e.ps

@@ -30,13 +30,13 @@ struct Ctx { nodes: List<Node>, types: List<Ty>, fns: List<FnI>,
 // 7 field 8 type 9 let 10 return 11 require 12 ensure 13 if 14 while
 // 15 assign 16 expr_stmt 17 int 18 float 19 str 20 bool 21 ident
 // 22 binary 23 unary 24 call 25 member 26 index 27 try 28 list
-// 29 struct_lit 30 import
+// 29 struct_lit 30 import 31 break 32 continue
 fn cm_kind_name(k: Int) -> Str {
   let names = ["program_decl", "budget", "caps", "fn", "struct", "param",
     "effect", "field", "type", "let", "return", "require", "ensure", "if",
     "while", "assign", "expr_stmt", "int", "float", "str", "bool", "ident",
     "binary", "unary", "call", "member", "index", "try", "list",
-    "struct_lit", "import"]
+    "struct_lit", "import", "break", "continue"]
   return names[k]
 }
 
@@ -45,7 +45,8 @@ fn cm_kind_name(k: Int) -> Str {
 // 15 ENSURES 16 EFFECTS 17 IF 18 ELSE 19 WHILE 20 TRUE 21 FALSE
 // 22 STRUCT 23 IMPORT 24 { 25 } 26 ( 27 ) 28 [ 29 ] 30 , 31 : 32 ;
 // 33 . 34 ? 35 -> 36 @ 37 = 38 == 39 != 40 < 41 <= 42 > 43 >=
-// 44 + 45 - 46 * 47 / 48 % 49 ! 50 && 51 ||
+// 44 + 45 - 46 * 47 / 48 % 49 ! 50 && 51 || 52 for 53 in
+// 54 break 55 continue
 // Type kinds: 0 unknown 1 Int 2 Float 3 Bool 4 Str 5 Bytes 6 Unit
 // 7 List 8 Map 9 Option 10 Result 11 named
 

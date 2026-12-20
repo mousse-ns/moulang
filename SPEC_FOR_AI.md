@@ -174,6 +174,11 @@ total = total + 1  // 只有 mut 可赋值
 - 同作用域重声明 `let`/`mut`（含与参数同名）报 E_SEMA_008；嵌套块里遮蔽外层合法。
 - 字符串字面量无长度上限；`\0` 不支持，Str 不能含 NUL 字节（E_LEX_004），源码文件含 NUL 同样拒绝。
 - `if <Bool> { } else { }`、`while <Bool> { }`：条件必须是 Bool，无真值性（E_SEMA_011）。
+- `for x in <List<T>> { }`（第 2 轮）：遍历列表，`x: T` 为每轮新建的
+  不可变绑定（遮蔽同名外层变量）；迭代对象只求值一次，循环中对原
+  列表的修改不影响已绑定的快照语义（值语义）。`break`/`continue`
+  在 `while`/`for` 内可用，循环外 E_SEMA_007。`for`/`in`/`break`/
+  `continue` 是关键字；`_for_xs_N`/`_for_i_N` 为保留临时名。
 - `return <expr>` 类型必须与签名一致（E_SEMA_002）；非 Unit 函数必须全路径 return（E_SEMA_012）：if 必须有 else 且两支都 return，while 内的 return 不算保证。
 - 语句间分号可选。注释 `//`。
 

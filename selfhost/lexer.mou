@@ -21,6 +21,10 @@ fn lx_keyword(word: Str) -> Int {
   if word == "false" { return 21 }
   if word == "struct" { return 22 }
   if word == "import" { return 23 }
+  if word == "for" { return 52 }
+  if word == "in" { return 53 }
+  if word == "break" { return 54 }
+  if word == "continue" { return 55 }
   return 1
 }
 

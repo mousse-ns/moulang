@@ -5,72 +5,75 @@
 // Node backfill (ty/uid/aux) goes to an append-only log keyed by
 // (node, kind, sequence) and is materialized after checking.
 
-struct SS { types: List<Ty>, fns: List<FnI>, structs: List<StructI>, capstab: List<CapI>, vars: List<VarI>, blocks: List<Int>, block_depth: Int, next_block: Int, errors: Int, next_uid: Int, cur_fn: Int, in_contract: Int, diag_done: Int, log: List<Int>, log_vals: List<Int>, budget_cpu: Int, budget_mem: Int, budget_net: Int, flags: Int, contract_fns: List<Int> }
+struct SS { types: List<Ty>, fns: List<FnI>, structs: List<StructI>, capstab: List<CapI>, vars: List<VarI>, blocks: List<Int>, block_depth: Int, next_block: Int, errors: Int, next_uid: Int, cur_fn: Int, in_contract: Int, diag_done: Int, log: List<Int>, log_vals: List<Int>, budget_cpu: Int, budget_mem: Int, budget_net: Int, flags: Int, contract_fns: List<Int>, loop_depth: Int }
 struct CR { ss: SS, ty: Int }
 struct VR { ss: SS, uid: Int }
 struct SR { ctx: Ctx, errors: Int }
 
 fn sm_with_types(ss: SS, v: List<Ty>) -> SS {
-  return SS { types: v, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: v, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_fns(ss: SS, v: List<FnI>) -> SS {
-  return SS { types: ss.types, fns: v, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: v, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_structs(ss: SS, v: List<StructI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: v, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: v, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_capstab(ss: SS, v: List<CapI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: v, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: v, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_vars(ss: SS, v: List<VarI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: v, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: v, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_blocks(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: v, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: v, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_block_depth(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: v, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: v, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_next_block(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: v, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: v, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_errors(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: v, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: v, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_next_uid(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: v, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: v, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_cur_fn(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: v, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: v, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_in_contract(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: v, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: v, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_diag_done(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: v, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: v, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_log(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: v, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: v, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_log_vals(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: v, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: v, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_budget_cpu(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: v, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: v, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_budget_mem(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: v, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: v, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_budget_net(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: v, flags: ss.flags, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: v, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_flags(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: v, contract_fns: ss.contract_fns }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: v, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
 }
 fn sm_with_contract_fns(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: v }
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: v, loop_depth: ss.loop_depth }
 }
 
+fn sm_with_loop_depth(ss: SS, v: Int) -> SS {
+  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: v }
+}
 fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
            node: Int, expected: Str, fix: Str, candidates: Str,
            chain: Str, has_chain: Int, msg: Str) -> SS
@@ -1789,7 +1792,20 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
         "Bool", "while condition must be Bool; there is no truthiness",
         "[]", "", 0, "while condition is not Bool")
     }
-    return sm_check_block(caps, nodes, cur, n.kids[1])
+    let inner = sm_check_block(caps, nodes,
+      sm_with_loop_depth(cur, cur.loop_depth + 1), n.kids[1])
+    return sm_with_loop_depth(inner, cur.loop_depth)
+  }
+  if n.kind == 31 || n.kind == 32 {
+    if ss.loop_depth == 0 {
+      mut word = "break"
+      if n.kind == 32 { word = "continue" }
+      return sm_diag(caps, nodes, ss, "error", "E_SEMA_007", node,
+        "enclosing loop",
+        "break/continue only work inside a while/for loop body",
+        "[]", "", 0, word + " outside a loop")
+    }
+    return ss
   }
   if n.kind == 15 {
     let target = n.kids[0]
@@ -2046,7 +2062,7 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     capstab: [], vars: [], blocks: [], block_depth: 0, next_block: 1,
     errors: 0, next_uid: 1, cur_fn: -1, in_contract: 0, diag_done: 0,
     log: [], log_vals: [], budget_cpu: -1, budget_mem: -1,
-    budget_net: -1, flags: 0, contract_fns: [] }
+    budget_net: -1, flags: 0, contract_fns: [], loop_depth: 0 }
   let rootnode = nodes[root]
   // pass 0: program + struct names
   mut i = 0
