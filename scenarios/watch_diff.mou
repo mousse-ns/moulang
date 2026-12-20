@@ -1,10 +1,7 @@
 // Scenario: scheduled check + diff alert. Compare previous and
 // current metric snapshots, report added/removed/changed, alert
 // (exit 2) when a change crosses the threshold, persist the new
-// snapshot as state, and record a history line.
-// Gaps exercised: no append-across-runs (first write truncates, so
-// history.log keeps only the latest line), clock.now is epoch
-// seconds with no date formatting, no sleep/scheduling built in.
+// snapshot as state, and append a history line.
 program watch_diff_scenario {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
   caps {
@@ -18,13 +15,9 @@ program watch_diff_scenario {
 
 fn values(body: Str) -> Result<Map<Str, Int>, Err> {
   let doc = json.parse(body)?
-  let keys = json.keys(doc)
   mut out: Map<Str, Int> = map.empty()
-  mut i = 0
-  while i < keys.len {
-    out = map.put(out, keys[i],
-      json.as_int(json.get(doc, keys[i])?)?)
-    i = i + 1
+  for key in json.keys(doc) {
+    out = map.put(out, key, json.as_int(json.get(doc, key)?)?)
   }
   return ok(out)
 }
@@ -34,44 +27,21 @@ fn pct_text(pct: Float) -> Str {
   return float.format_fixed(pct, 1) + "%"
 }
 
-fn abs_float(x: Float) -> Float {
-  if x < 0.0 { return 0.0 - x }
-  return x
-}
-
 fn main(caps: Caps) -> Result<Unit, Err>
   effects [io.read, io.write, clock, sys]
   requires true
 {
-  let threshold_pct = 10.0
-  let old_body = caps.inp.read("old.json")?
+  let old_map = values(caps.inp.read("old.json")?)?
   let new_body = caps.inp.read("new.json")?
-  let old_map = values(old_body)?
   let new_map = values(new_body)?
-  // union of keys, sorted (no set type: merge through a Map)
   mut union: Map<Str, Int> = map.empty()
-  let old_keys = map.keys(old_map)
-  let new_keys = map.keys(new_map)
-  mut i = 0
-  while i < old_keys.len {
-    union = map.put(union, old_keys[i], 1)
-    i = i + 1
-  }
-  i = 0
-  while i < new_keys.len {
-    union = map.put(union, new_keys[i], 1)
-    i = i + 1
-  }
-  let keys = map.keys(union)
+  for key in map.keys(old_map) { union = map.put(union, key, 1) }
+  for key in map.keys(new_map) { union = map.put(union, key, 1) }
   mut report = "# Watch diff\n\n"
   mut alerts = 0
-  i = 0
-  while i < keys.len {
-    let key = keys[i]
-    // presence test: Option equality against none() (SPEC only
-    // documents option.or; this had to be probed)
-    let in_old = old_map.get(key) != none()
-    let in_new = new_map.get(key) != none()
+  for key in map.keys(union) {
+    let in_old = option.is_some(old_map.get(key))
+    let in_new = option.is_some(new_map.get(key))
     if in_old && !in_new {
       report = report + "- removed " + key + ": " +
         option.or(old_map.get(key), 0).str + "\n"
@@ -88,23 +58,21 @@ fn main(caps: Caps) -> Result<Unit, Err>
         let pct = int.to_float(after - before) /
           int.to_float(before) * 100.0
         mut mark = ""
-        if abs_float(pct) >= threshold_pct {
+        if pct >= 10.0 || pct <= 0.0 - 10.0 {
           mark = " ALERT"
           alerts = alerts + 1
         }
-        report = report + "- changed " + key + ": " +
-          before.str + " -> " + after.str + " (" +
-          pct_text(pct) + ")" + mark + "\n"
+        report = report + "- changed " + key + ": " + before.str +
+          " -> " + after.str + " (" + pct_text(pct) + ")" + mark +
+          "\n"
       }
     }
-    i = i + 1
   }
   report = report + "\nalerts: " + alerts.str + "\n"
   caps.out_dir.write("watch_state.json", new_body)?
-  // Intended as an append-only history; first write in a process
-  // truncates, so each run erases the previous line.
-  caps.out_dir.write("watch_history_mou.log",
-    "checked_at_epoch=" + caps.clock.now().str +
+  caps.out_dir.append("watch_history_mou.log",
+    "checked_at=" +
+    time.format(caps.clock.now(), "%Y-%m-%dT%H:%M:%SZ") +
     " alerts=" + alerts.str + "\n")?
   caps.stdout.write(report)?
   if alerts > 0 { caps.sys.exit(2) }

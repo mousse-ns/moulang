@@ -2,8 +2,8 @@
 # Scenario coverage matrix runner: build each scenarios/<name>.mou,
 # run it and its Python counterpart on the same synthetic fixtures,
 # and require identical stdout and exit code. Side-effect gaps that
-# stdout cannot show (copy-vs-move, append-vs-truncate) are checked
-# explicitly and reported as GAP lines, not hidden. Offline.
+# stdout cannot show (move-vs-copy, append history) are checked
+# explicitly. Offline.
 # Usage: sh scenarios/run_scenarios.sh   (from anywhere)
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -49,24 +49,24 @@ run_pair fetch_report 0
 run_pair log_batch 0
 run_pair api_merge 0
 run_pair file_organize 0
-# gap evidence: Python moved the files, Moulang could only copy
+# side effects: both moved every file out of the inbox
 mou_left=$(ls scenarios/work/inbox_mou | wc -l)
 py_left=$(ls scenarios/work/inbox_py | wc -l)
-if [ "$mou_left" -eq 8 ] && [ "$py_left" -eq 0 ]; then
-  echo "GAP  file_organize: no rename/delete, mou inbox still holds $mou_left originals, py holds $py_left"
+if [ "$mou_left" -eq 0 ] && [ "$py_left" -eq 0 ]; then
+  echo "PASS file_organize side effects (inbox empty both sides)"
 else
   echo "FAIL file_organize side effects (mou left $mou_left, py left $py_left)"
   fail=1
 fi
 run_pair csv_json_convert 0
 run_pair watch_diff 2
-# second run: history append (py) vs truncate (mou)
+# second run: history appends on both sides
 ./build/scenarios/watch_diff >/dev/null 2>&1
 python3 scenarios/watch_diff.py >/dev/null 2>&1
 mou_hist=$(wc -l < scenarios/work/watch_history_mou.log)
 py_hist=$(wc -l < scenarios/work/watch_history_py.log)
-if [ "$mou_hist" -eq 1 ] && [ "$py_hist" -eq 2 ]; then
-  echo "GAP  watch_diff: no append across runs, mou history $mou_hist line after 2 runs, py $py_hist lines"
+if [ "$mou_hist" -eq 2 ] && [ "$py_hist" -eq 2 ]; then
+  echo "PASS watch_diff history append (2 lines after 2 runs, both sides)"
 else
   echo "FAIL watch_diff history (mou $mou_hist, py $py_hist)"
   fail=1

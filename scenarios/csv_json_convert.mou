@@ -1,6 +1,7 @@
 // Scenario: convert CSV (quoted commas, doubled quotes, embedded
 // newline, empty fields) to JSON Lines, plus numeric column stats.
-// No csv module and no json serializer: both are hand-rolled here.
+// No csv module: the parser is hand-rolled; JSON emission uses
+// json.stringify for scalar quoting/number formatting.
 program csv_json_scenario {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
   caps {
@@ -62,82 +63,50 @@ fn parse_csv(body: Str) -> Csv {
   return Csv { rows: rows }
 }
 
-fn json_escape(s: Str) -> Str {
-  mut out = ""
-  mut i = 0
-  while i < s.len {
-    let b = str.byte_at(s, i)
-    if b == 34 { out = out + "\\\"" }
-    if b == 92 { out = out + "\\\\" }
-    if b == 10 { out = out + "\\n" }
-    if b == 9 { out = out + "\\t" }
-    if b == 13 { out = out + "\\r" }
-    if b != 34 && b != 92 && b != 10 && b != 9 && b != 13 {
-      out = out + str.slice(s, i, i + 1)
-    }
-    i = i + 1
-  }
-  return out
-}
-
-fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write]
   requires true
 {
-  let csv = parse_csv(caps.inp.read("data.csv")?)
-  let header = csv.rows[0]
-  mut amount_col = 0 - 1
-  mut i = 0
-  while i < header.len {
-    if header[i] == "amount" { amount_col = i }
-    i = i + 1
-  }
+  let rows = parse_csv(caps.inp.read("data.csv")?).rows
+  let header = rows[0]
   mut out = ""
-  mut count = 0
-  mut n_amount = 0
-  mut sum = 0.0
-  mut min_v = 0.0
-  mut max_v = 0.0
-  i = 1
-  while i < csv.rows.len {
-    let row = csv.rows[i]
-    mut line = "{"
-    mut j = 0
-    while j < header.len {
-      if j > 0 { line = line + ", " }
-      let value = option.or(row.get(j), "")
-      line = line + "\"" + json_escape(header[j]) + "\": "
-      if j == amount_col && value.len > 0 {
-        let amount = str.to_float(value)?
-        // Float.str is %g ("80"), JSON consumers expect "80.0"
-        mut amount_text = amount.str
-        if !str.contains(amount_text, ".") &&
-            !str.contains(amount_text, "e") {
-          amount_text = amount_text + ".0"
-        }
-        line = line + amount_text
-        sum = sum + amount
-        if n_amount == 0 || amount < min_v { min_v = amount }
-        if n_amount == 0 || amount > max_v { max_v = amount }
-        n_amount = n_amount + 1
-      } else {
-        if j == amount_col {
-          line = line + "null"
+  mut amounts: List<Float> = []
+  for row in list.slice(rows, 1, rows.len) {
+    mut fields: List<Str> = []
+    mut i = 0
+    while i < header.len {
+      let key = header[i]
+      let value = row[i]
+      mut rendered = json.stringify(json.from_str(value))
+      if key == "amount" {
+        if value.len == 0 {
+          rendered = json.stringify(json.null())
         } else {
-          line = line + "\"" + json_escape(value) + "\""
+          let amount = str.to_float(value)?
+          amounts = list.push(amounts, amount)
+          rendered = json.stringify(json.from_float(amount))
         }
       }
-      j = j + 1
+      fields = list.push(fields,
+        json.stringify(json.from_str(key)) + ": " + rendered)
+      i = i + 1
     }
-    out = out + line + "}\n"
-    count = count + 1
-    i = i + 1
+    out = out + "{" + str.join(fields, ", ") + "}\n"
   }
-  let avg = sum / int.to_float(n_amount)
-  out = out + "# rows=" + count.str +
+  mut sum = 0.0
+  mut min = amounts[0]
+  mut max = amounts[0]
+  for a in amounts {
+    sum = sum + a
+    if a < min { min = a }
+    if a > max { max = a }
+  }
+  out = out + "# rows=" + (rows.len - 1).str +
     " amount_sum=" + float.format_fixed(sum, 2) +
-    " amount_avg=" + float.format_fixed(avg, 2) +
-    " amount_min=" + float.format_fixed(min_v, 2) +
-    " amount_max=" + float.format_fixed(max_v, 2) + "\n"
+    " amount_avg=" +
+    float.format_fixed(sum / int.to_float(amounts.len), 2) +
+    " amount_min=" + float.format_fixed(min, 2) +
+    " amount_max=" + float.format_fixed(max, 2) + "\n"
   caps.out_dir.write("data.jsonl", out)?
   caps.stdout.write(out)?
   return ok(unit)

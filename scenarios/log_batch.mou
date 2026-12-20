@@ -10,136 +10,75 @@ program log_batch_scenario {
   }
 }
 
-fn is_digit(b: Int) -> Bool { return b >= 48 && b <= 57 }
-
-// "db timeout id=101" -> "db timeout id=#"
-fn normalize(msg: Str) -> Str {
-  mut out = ""
-  mut i = 0
-  mut in_digits = false
-  while i < msg.len {
-    if is_digit(str.byte_at(msg, i)) {
-      if !in_digits { out = out + "#" }
-      in_digits = true
-    } else {
-      out = out + str.slice(msg, i, i + 1)
-      in_digits = false
-    }
-    i = i + 1
-  }
-  return out
-}
-
 fn bump(m: Map<Str, Int>, key: Str) -> Map<Str, Int> {
   return map.put(m, key, option.or(m.get(key), 0) + 1)
 }
 
-struct Acc {
-  total: Int, malformed: Int, continuation: Int,
-  levels: Map<Str, Int>, services: Map<Str, Int>,
-  hours: Map<Str, Int>, errors: Map<Str, Int>
-}
-
-fn count_body(body: Str, acc: Acc) -> Acc {
-  mut total = acc.total
-  mut malformed = acc.malformed
-  mut continuation = acc.continuation
-  mut levels = acc.levels
-  mut services = acc.services
-  mut hours = acc.hours
-  mut errors = acc.errors
-  let lines = str.split(body, "\n")
-  mut i = 0
-  while i < lines.len {
-    let line = str.trim(lines[i])
-    if lines[i].len > 0 && str.byte_at(lines[i], 0) == 32 {
-      continuation = continuation + 1
-    } else {
-      if line.len > 0 {
-        total = total + 1
-        let fields = str.split(line, " ")
-        mut ok_line = fields.len >= 4
-        if ok_line {
-          let ts = fields[0]
-          ok_line = ts.len == 19 && str.slice(ts, 10, 11) == "T"
-        }
-        if ok_line {
-          let level = fields[1]
-          ok_line = level == "INFO" || level == "WARN" ||
-            level == "ERROR"
-        }
-        if !ok_line {
-          malformed = malformed + 1
-        } else {
-          levels = bump(levels, fields[1])
-          services = bump(services, fields[2])
-          hours = bump(hours, str.slice(fields[0], 11, 13))
-          if fields[1] == "ERROR" {
-            let msg = str.slice(line,
-              fields[0].len + fields[1].len + fields[2].len + 3,
-              line.len)
-            errors = bump(errors, normalize(msg))
-          }
-        }
-      }
-    }
-    i = i + 1
-  }
-  return Acc { total: total, malformed: malformed,
-    continuation: continuation, levels: levels, services: services,
-    hours: hours, errors: errors }
-}
-
-fn map_section(title: Str, m: Map<Str, Int>) -> Str {
+fn counter_section(title: Str, m: Map<Str, Int>) -> Str {
   let keys = map.keys(m)
   mut neg: List<Int> = []
-  mut i = 0
-  while i < keys.len {
-    neg = list.push(neg, 0 - option.or(m.get(keys[i]), 0))
-    i = i + 1
-  }
-  let ranked = list.sort_by(keys, neg)
+  for k in keys { neg = list.push(neg, 0 - option.or(m.get(k), 0)) }
   mut out = "## " + title + "\n\n"
-  i = 0
-  while i < ranked.len {
-    out = out + "- " + ranked[i] + ": " +
-      option.or(m.get(ranked[i]), 0).str + "\n"
-    i = i + 1
+  for k in list.sort_by(keys, neg) {
+    out = out + "- " + k + ": " + option.or(m.get(k), 0).str + "\n"
   }
   return out + "\n"
 }
 
-fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write]
   requires true
 {
-  let entries = caps.inp.list_dir(".")?
-  mut empty: Map<Str, Int> = map.empty()
-  mut acc = Acc { total: 0, malformed: 0, continuation: 0,
-    levels: empty, services: empty, hours: empty, errors: empty }
+  mut total = 0
+  mut malformed = 0
+  mut continuation = 0
   mut files = 0
-  mut i = 0
-  while i < entries.len {
-    if str.slice(entries[i], entries[i].len - 4, entries[i].len) ==
-        ".log" {
-      acc = count_body(caps.inp.read(entries[i])?, acc)
-      files = files + 1
+  mut levels: Map<Str, Int> = map.empty()
+  mut services: Map<Str, Int> = map.empty()
+  mut hours: Map<Str, Int> = map.empty()
+  mut errors: Map<Str, Int> = map.empty()
+  let line_re = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2} " +
+    "(INFO|WARN|ERROR) \\S+ .+$"
+  for name in caps.inp.list_dir(".")? {
+    if !str.ends_with(name, ".log") { continue }
+    files = files + 1
+    for raw in str.split(caps.inp.read(name)?, "\n") {
+      if str.starts_with(raw, " ") {
+        continuation = continuation + 1
+        continue
+      }
+      let line = str.trim(raw)
+      if line.len == 0 { continue }
+      total = total + 1
+      if !re.is_match(line, line_re)? {
+        malformed = malformed + 1
+        continue
+      }
+      let parts = str.split_whitespace(line)
+      let level = parts[1]
+      levels = bump(levels, level)
+      services = bump(services, parts[2])
+      hours = bump(hours, str.slice(parts[0], 11, 13))
+      if level == "ERROR" {
+        let msg = str.join(list.slice(parts, 3, parts.len), " ")
+        errors = bump(errors, re.replace(msg, "\\d+", "#")?)
+      }
     }
-    i = i + 1
   }
-  let parsed = acc.total - acc.malformed
-  let error_n = option.or(acc.levels.get("ERROR"), 0)
-  let rate = int.to_float(error_n) / int.to_float(parsed) * 100.0
+  let parsed = total - malformed
+  let rate = int.to_float(option.or(levels.get("ERROR"), 0)) /
+    int.to_float(parsed) * 100.0
   mut report = "# Log batch report\n\n"
   report = report + "files: " + files.str + "\n"
-  report = report + "lines: " + acc.total.str + "\n"
-  report = report + "malformed: " + acc.malformed.str + "\n"
-  report = report + "continuation: " + acc.continuation.str + "\n"
+  report = report + "lines: " + total.str + "\n"
+  report = report + "malformed: " + malformed.str + "\n"
+  report = report + "continuation: " + continuation.str + "\n"
   report = report + "error_rate: " + float.format_fixed(rate, 1) +
     "%\n\n"
-  report = report + map_section("By level", acc.levels)
-  report = report + map_section("By service", acc.services)
-  report = report + map_section("By hour", acc.hours)
-  report = report + map_section("Top error signatures", acc.errors)
+  report = report + counter_section("By level", levels)
+  report = report + counter_section("By service", services)
+  report = report + counter_section("By hour", hours)
+  report = report + counter_section("Top error signatures", errors)
   caps.out_dir.write("log_batch.md", report)?
   caps.stdout.write(report)?
   return ok(unit)

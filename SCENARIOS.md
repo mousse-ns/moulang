@@ -172,3 +172,68 @@ net 请求头/POST/重定向选项（S1-3，安全面要重新审计）；
 日期格式化（S2-10）；正则（S2-6，体积最大，单独评估
 是做子集还是继续不做）；csv 模块（S2-9）；for/break
 （S3-13，语法加法）。
+
+---
+
+# 第 2 轮（2026-12-20）：按缺口补通用能力后复测
+
+补齐 S1 全部与高频 S2（细节见 SPEC_FOR_AI.md 标「第 2 轮」处）：
+io rename/remove/append + stat_size/stat_mtime、net.request
+（POST/body/请求头/重定向逐跳复查/Response.headers）、通配
+net 作用域、cap.narrow（args/env 只能收窄声明作用域）、
+result.error + option.is_some/is_none、str.replace/lower/upper/
+starts_with/ends_with/split_whitespace、list.slice/reverse/
+remove/contains/index_of、json.stringify/type_of/is_null +
+构造器、time.format/parse（UTC 基本件）、re.find_all/is_match/
+replace（Thompson NFA、无回溯、左most-最长，无捕获提取）、
+for-in + break/continue。8 个场景 .mou 全部改用新能力，
+.py 一字未动，stdout 逐字一致、退出码一致不变；副作用断言
+由 GAP 反转为终态正确（inbox 两边皆空、history 两边皆 2 行）。
+
+## 矩阵结果（第 2 轮）
+
+| 场景 | 状态 | Moulang 行 | Python 行 | 比 | 第 1 轮比 | 剩余主要差距 |
+|---|---|---|---|---|---|---|
+| fetch_report | 通（离线快照） | 79 | 26 | 3.04× | 5.38× | 无 HTML 模块（实体/去标签手写）、平行表排序 |
+| log_batch | 通 | 85 | 43 | 1.98× | 3.40× | 无 Counter（bump/counter_section 手写） |
+| api_merge | 通 | 108 | 39 | 2.77× | 4.46× | Json 树访问啰嗦、无 indent 序列化（手拼缩进） |
+| file_organize | 通（真移动） | 58 | 36 | 1.61× | 2.86× 部分 | 分类 if 链 vs dict 字面量 |
+| csv_json_convert | 通 | 113 | 26 | 4.35× | 5.54× | 无 csv 模块，状态机约 45 行占大头 |
+| watch_diff | 通（append 历史） | 80 | 37 | 2.16× | 3.03× 部分 | Json 树访问、pct 手写 |
+| text_extract | 通 | 65 | 20 | 3.25× | 8.60× | 无捕获组（TODO 前缀手剥）、program/caps 样板 |
+| proc_orchestrate | 通（受限） | 57 | 23 | 2.48× | 2.65× | proc 限制不变（下） |
+
+合计 645 vs 250 行，**2.58×**（第 1 轮 1052 vs 250，4.21×）。
+无「写不出/终态错」：2 个部分场景终态已与 Python 一致。
+行数差的构成也变了：剩下的主要是 program/caps/budget 样板
+（每场景 8–14 行，Python import 3–5 行）、Json 树逐字段访问、
+无 csv/html/Counter 等模块、报告字符串拼接（无插值/格式化）。
+
+## 还剩的缺口（本轮未做及理由）
+
+- **csv/html 模块**（csv_json 4.35×、fetch 3.04× 的主因）：
+  本轮 S2 清单未列，体积与语义面（方言、实体表）需单独评估。
+- **proc stdin/env/cwd/并行/超时可调**：能力形状变更，
+  安全面要重新审计，本轮未动。
+- **json.stringify 无 indent/键序选项**：object 键升序是
+  确定性设计；indent 版（stringify_pretty）是明确的下一步
+  小件，api_merge 手拼缩进约 12 行可省。
+- **正则无捕获提取/反向引用/环视**：NFA 保证无 ReDoS 的
+  代价；捕获组提取可在 NFA 上加标签实现，留待需求证明。
+- **Map remove/values、集合类型、Counter**；**字符串插值/
+  pad/对齐**；**数学函数 abs/min/max/sqrt/round**（pct/abs
+  仍手写）；**record update**；**Unicode 码点**（lower 仍
+  ASCII、len 按字节）；**Bytes/stdin 文档化**；**哈希/编码
+  （sha256/base64/urlencode）**；**mem 累计计量**；**sleep/
+  单调时钟**；**glob/递归遍历 helper**。均为 S2/S3 尾巴，
+  本轮按「只补场景证明需要的高频项」未扩面。
+- **caps 作用域仍声明为上限**：narrow 解决「通用工具锁到
+  本次目标」，但声明本身仍须覆盖全部可能目标（如
+  `io.read_dir(".")`），审计面与通用性的取舍不变，只是
+  运行时可收窄、越界即拒。
+
+验证（2026-12-20 本机）：`make test` 303 PASS 无 FAIL
+（含 scenarios 与 m11 stdlib/io/net/for 双后端）；
+`make selfhost` full A/B 437 PASS（self-gen-c/asm
+boot/A/B 逐字节一致）；m11 程序 ASan/UBSan 运行时抽查
+无报告。

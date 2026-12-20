@@ -1,10 +1,6 @@
 // Scenario: organize an inbox directory: classify by extension,
 // normalize names (lowercase, spaces to underscores), resolve
-// collisions, copy into category directories, report the mapping.
-// NOTE: there is no rename/delete capability, so this copies and
-// the originals stay behind (see SCENARIOS.md); file size/mtime
-// are out of reach too (stat reports kind only). Binary content
-// copies byte-exact through Str (probed, but undocumented).
+// collisions, move into category directories, report the mapping.
 program file_organize_scenario {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
   caps {
@@ -12,34 +8,6 @@ program file_organize_scenario {
     out_dir: io.write_dir("scenarios/work"),
     stdout: io.write("/dev/stdout")
   }
-}
-
-// No str.lower and no char-from-code: map through alphabet lookup.
-fn lower(s: Str) -> Str {
-  let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-  let lower_alpha = "abcdefghijklmnopqrstuvwxyz"
-  mut out = ""
-  mut i = 0
-  while i < s.len {
-    let at = str.find(upper, str.slice(s, i, i + 1), 0)
-    if at >= 0 {
-      out = out + str.slice(lower_alpha, at, at + 1)
-    } else {
-      out = out + str.slice(s, i, i + 1)
-    }
-    i = i + 1
-  }
-  return out
-}
-
-fn last_dot(name: Str) -> Int {
-  mut at = 0 - 1
-  mut i = 0
-  while i < name.len {
-    if str.byte_at(name, i) == 46 { at = i }
-    i = i + 1
-  }
-  return at
 }
 
 fn category(ext: Str) -> Str {
@@ -50,52 +18,39 @@ fn category(ext: Str) -> Str {
   return "other"
 }
 
-fn normalize(name: Str) -> Str {
-  return str.join(str.split(lower(name), " "), "_")
-}
-
-fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write]
   requires true
 {
-  let entries = caps.inp.list_dir("inbox_mou")?
   mut seen: Map<Str, Int> = map.empty()
   mut report = "# Organize report\n\n"
   mut moved = 0
-  mut i = 0
-  while i < entries.len {
-    let name = entries[i]
-    let kind = caps.inp.stat("inbox_mou/" + name)?
-    if kind == 1 {
-      let dot = last_dot(name)
-      mut ext = ""
-      mut stem = name
-      if dot > 0 {
-        ext = lower(str.slice(name, dot + 1, name.len))
-        stem = str.slice(name, 0, dot)
-      }
-      let cat = category(ext)
-      mut target = normalize(stem)
-      if ext.len > 0 { target = target + "." + ext }
-      let key = cat + "/" + target
-      let n = option.or(seen.get(key), 0) + 1
-      seen = map.put(seen, key, n)
-      if n > 1 {
-        if ext.len > 0 {
-          target = normalize(stem) + "-" + n.str + "." + ext
-        } else {
-          target = target + "-" + n.str
-        }
-      }
-      caps.out_dir.mkdir("organized_mou")?
-      caps.out_dir.mkdir("organized_mou/" + cat)?
-      let body = caps.inp.read("inbox_mou/" + name)?
-      caps.out_dir.write("organized_mou/" + cat + "/" + target,
-        body)?
-      report = report + "- " + name + " -> " + cat + "/" +
-        target + "\n"
-      moved = moved + 1
+  for name in caps.inp.list_dir("inbox_mou")? {
+    if caps.inp.stat("inbox_mou/" + name)? != 1 { continue }
+    let parts = str.split(name, ".")
+    mut ext = ""
+    mut stem = name
+    if parts.len > 1 && parts[0].len > 0 {
+      ext = str.lower(parts[parts.len - 1])
+      stem = str.join(list.slice(parts, 0, parts.len - 1), ".")
     }
-    i = i + 1
+    let cat = category(ext)
+    let base = str.replace(str.lower(stem), " ", "_")
+    mut target = base
+    if ext.len > 0 { target = base + "." + ext }
+    let key = cat + "/" + target
+    let n = option.or(seen.get(key), 0) + 1
+    seen = map.put(seen, key, n)
+    if n > 1 {
+      target = base + "-" + n.str
+      if ext.len > 0 { target = target + "." + ext }
+    }
+    caps.out_dir.mkdir("organized_mou")?
+    caps.out_dir.mkdir("organized_mou/" + cat)?
+    caps.out_dir.rename("inbox_mou/" + name,
+      "organized_mou/" + cat + "/" + target)?
+    report = report + "- " + name + " -> " + cat + "/" + target + "\n"
+    moved = moved + 1
   }
   report = report + "\nfiles: " + moved.str + "\n"
   caps.stdout.write(report)?

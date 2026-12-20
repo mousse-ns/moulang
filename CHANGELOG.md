@@ -4,6 +4,18 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
+## 未发布 — 通用性打磨第 2 轮（2026-12-20）
+
+按 SCENARIOS.md 第 1 轮缺口清单补通用能力（均为加法，
+1.0 兼容承诺内；新错误码 E_RE_001/E_TIME_001）：
+io rename/remove/append、stat_size/stat_mtime；
+net.request（method/body/请求头/重定向逐跳作用域复查）+
+Response.headers + 通配 net 作用域；cap.narrow 只能收窄
+声明作用域；result.error、option.is_some/is_none；
+str/list/json/time/re 标准库补齐（正则为 Thompson NFA
+无回溯子集）；for-in + break/continue。
+场景矩阵 4.21× → 2.58×，无终态错误（SCENARIOS.md 第 2 轮）。
+
 ## v1.0.0 — 2026-12-20（M10 收尾）
 
 M9 复测后按 DESIGN.md「M9 复测结论与 1.0 评估」的四项清单

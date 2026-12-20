@@ -15,20 +15,17 @@ program proc_orchestrate_scenario {
 }
 
 fn first_field(s: Str) -> Str {
-  return str.split(str.trim(s), " ")[0]
+  return str.split_whitespace(s)[0]
 }
 
 fn main(caps: Caps) -> Result<Unit, Err>
   effects [io.read, io.write, proc]
   requires true
 {
-  let entries = caps.inp.list_dir(".")?
   mut report = "# Proc report\n\n"
   mut total_lines = 0
   mut total_todos = 0
-  mut i = 0
-  while i < entries.len {
-    let name = entries[i]
+  for name in caps.inp.list_dir(".")? {
     let path = "scenarios/fixtures/proc/" + name
     let wc = caps.wc.run(["-l", path])?
     if wc.exit_code != 0 {
@@ -52,7 +49,6 @@ fn main(caps: Caps) -> Result<Unit, Err>
       " todos=" + todos.str + " sha256=" + digest + "\n"
     total_lines = total_lines + lines
     total_todos = total_todos + todos
-    i = i + 1
   }
   report = report + "\ntotal_lines: " + total_lines.str + "\n"
   report = report + "total_todos: " + total_todos.str + "\n"
