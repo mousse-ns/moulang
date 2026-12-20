@@ -7723,7 +7723,7 @@ MouList mou_map_keys_by_value(MouMap m) {
    in order, object values in ascending key order (pairing with
    json.keys), scalar -> []. get_* is get+as_* in one entry. --- */
 static void sb_put_spaces(StrBuf *b, int64_t n) {
-  static const char spaces[64] =
+  static const char spaces[] =
     "                                                                ";
   while (n > 0) {
     size_t chunk = n > 64 ? 64u : (size_t)n;
