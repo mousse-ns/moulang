@@ -255,6 +255,9 @@ int64_t mou_cap_clock_now(MouCap cap);
 int64_t mou_cap_rand_int(MouCap cap, int64_t max);
 MouList mou_cap_args_list(MouCap cap);
 MouResult mou_cap_proc_run(MouCap cap, MouList args);
+MouResult mou_cap_proc_run_with(MouCap cap, MouList args,
+                                MouStr stdin_data, MouList env,
+                                MouStr cwd);
 
 /* argv, stored at startup; only reachable through an Args capability */
 void mou_args_init(int argc, char **argv);
@@ -400,6 +403,9 @@ void mou_asm_cap_io_write(MouVal *out, MouVal *cap, MouVal *text);
 void mou_asm_cap_io_read(MouVal *out, MouVal *cap);
 void mou_asm_cap_args_list(MouVal *out, MouVal *cap);
 void mou_asm_cap_proc_run(MouVal *out, MouVal *cap, MouVal *args);
+void mou_asm_cap_proc_run_with(MouVal *out, MouVal *cap, MouVal *args,
+                               MouVal *stdin_data, MouVal *env,
+                               MouVal *cwd);
 void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_str(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key);

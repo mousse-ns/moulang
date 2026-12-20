@@ -440,7 +440,11 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       helper = "mou_cap_rand_int" helper_args = 1
     }
     if bkind == 11 && bname == "Proc" {
-      helper = "mou_cap_proc_run" helper_args = 1
+      if m == "run_with" {
+        helper = "mou_cap_proc_run_with" helper_args = 4
+      } else {
+        helper = "mou_cap_proc_run" helper_args = 1
+      }
     }
     if bkind == 11 && bname == "Args" {
       helper = "mou_cap_args_list" helper_args = 0

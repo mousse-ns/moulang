@@ -2545,7 +2545,24 @@ static int proc_sigchld_fd(void) {
   return proc_sigchld_pipe[0];
 }
 
-MouResult mou_cap_proc_run(MouCap cap, MouList args) {
+/* proc.run_with env audit (round 3): stdin and cwd do not widen
+   authority -- argv already carries arbitrary paths, and stdin is
+   data the program itself supplies. env can widen it: PATH would
+   redirect bare-name resolution away from the declared command,
+   and LD_/DYLD_ loader variables would inject code into it.
+   Those keys are denied (E_CAP_001); other keys overlay the
+   inherited environment (the compiler itself needs PATH/HOME
+   inheritance for cc). Keys must match [A-Za-z_][A-Za-z0-9_]*. */
+static int proc_env_key_denied(const char *key, size_t klen) {
+  if (klen == 4 && !memcmp(key, "PATH", 4)) return 1;
+  if (klen > 3 && !memcmp(key, "LD_", 3)) return 1;
+  if (klen > 5 && !memcmp(key, "DYLD_", 5)) return 1;
+  return 0;
+}
+extern char **environ;
+static MouResult proc_run_internal(MouCap cap, MouList args,
+                                   const MouStr *stdin_data,
+                                   MouList env, MouStr cwd) {
   const char *lim = effect_charge("proc");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   if (!cap_kind_ok(cap, "proc"))
@@ -2556,6 +2573,99 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
              "command '%s' is not an allowed proc scope "
              "(bare name or absolute path, no shell syntax)", cap.scope);
     return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+  }
+  /* cwd: "" inherits; otherwise must name an existing directory
+     (checked pre-fork so the error is precise; the child chdirs) */
+  char *cwd_z = NULL;
+  if (cwd.len > 0) {
+    if (memchr(cwd.data, '\0', (size_t)cwd.len))
+      return mou_err_result("E_PROC_001", "proc cwd contains a NUL byte");
+    cwd_z = mou_alloc((size_t)cwd.len + 1);
+    memcpy(cwd_z, cwd.data, (size_t)cwd.len);
+    struct stat st;
+    if (stat(cwd_z, &st) != 0 || !S_ISDIR(st.st_mode)) {
+      char msg[512];
+      snprintf(msg, sizeof msg, "proc cwd '%s' is not a directory",
+               cwd_z);
+      return mou_err_result("E_PROC_001", msg);
+    }
+  }
+  /* env overlay: validate entries, build envp (NULL = inherit).
+     With an overlay, execve needs explicit PATH resolution for a
+     bare scope name, using the inherited PATH (PATH itself is a
+     denied override, so resolution cannot be redirected). */
+  char **envp = NULL;
+  char **candidates = NULL;
+  int ncandidates = 0;
+  if (env.len > 0) {
+    int nenv = 0;
+    while (environ[nenv]) nenv++;
+    envp = mou_alloc(sizeof(char *) * (size_t)(nenv + env.len + 1));
+    for (int i = 0; i < nenv; i++) envp[i] = environ[i];
+    int total = nenv;
+    for (int64_t i = 0; i < env.len; i++) {
+      MouVal v = env.items[i];
+      if (v.tag != MOU_TAG_STR)
+        return mou_err_result("E_CAP_001", "proc env entry is not a Str");
+      if (v.s.len > 0 && memchr(v.s.data, '\0', (size_t)v.s.len))
+        return mou_err_result("E_CAP_001",
+                              "proc env entry contains a NUL byte");
+      const char *eq = memchr(v.s.data, '=', (size_t)v.s.len);
+      if (!eq || eq == v.s.data)
+        return mou_err_result("E_CAP_001",
+          "proc env entry must be KEY=VALUE with a non-empty key");
+      size_t klen = (size_t)(eq - v.s.data);
+      int key_ok = isalpha((unsigned char)v.s.data[0]) ||
+                   v.s.data[0] == '_';
+      for (size_t k = 1; k < klen && key_ok; k++)
+        key_ok = isalnum((unsigned char)v.s.data[k]) ||
+                 v.s.data[k] == '_';
+      if (!key_ok)
+        return mou_err_result("E_CAP_001",
+          "proc env key must match [A-Za-z_][A-Za-z0-9_]*");
+      if (proc_env_key_denied(v.s.data, klen)) {
+        char msg[256];
+        snprintf(msg, sizeof msg,
+                 "proc env key '%.*s' is denied (PATH and loader "
+                 "variables would redirect the declared command)",
+                 (int)(klen < 100 ? klen : 100), v.s.data);
+        return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+      }
+      char *entry = mou_alloc((size_t)v.s.len + 1);
+      memcpy(entry, v.s.data, (size_t)v.s.len);
+      int replaced = 0;
+      for (int j = 0; j < total; j++) {
+        if (!strncmp(envp[j], entry, klen) && envp[j][klen] == '=') {
+          envp[j] = entry;
+          replaced = 1;
+          break;
+        }
+      }
+      if (!replaced) envp[total++] = entry;
+    }
+    envp[total] = NULL;
+    if (!strchr(cap.scope, '/')) {
+      const char *path = getenv("PATH");
+      if (!path || !*path) path = "/usr/bin:/bin";
+      int ndirs = 1;
+      for (const char *p = path; *p; p++) if (*p == ':') ndirs++;
+      candidates = mou_alloc(sizeof(char *) * (size_t)ndirs);
+      const char *start = path;
+      for (const char *p = path;; p++) {
+        if (*p == ':' || *p == 0) {
+          size_t dlen = (size_t)(p - start);
+          const char *dir = dlen ? start : ".";
+          size_t dl = dlen ? dlen : 1;
+          char *cand = mou_alloc(dl + 1 + strlen(cap.scope) + 1);
+          memcpy(cand, dir, dl);
+          cand[dl] = '/';
+          strcpy(cand + dl + 1, cap.scope);
+          candidates[ncandidates++] = cand;
+          if (*p == 0) break;
+          start = p + 1;
+        }
+      }
+    }
   }
   /* build argv before fork: scope + copied NUL-terminated arguments */
   char **argv = mou_alloc(sizeof(char *) * (size_t)(args.len + 2));
@@ -2573,10 +2683,16 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   argv[args.len + 1] = NULL;
 
   int sigchld_fd = proc_sigchld_fd(); /* before fork: no lost wakeup */
-  int out_pipe[2], err_pipe[2], exec_pipe[2];
+  int out_pipe[2], err_pipe[2], exec_pipe[2], in_pipe[2] = {-1, -1};
   if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 ||
-      pipe2(exec_pipe, O_CLOEXEC) != 0)
+      pipe2(exec_pipe, O_CLOEXEC) != 0 ||
+      (stdin_data && pipe(in_pipe) != 0))
     return mou_err_result("E_PROC_001", "pipe failed");
+  /* feeding stdin: a child that exits early must not SIGPIPE-kill
+     the parent mid-write; ignore it for the run, restore after.
+     The child resets it to SIG_DFL before exec. */
+  void (*old_sigpipe)(int) = NULL;
+  if (stdin_data) old_sigpipe = signal(SIGPIPE, SIG_IGN);
   pid_t pid = fork();
   if (pid < 0) return mou_err_result("E_PROC_001", "fork failed");
   if (pid == 0) {
@@ -2584,20 +2700,53 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
        would hand the child ambient input authority (a terminal or
        pipe the capability never declared) and hang batch runs.
        Feeding data is proc.run_with's explicit stdin argument. */
-    int devnull = open("/dev/null", O_RDONLY);
-    if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+    signal(SIGPIPE, SIG_DFL);
+    if (stdin_data) {
+      dup2(in_pipe[0], STDIN_FILENO);
+      close(in_pipe[0]); close(in_pipe[1]);
+    } else {
+      int devnull = open("/dev/null", O_RDONLY);
+      if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+    }
     dup2(out_pipe[1], STDOUT_FILENO);
     dup2(err_pipe[1], STDERR_FILENO);
     close(out_pipe[0]); close(out_pipe[1]);
     close(err_pipe[0]); close(err_pipe[1]);
     close(exec_pipe[0]);
-    execvp(cap.scope, argv);
+    if (cwd_z && chdir(cwd_z) != 0) {
+      int e = errno;
+      ssize_t w = write(exec_pipe[1], &e, sizeof e);
+      (void)w;
+      _exit(127);
+    }
+    if (!envp) {
+      execvp(cap.scope, argv);
+    } else if (candidates) {
+      int e = ENOENT;
+      for (int i = 0; i < ncandidates; i++) {
+        execve(candidates[i], argv, envp);
+        if (errno == EACCES) e = EACCES;
+        else if (e != EACCES) e = errno;
+      }
+      errno = e;
+    } else {
+      execve(cap.scope, argv, envp);
+    }
     int e = errno;
     ssize_t w = write(exec_pipe[1], &e, sizeof e);
     (void)w;
     _exit(127);
   }
   close(out_pipe[1]); close(err_pipe[1]); close(exec_pipe[1]);
+  int stdin_fd = -1;
+  size_t stdin_off = 0;
+  if (stdin_data) {
+    close(in_pipe[0]);
+    stdin_fd = in_pipe[1];
+    int fl = fcntl(stdin_fd, F_GETFL);
+    if (fl >= 0) fcntl(stdin_fd, F_SETFL, fl | O_NONBLOCK);
+    if (stdin_data->len == 0) { close(stdin_fd); stdin_fd = -1; }
+  }
   OutBuf outb = {NULL, 0, 0}, errb = {NULL, 0, 0};
   int fds[3] = {out_pipe[0], err_pipe[0], exec_pipe[0]};
   int exec_errno = 0, status = 0, reaped = 0, failure = 0;
@@ -2617,7 +2766,7 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
     /* reaped with every pipe at EOF: done -- do not poll once more
        on all -1 fds (that idle slice was the ~50 ms/call tax) */
     if (reaped && fds[0] < 0 && fds[1] < 0 && fds[2] < 0) break;
-    struct pollfd pf[4];
+    struct pollfd pf[5];
     for (int i = 0; i < 3; i++) {
       pf[i].fd = fds[i];
       pf[i].events = POLLIN;
@@ -2626,11 +2775,30 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
     pf[3].fd = reaped ? -1 : sigchld_fd;
     pf[3].events = POLLIN;
     pf[3].revents = 0;
+    pf[4].fd = stdin_fd;
+    pf[4].events = POLLOUT;
+    pf[4].revents = 0;
     /* Wake on pipe data, child exit (SIGCHLD self-pipe), or the
        deadline; the 50 ms cap only bounds deadline-kill latency
        for a child that closed its stdio and keeps running. */
     int timeout = remain > 50 ? 50 : (remain > 0 ? (int)remain : 0);
-    if (poll(pf, 4, timeout) < 0 && errno != EINTR) break;
+    if (poll(pf, 5, timeout) < 0 && errno != EINTR) break;
+    if (stdin_fd >= 0 && (pf[4].revents & (POLLOUT | POLLERR |
+                                            POLLHUP))) {
+      size_t remain_in = (size_t)stdin_data->len - stdin_off;
+      ssize_t w = write(stdin_fd, stdin_data->data + stdin_off,
+                        remain_in > 65536 ? 65536 : remain_in);
+      if (w > 0) {
+        stdin_off += (size_t)w;
+        if (stdin_off >= (size_t)stdin_data->len) {
+          close(stdin_fd);
+          stdin_fd = -1;
+        }
+      } else if (w < 0 && errno != EAGAIN && errno != EINTR) {
+        close(stdin_fd); /* child closed stdin / exited: EPIPE */
+        stdin_fd = -1;
+      }
+    }
     if (pf[3].revents & POLLIN) {
       char buf[64];
       while (read(sigchld_fd, buf, sizeof buf) > 0) { }
@@ -2657,11 +2825,17 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
     mou_budget_checkpoint();
   }
   if (!reaped) waitpid(pid, &status, 0);
+  if (stdin_fd >= 0) close(stdin_fd);
+  if (stdin_data) signal(SIGPIPE, old_sigpipe);
   if (failure) return mou_err_result("E_PROC_001", failure_msg);
   if (exec_errno) {
-    char msg[512];
-    snprintf(msg, sizeof msg, "cannot execute '%s': %s",
-             cap.scope, strerror(exec_errno));
+    char msg[768];
+    if (cwd_z)
+      snprintf(msg, sizeof msg, "cannot execute '%s' in cwd '%s': %s",
+               cap.scope, cwd_z, strerror(exec_errno));
+    else
+      snprintf(msg, sizeof msg, "cannot execute '%s': %s",
+               cap.scope, strerror(exec_errno));
     return mou_err_result("E_PROC_001", msg);
   }
   if (WIFSIGNALED(status)) {
@@ -2677,6 +2851,17 @@ MouResult mou_cap_proc_run(MouCap cap, MouList args) {
   res.stderr.data = errb.buf ? errb.buf : "";
   res.stderr.len = (int64_t)errb.len;
   return mou_result_ok(mou_box_procresult(res));
+}
+
+MouResult mou_cap_proc_run(MouCap cap, MouList args) {
+  MouList no_env = {NULL, 0, 0};
+  MouStr no_cwd = {"", 0};
+  return proc_run_internal(cap, args, NULL, no_env, no_cwd);
+}
+MouResult mou_cap_proc_run_with(MouCap cap, MouList args,
+                                MouStr stdin_data, MouList env,
+                                MouStr cwd) {
+  return proc_run_internal(cap, args, &stdin_data, env, cwd);
 }
 
 /* ---------- json (minimal key lookup) ---------- */
@@ -5155,6 +5340,17 @@ void mou_asm_cap_proc_run(MouVal *out, MouVal *cap, MouVal *args) {
   MouCap c = cap->cap;
   MouList xs = *(MouList *)args->ptr;
   MouResult r = mou_cap_proc_run(c, xs);
+  *out = mou_box_result(r);
+}
+void mou_asm_cap_proc_run_with(MouVal *out, MouVal *cap, MouVal *args,
+                               MouVal *stdin_data, MouVal *env,
+                               MouVal *cwd) {
+  MouCap c = cap->cap;
+  MouList xs = *(MouList *)args->ptr;
+  MouStr in = stdin_data->s;
+  MouList ev = *(MouList *)env->ptr;
+  MouStr wd = cwd->s;
+  MouResult r = mou_cap_proc_run_with(c, xs, in, ev, wd);
   *out = mou_box_result(r);
 }
 void mou_asm_json_int(MouVal *out, MouVal *body, MouVal *key) {

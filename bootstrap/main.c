@@ -1911,10 +1911,18 @@ static Type *check_call(Node *n) {
       require_effect("rand", n, "Rand.int");
       return &ty_int;
     }
-    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Proc") && !strcmp(m, "run")) {
-      Type *want[1] = {ty_make(TY_LIST, "List", &ty_str, NULL)};
-      check_args(n, 1, want, 1, "Proc.run");
-      require_effect("proc", n, "Proc.run");
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Proc") &&
+        (!strcmp(m, "run") || !strcmp(m, "run_with"))) {
+      Type *ls = ty_make(TY_LIST, "List", &ty_str, NULL);
+      if (!strcmp(m, "run")) {
+        Type *want[1] = {ls};
+        check_args(n, 1, want, 1, "Proc.run");
+      } else {
+        Type *want[4] = {ls, &ty_str, ls, &ty_str};
+        check_args(n, 1, want, 4, "Proc.run_with");
+      }
+      require_effect("proc", n,
+                     !strcmp(m, "run") ? "Proc.run" : "Proc.run_with");
       return ty_make(TY_RESULT, "Result",
                      ty_make(TY_NAMED, intern("ProcResult"), NULL, NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
@@ -3167,8 +3175,13 @@ static void gen_call_inner(Node *n) {
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Proc")) {
-      fputs("mou_cap_proc_run(", out); gen_expr(base); fputs(", ", out);
-      gen_expr(n->kids[1]); fputc(')', out); return;
+      int with = !strcmp(m, "run_with");
+      fputs(with ? "mou_cap_proc_run_with(" : "mou_cap_proc_run(", out);
+      gen_expr(base);
+      for (int i = 1; i <= (with ? 4 : 1); i++) {
+        fputs(", ", out); gen_expr(n->kids[i]);
+      }
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Args")) {
       fputs("mou_cap_args_list(", out); gen_expr(base); fputc(')', out); return;
@@ -4071,7 +4084,9 @@ static void asm_gen_call(Node *n, int dest) {
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead"))
       { helper = "mou_asm_cap_io_read"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Proc"))
-      { helper = "mou_asm_cap_proc_run"; helper_args = 1; }
+      { helper = !strcmp(m, "run_with") ? "mou_asm_cap_proc_run_with"
+                                        : "mou_asm_cap_proc_run";
+        helper_args = !strcmp(m, "run_with") ? 4 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Args"))
       { helper = "mou_asm_cap_args_list"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir"))

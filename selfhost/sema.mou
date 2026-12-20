@@ -731,11 +731,20 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_require_effect(caps, nodes, cur, "rand", node, "Rand.int")
       return CR { ss: cur, ty: 1 }
     }
-    if bkind == 11 && bname == "Proc" && m == "run" {
+    if bkind == 11 && bname == "Proc" &&
+       (m == "run" || m == "run_with") {
       let lt = sm_ty_make(cur, 7, "List", 4, -1)
-      cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty],
-                          "Proc.run")
-      cur = sm_require_effect(caps, nodes, cur, "proc", node, "Proc.run")
+      if m == "run" {
+        cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty],
+                            "Proc.run")
+        cur = sm_require_effect(caps, nodes, cur, "proc", node,
+                                "Proc.run")
+      } else {
+        cur = sm_check_args(caps, nodes, lt.ss, node, 1,
+                            [lt.ty, 4, lt.ty, 4], "Proc.run_with")
+        cur = sm_require_effect(caps, nodes, cur, "proc", node,
+                                "Proc.run_with")
+      }
       let pr = sm_named_ty(cur, "ProcResult")
       return sm_result_ty(pr.ss, pr.ty)
     }

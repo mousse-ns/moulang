@@ -1,0 +1,83 @@
+// Round-3 proc.run_with self-check: stdin pipe, env overlay
+// (PATH/LD_*/DYLD_* denied), cwd. Run from the repo root by
+// make test on both backends; cwd checks use "." and a bad path.
+program m12_proc {
+  budget { cpu_ms: 30000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    grep: proc.allow("grep"),
+    sort: proc.allow("sort"),
+    printenv: proc.allow("printenv"),
+    pwd: proc.allow("pwd"),
+    head: proc.allow("head"),
+    echo: proc.allow("echo"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn err_code(r: Result<ProcResult, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, proc]
+  requires true
+{
+  mut f = ""
+  // stdin: grep reads the pipe, not /dev/null
+  let g = caps.grep.run_with(["-c", "TODO"],
+    "TODO one\nplain\nTODO two\n", [], "")?
+  f = check(f, g.stdout == "2\n", "stdin-grep")
+  // stdin: sort orders piped lines
+  let so = caps.sort.run_with([], "pear\napple\nkiwi\n", [], "")?
+  f = check(f, so.stdout == "apple\nkiwi\npear\n", "stdin-sort")
+  // large stdin (200 KB) with small output: no pipe deadlock
+  mut lines: List<Str> = []
+  mut i = 0
+  while i < 20000 {
+    lines = list.push(lines, "line " + i.str)
+    i = i + 1
+  }
+  let big = str.join(lines, "\n") + "\n"
+  let cnt = caps.grep.run_with(["-c", "line 19999"], big, [], "")?
+  f = check(f, cnt.stdout == "1\n", "stdin-large")
+  // early-exit child + large stdin: EPIPE must not kill parent
+  let hd = caps.head.run_with(["-1"], big, [], "")?
+  f = check(f, hd.stdout == "line 0\n", "stdin-early-exit")
+  // env overlay: new key visible, inherited PATH still resolves
+  let pe = caps.printenv.run_with(["MOU_TEST_KEY"], "",
+    ["MOU_TEST_KEY=round3"], "")?
+  f = check(f, pe.stdout == "round3\n", "env-overlay")
+  // env override of an inherited key
+  let pe2 = caps.printenv.run_with(["HOME"], "",
+    ["HOME=/nonexistent-home"], "")?
+  f = check(f, pe2.stdout == "/nonexistent-home\n", "env-override")
+  // denied env keys: PATH and loader variables
+  f = check(f, err_code(caps.echo.run_with(["x"], "",
+    ["PATH=/tmp"], "")) == "E_CAP_001", "env-path-denied")
+  f = check(f, err_code(caps.echo.run_with(["x"], "",
+    ["LD_PRELOAD=/tmp/evil.so"], "")) == "E_CAP_001",
+    "env-ld-denied")
+  f = check(f, err_code(caps.echo.run_with(["x"], "",
+    ["DYLD_INSERT_LIBRARIES=/tmp/evil.dylib"], "")) == "E_CAP_001",
+    "env-dyld-denied")
+  f = check(f, err_code(caps.echo.run_with(["x"], "",
+    ["NOT_AN_ASSIGNMENT"], "")) == "E_CAP_001", "env-malformed")
+  f = check(f, err_code(caps.echo.run_with(["x"], "",
+    ["1BAD=x"], "")) == "E_CAP_001", "env-bad-key")
+  // cwd: "." works, missing dir is E_PROC_001, / works
+  let pw = caps.pwd.run_with([], "", [], "/")?
+  f = check(f, pw.stdout == "/\n", "cwd-root")
+  f = check(f, err_code(caps.pwd.run_with([], "", [],
+    "/nonexistent-dir-xyz")) == "E_PROC_001", "cwd-missing")
+  // plain run still gets /dev/null stdin (grep finds nothing,
+  // exit 1, empty stdout) rather than hanging on parent stdin
+  let g2 = caps.grep.run(["-c", "TODO"])?
+  f = check(f, g2.exit_code == 1 && g2.stdout == "0\n",
+    "run-devnull-stdin")
+  caps.stdout.write("m12_proc failures=[" + f + "]\n")?
+  return ok(unit)
+}

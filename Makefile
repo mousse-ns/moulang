@@ -38,7 +38,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
-         tests/m11_stdlib.mou tests/m12_stdlib.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou \
+         tests/m11_stdlib.mou tests/m12_stdlib.mou tests/m12_proc.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -159,6 +159,14 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
    grep -q 'm12 failures=\[\]' "$$TMP/out"; then \
   echo "PASS m12 stdlib round3 (both backends)"; \
 else echo "FAIL m12 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m12_proc.mou -o build/m12_proc 2>"$$TMP/err" && \
+   ./build/m12_proc > "$$TMP/out" 2>"$$TMP/err" && \
+   grep -q 'm12_proc failures=\[\]' "$$TMP/out" && \
+   ./mouc build --backend=asm tests/m12_proc.mou -o build/m12_proc_asm 2>"$$TMP/err" && \
+   ./build/m12_proc_asm > "$$TMP/out" 2>"$$TMP/err" && \
+   grep -q 'm12_proc failures=\[\]' "$$TMP/out"; then \
+  echo "PASS m12 proc run_with (both backends)"; \
+else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if ./mouc build tests/m11_for.mou -o "$$TMP/m11for" 2>"$$TMP/err" && "$$TMP/m11for" | grep -q 'm11_for failures=\[\]'; then echo "PASS m11 for/break/continue"; else cat "$$TMP/err"; echo "FAIL m11 for"; fail=1; fi; \
 	mkdir -p "$$TMP/m11io"; \
 	if ./mouc build --backend=asm tests/m11_io.mou -o "$$TMP/m11io/prog" 2>"$$TMP/err" && \
