@@ -1,78 +1,78 @@
 // Semantic check: types, scopes, effects, capabilities, contracts.
 // Mirrors the C bootstrap sema, diagnostic for diagnostic. State SS
-// is threaded through every check function (no globals, immutable
-// fields); the sm_with_* helpers rebuild it with one field changed.
+// is split into cold/warm sub-structs (SProg, SState, SScope) so the
+// hot sm_log/sm_log2/sm_ty_make paths only rebuild a 6-field SS.
+// Name tables use Map<Str, Int> updated linearly via map.put_in_place.
 // Node backfill (ty/uid/aux) goes to an append-only log keyed by
 // (node, kind, sequence) and is materialized after checking.
 
-struct SS { types: List<Ty>, fns: List<FnI>, structs: List<StructI>, capstab: List<CapI>, vars: List<VarI>, blocks: List<Int>, block_depth: Int, next_block: Int, errors: Int, next_uid: Int, cur_fn: Int, in_contract: Int, diag_done: Int, log: List<Int>, log_vals: List<Int>, budget_cpu: Int, budget_mem: Int, budget_net: Int, flags: Int, contract_fns: List<Int>, loop_depth: Int }
+struct SProg { fns: List<FnI>, fn_map: Map<Str, Int>, structs: List<StructI>, struct_map: Map<Str, Int>, capstab: List<CapI>, cap_map: Map<Str, Int>, budget_cpu: Int, budget_mem: Int, budget_net: Int, flags: Int }
+struct SState { errors: Int, cur_fn: Int, in_contract: Int, diag_done: Int, contract_fns: List<Int>, loop_depth: Int }
+struct SScope { vars: List<VarI>, var_prev: List<Int>, undo_stack: List<Int>, var_map: Map<Str, Int>, blocks: List<Int>, block_bases: List<Int>, block_depth: Int, next_block: Int, next_uid: Int }
+struct SS { prog: SProg, st: SState, sc: SScope, types: List<Ty>, log: List<Int>, log_vals: List<Int> }
 struct CR { ss: SS, ty: Int }
 struct VR { ss: SS, uid: Int }
 struct SR { ctx: Ctx, errors: Int }
 
-fn sm_with_types(ss: SS, v: List<Ty>) -> SS {
-  return SS { types: v, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+fn sm_with_prog(ss: SS, v: SProg) -> SS {
+  return SS { prog: v, st: ss.st, sc: ss.sc, types: ss.types, log: ss.log, log_vals: ss.log_vals }
 }
-fn sm_with_fns(ss: SS, v: List<FnI>) -> SS {
-  return SS { types: ss.types, fns: v, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+fn sm_with_st(ss: SS, v: SState) -> SS {
+  return SS { prog: ss.prog, st: v, sc: ss.sc, types: ss.types, log: ss.log, log_vals: ss.log_vals }
+}
+fn sm_with_sc(ss: SS, v: SScope) -> SS {
+  return SS { prog: ss.prog, st: ss.st, sc: v, types: ss.types, log: ss.log, log_vals: ss.log_vals }
+}
+fn sm_with_types(ss: SS, v: List<Ty>) -> SS {
+  return SS { prog: ss.prog, st: ss.st, sc: ss.sc, types: v, log: ss.log, log_vals: ss.log_vals }
 }
 fn sm_with_structs(ss: SS, v: List<StructI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: v, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_capstab(ss: SS, v: List<CapI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: v, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_vars(ss: SS, v: List<VarI>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: v, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_blocks(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: v, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_block_depth(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: v, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_next_block(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: v, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let p = ss.prog
+  return sm_with_prog(ss, SProg { fns: p.fns, fn_map: p.fn_map, structs: v, struct_map: p.struct_map, capstab: p.capstab, cap_map: p.cap_map, budget_cpu: p.budget_cpu, budget_mem: p.budget_mem, budget_net: p.budget_net, flags: p.flags })
 }
 fn sm_with_errors(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: v, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_next_uid(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: v, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: v, cur_fn: s.cur_fn, in_contract: s.in_contract, diag_done: s.diag_done, contract_fns: s.contract_fns, loop_depth: s.loop_depth })
 }
 fn sm_with_cur_fn(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: v, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: v, in_contract: s.in_contract, diag_done: s.diag_done, contract_fns: s.contract_fns, loop_depth: s.loop_depth })
 }
 fn sm_with_in_contract(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: v, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn, in_contract: v, diag_done: s.diag_done, contract_fns: s.contract_fns, loop_depth: s.loop_depth })
+}
+fn sm_with_in_contract_diag(ss: SS, inc: Int, dd: Int) -> SS {
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn, in_contract: inc, diag_done: dd, contract_fns: s.contract_fns, loop_depth: s.loop_depth })
 }
 fn sm_with_diag_done(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: v, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_log(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: v, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
-}
-fn sm_with_log_vals(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: v, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn, in_contract: s.in_contract, diag_done: v, contract_fns: s.contract_fns, loop_depth: s.loop_depth })
 }
 fn sm_with_budget_cpu(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: v, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let p = ss.prog
+  return sm_with_prog(ss, SProg { fns: p.fns, fn_map: p.fn_map, structs: p.structs, struct_map: p.struct_map, capstab: p.capstab, cap_map: p.cap_map, budget_cpu: v, budget_mem: p.budget_mem, budget_net: p.budget_net, flags: p.flags })
 }
 fn sm_with_budget_mem(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: v, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let p = ss.prog
+  return sm_with_prog(ss, SProg { fns: p.fns, fn_map: p.fn_map, structs: p.structs, struct_map: p.struct_map, capstab: p.capstab, cap_map: p.cap_map, budget_cpu: p.budget_cpu, budget_mem: v, budget_net: p.budget_net, flags: p.flags })
 }
 fn sm_with_budget_net(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: v, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let p = ss.prog
+  return sm_with_prog(ss, SProg { fns: p.fns, fn_map: p.fn_map, structs: p.structs, struct_map: p.struct_map, capstab: p.capstab, cap_map: p.cap_map, budget_cpu: p.budget_cpu, budget_mem: p.budget_mem, budget_net: v, flags: p.flags })
 }
 fn sm_with_flags(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: v, contract_fns: ss.contract_fns, loop_depth: ss.loop_depth }
+  let p = ss.prog
+  return sm_with_prog(ss, SProg { fns: p.fns, fn_map: p.fn_map, structs: p.structs, struct_map: p.struct_map, capstab: p.capstab, cap_map: p.cap_map, budget_cpu: p.budget_cpu, budget_mem: p.budget_mem, budget_net: p.budget_net, flags: v })
 }
 fn sm_with_contract_fns(ss: SS, v: List<Int>) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: v, loop_depth: ss.loop_depth }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn, in_contract: s.in_contract, diag_done: s.diag_done, contract_fns: v, loop_depth: s.loop_depth })
 }
-
 fn sm_with_loop_depth(ss: SS, v: Int) -> SS {
-  return SS { types: ss.types, fns: ss.fns, structs: ss.structs, capstab: ss.capstab, vars: ss.vars, blocks: ss.blocks, block_depth: ss.block_depth, next_block: ss.next_block, errors: ss.errors, next_uid: ss.next_uid, cur_fn: ss.cur_fn, in_contract: ss.in_contract, diag_done: ss.diag_done, log: ss.log, log_vals: ss.log_vals, budget_cpu: ss.budget_cpu, budget_mem: ss.budget_mem, budget_net: ss.budget_net, flags: ss.flags, contract_fns: ss.contract_fns, loop_depth: v }
+  let s = ss.st
+  return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn, in_contract: s.in_contract, diag_done: s.diag_done, contract_fns: s.contract_fns, loop_depth: v })
 }
 fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
            node: Int, expected: Str, fix: Str, candidates: Str,
@@ -91,7 +91,7 @@ fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
   dg_emit(caps, level, code, file, line, col, msg, expected, fix,
           candidates, chain, has_chain)
   if level == "error" {
-    let errs = ss.errors + 1
+    let errs = ss.st.errors + 1
     if errs >= 20 { caps.sys.exit(1) }
     return sm_with_errors(ss, errs)
   }
@@ -100,8 +100,17 @@ fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
 // kind: 0 ty, 1 uid, 2 aux
 fn sm_log(ss: SS, node: Int, kind: Int, value: Int) -> SS {
   let entry = (node * 3 + kind) * 1099511627776 + ss.log.len
-  let a = sm_with_log(ss, list.push(ss.log, entry))
-  return sm_with_log_vals(a, list.push(ss.log_vals, value))
+  return SS { prog: ss.prog, st: ss.st, sc: ss.sc, types: ss.types,
+    log: list.push(ss.log, entry),
+    log_vals: list.push(ss.log_vals, value) }
+}
+fn sm_log2(ss: SS, node: Int, k1: Int, v1: Int, k2: Int, v2: Int) -> SS {
+  let n = ss.log.len
+  let e1 = (node * 3 + k1) * 1099511627776 + n
+  let e2 = (node * 3 + k2) * 1099511627776 + (n + 1)
+  return SS { prog: ss.prog, st: ss.st, sc: ss.sc, types: ss.types,
+    log: list.push(list.push(ss.log, e1), e2),
+    log_vals: list.push(list.push(ss.log_vals, v1), v2) }
 }
 fn sm_ty_make(ss: SS, kind: Int, name: Str, a: Int, b: Int) -> CR {
   let types = list.push(ss.types,
@@ -142,28 +151,13 @@ fn sm_is_numeric(types: List<Ty>, ty: Int) -> Bool {
   return types[ty].kind == 1 || types[ty].kind == 2
 }
 fn sm_find_fn(ss: SS, name: Str) -> Int {
-  mut i = 0
-  while i < ss.fns.len {
-    if ss.fns[i].name == name { return i }
-    i = i + 1
-  }
-  return -1
+  return option.or(ss.prog.fn_map.get(name), -1)
 }
 fn sm_find_struct(ss: SS, name: Str) -> Int {
-  mut i = 0
-  while i < ss.structs.len {
-    if ss.structs[i].name == name { return i }
-    i = i + 1
-  }
-  return -1
+  return option.or(ss.prog.struct_map.get(name), -1)
 }
 fn sm_find_cap(ss: SS, name: Str) -> Int {
-  mut i = 0
-  while i < ss.capstab.len {
-    if ss.capstab[i].name == name { return i }
-    i = i + 1
-  }
-  return -1
+  return option.or(ss.prog.cap_map.get(name), -1)
 }
 fn sm_edit_dist(a: Str, b: Str) -> Int {
   let la = a.len
@@ -229,44 +223,76 @@ fn sm_candidates(name: Str, pool: List<Str>) -> Str {
   }
   return out + "]"
 }
-fn sm_var_active(ss: SS, block: Int) -> Bool {
-  mut i = ss.blocks.len - ss.block_depth
-  while i < ss.blocks.len {
-    if ss.blocks[i] == block { return true }
-    i = i + 1
-  }
-  return false
-}
 fn sm_var_lookup(ss: SS, name: Str) -> Int {
-  mut i = ss.vars.len - 1
-  while i >= 0 {
-    if ss.vars[i].name == name && sm_var_active(ss, ss.vars[i].block) {
-      return i
-    }
-    i = i - 1
-  }
-  return -1
+  return option.or(ss.sc.var_map.get(name), -1)
 }
 fn sm_var_push(ss: SS, name: Str, ty: Int, is_mut: Int,
                block: Int) -> VR {
-  let uid = ss.next_uid
-  let a = sm_with_vars(ss, list.push(ss.vars,
-    VarI { name: name, ty: ty, is_mut: is_mut, uid: uid, block: block }))
-  return VR { ss: sm_with_next_uid(a, uid + 1), uid: uid }
+  let sc = ss.sc
+  let uid = sc.next_uid
+  let vi = sc.vars.len
+  let prev = option.or(sc.var_map.get(name), -1)
+  let nsc = SScope {
+    vars: list.push(sc.vars,
+      VarI { name: name, ty: ty, is_mut: is_mut, uid: uid, block: block }),
+    var_prev: list.push(sc.var_prev, prev),
+    undo_stack: list.push(sc.undo_stack, vi),
+    var_map: map.put_in_place(sc.var_map, name, vi),
+    blocks: sc.blocks,
+    block_bases: sc.block_bases,
+    block_depth: sc.block_depth,
+    next_block: sc.next_block,
+    next_uid: uid + 1
+  }
+  return VR { ss: sm_with_sc(ss, nsc), uid: uid }
 }
 fn sm_cur_block(ss: SS) -> Int {
-  if ss.block_depth == 0 { return -1 }
-  return ss.blocks[ss.blocks.len - 1]
+  if ss.sc.block_depth == 0 { return -1 }
+  return ss.sc.blocks[ss.sc.block_depth - 1]
+}
+fn sm_push_block(ss: SS) -> SS {
+  let sc = ss.sc
+  let bid = sc.next_block
+  let nsc = SScope {
+    vars: sc.vars,
+    var_prev: sc.var_prev,
+    undo_stack: sc.undo_stack,
+    var_map: sc.var_map,
+    blocks: list.push(sc.blocks, bid),
+    block_bases: list.push(sc.block_bases, sc.undo_stack.len),
+    block_depth: sc.block_depth + 1,
+    next_block: bid + 1,
+    next_uid: sc.next_uid
+  }
+  return sm_with_sc(ss, nsc)
 }
 fn sm_pop_block(ss: SS) -> SS {
-  mut kept: List<Int> = []
-  mut i = 0
-  while i < ss.blocks.len - 1 {
-    kept = list.push(kept, ss.blocks[i])
-    i = i + 1
+  let sc = ss.sc
+  let new_depth = sc.block_depth - 1
+  let base = sc.block_bases[new_depth]
+  mut vmap = sc.var_map
+  mut nundo = sc.undo_stack
+  if nundo.len > base {
+    mut i = nundo.len - 1
+    while i >= base {
+      let vi = nundo[i]
+      vmap = map.put_in_place(vmap, sc.vars[vi].name, sc.var_prev[vi])
+      i = i - 1
+    }
+    nundo = list.slice(nundo, 0, base)
   }
-  let a = sm_with_blocks(ss, kept)
-  return sm_with_block_depth(a, a.block_depth - 1)
+  let nsc = SScope {
+    vars: sc.vars,
+    var_prev: sc.var_prev,
+    undo_stack: nundo,
+    var_map: vmap,
+    blocks: list.slice(sc.blocks, 0, new_depth),
+    block_bases: list.slice(sc.block_bases, 0, new_depth),
+    block_depth: new_depth,
+    next_block: sc.next_block,
+    next_uid: sc.next_uid
+  }
+  return sm_with_sc(ss, nsc)
 }
 fn sm_effect_known(e: Str) -> Bool {
   return e == "pure" || e == "io.read" || e == "io.write" ||
@@ -274,7 +300,7 @@ fn sm_effect_known(e: Str) -> Bool {
     e == "args" || e == "sys"
 }
 fn sm_fn_has_effect(ss: SS, fnidx: Int, e: Str) -> Bool {
-  let f = ss.fns[fnidx]
+  let f = ss.prog.fns[fnidx]
   mut i = 0
   while i < f.effs.len {
     if f.effs[i] == e { return true }
@@ -287,8 +313,8 @@ fn sm_require_effect(caps: Caps, nodes: List<Node>, ss: SS, effect: Str,
   effects [io.write, sys]
   requires true
 {
-  if ss.in_contract == 1 {
-    if ss.diag_done == 0 {
+  if ss.st.in_contract == 1 {
+    if ss.st.diag_done == 0 {
       let a = sm_with_diag_done(ss, 1)
       return sm_diag(caps, nodes, a, "error", "E_SEMA_014", node,
         "pure contract expression",
@@ -298,9 +324,9 @@ fn sm_require_effect(caps: Caps, nodes: List<Node>, ss: SS, effect: Str,
     }
     return ss
   }
-  if ss.cur_fn < 0 { return ss }
-  if sm_fn_has_effect(ss, ss.cur_fn, effect) { return ss }
-  let fname = ss.fns[ss.cur_fn].name
+  if ss.st.cur_fn < 0 { return ss }
+  if sm_fn_has_effect(ss, ss.st.cur_fn, effect) { return ss }
+  let fname = ss.prog.fns[ss.st.cur_fn].name
   let chain = cm_trunc(fname + " -> " + what + " (missing effect " +
                        effect + ")", 255)
   let fix = cm_trunc("add " + effect + " to effects [...] of " + fname +
@@ -377,19 +403,16 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
     if name == "Result" { kind = 10 }
     return sm_ty_make(cur, kind, name, ra.ty, rb.ty)
   }
-  let named = ["Err", "Net", "IoRead", "IoWrite", "IoReadDir",
-    "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps", "Response",
-    "ProcResult", "Sys", "Json", "Reader", "Writer", "AtomicWriter",
-    "Lock", "NetSession", "Pager"]
-  mut is_named = false
-  mut i = 0
-  while i < named.len {
-    if named[i] == name { is_named = true }
-    i = i + 1
-  }
+  let is_named = name == "Err" || name == "Net" || name == "IoRead" ||
+    name == "IoWrite" || name == "IoReadDir" || name == "IoWriteDir" ||
+    name == "Clock" || name == "Rand" || name == "Proc" ||
+    name == "Args" || name == "Caps" || name == "Response" ||
+    name == "ProcResult" || name == "Sys" || name == "Json" ||
+    name == "Reader" || name == "Writer" || name == "AtomicWriter" ||
+    name == "Lock" || name == "NetSession" || name == "Pager"
   if is_named {
     mut cur = ss
-    if name == "Caps" && cur.flags % 4 < 2 {
+    if name == "Caps" && cur.prog.flags % 4 < 2 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", node,
         "caps { ... } in program block",
         "declare capabilities in the program block first", "[]", "", 0,
@@ -405,9 +428,9 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
     "IoReadDir", "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps",
     "Response", "ProcResult", "Sys", "Json", "Reader", "Writer",
     "AtomicWriter", "Lock", "NetSession", "Pager"]
-  i = 0
-  while i < ss.structs.len && pool.len < 128 {
-    pool = list.push(pool, ss.structs[i].name)
+  mut i = 0
+  while i < ss.prog.structs.len && pool.len < 128 {
+    pool = list.push(pool, ss.prog.structs[i].name)
     i = i + 1
   }
   let cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_005", node,
@@ -422,15 +445,13 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
 {
   mut pool: List<Str> = []
   mut i = 0
-  while i < ss.vars.len && pool.len < 200 {
-    if sm_var_active(ss, ss.vars[i].block) {
-      pool = list.push(pool, ss.vars[i].name)
-    }
+  while i < ss.sc.undo_stack.len && pool.len < 200 {
+    pool = list.push(pool, ss.sc.vars[ss.sc.undo_stack[i]].name)
     i = i + 1
   }
   i = 0
-  while i < ss.fns.len && pool.len < 240 {
-    pool = list.push(pool, ss.fns[i].name)
+  while i < ss.prog.fns.len && pool.len < 240 {
+    pool = list.push(pool, ss.prog.fns[i].name)
     i = i + 1
   }
   let bi = ["ok", "err", "some", "none", "unit", "json", "map", "str",
@@ -473,12 +494,6 @@ fn sm_undefined_module_diag(caps: Caps, nodes: List<Node>, ss: SS,
     "undefined name '" + nodes[base].text +
     "' (not a variable or stdlib module)")
 }
-fn sm_is_undefined_base(ss: SS, nodes: List<Node>, base: Int) -> Bool {
-  return nodes[base].kind == 21 &&
-    sm_var_lookup(ss, nodes[base].text) < 0 &&
-    sm_find_fn(ss, nodes[base].text) < 0 &&
-    !sm_is_module(nodes[base].text)
-}
 fn sm_is_for_temp(nodes: List<Node>, base: Int) -> Bool {
   return nodes[base].kind == 21 &&
     str.starts_with(nodes[base].text, "_for_xs_")
@@ -491,22 +506,38 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
   let n = nodes[node]
   let base = n.kids[0]
   let field = n.text
-  if nodes[base].kind == 21 &&
-     sm_var_lookup(ss, nodes[base].text) < 0 &&
-     sm_is_module(nodes[base].text) {
-    let cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_010", node,
-      "call", "stdlib module members are functions; call them", "[]",
-      "", 0, "'" + nodes[base].text + "." + field +
-        "' is a function, not a value")
-    return CR { ss: cur, ty: 0 }
+  mut cur = ss
+  mut bt = 0
+  mut base_checked = false
+  if nodes[base].kind == 21 {
+    let bname = nodes[base].text
+    let bvi = sm_var_lookup(ss, bname)
+    if bvi < 0 {
+      if sm_is_module(bname) {
+        cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_010", node,
+          "call", "stdlib module members are functions; call them", "[]",
+          "", 0, "'" + bname + "." + field +
+            "' is a function, not a value")
+        return CR { ss: cur, ty: 0 }
+      }
+      if sm_find_fn(ss, bname) < 0 {
+        cur = sm_undefined_module_diag(caps, nodes, ss, base)
+        return CR { ss: cur, ty: 0 }
+      }
+    } else {
+      if bname != "unit" {
+        let v = ss.sc.vars[bvi]
+        cur = sm_log2(ss, base, 1, v.uid, 0, v.ty)
+        bt = v.ty
+        base_checked = true
+      }
+    }
   }
-  if sm_is_undefined_base(ss, nodes, base) {
-    let cur = sm_undefined_module_diag(caps, nodes, ss, base)
-    return CR { ss: cur, ty: 0 }
+  if !base_checked {
+    let br = sm_check_expr(caps, nodes, ss, base)
+    cur = br.ss
+    bt = br.ty
   }
-  let br = sm_check_expr(caps, nodes, ss, base)
-  mut cur = br.ss
-  let bt = br.ty
   if cur.types[bt].kind == 0 { return CR { ss: cur, ty: 0 } }
   if sm_is_for_temp(nodes, base) && cur.types[bt].kind != 7 {
     let bs = sm_type_str(cur.types, bt, 160)
@@ -521,11 +552,11 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
   }
   if cur.types[bt].kind == 11 && cur.types[bt].name == "Caps" {
     let ci = sm_find_cap(cur, field)
-    if ci >= 0 { return CR { ss: cur, ty: cur.capstab[ci].ty } }
+    if ci >= 0 { return CR { ss: cur, ty: cur.prog.capstab[ci].ty } }
     mut pool: List<Str> = []
     mut i = 0
-    while i < cur.capstab.len && pool.len < 64 {
-      pool = list.push(pool, cur.capstab[i].name)
+    while i < cur.prog.capstab.len && pool.len < 64 {
+      pool = list.push(pool, cur.prog.capstab[i].name)
       i = i + 1
     }
     cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", node,
@@ -538,7 +569,7 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
   if cur.types[bt].kind == 11 {
     let si = sm_find_struct(cur, cur.types[bt].name)
     if si >= 0 {
-      let s = cur.structs[si]
+      let s = cur.prog.structs[si]
       mut i = 0
       while i < s.fnames.len {
         if s.fnames[i] == field {
@@ -619,8 +650,10 @@ fn sm_check_args(caps: Caps, nodes: List<Node>, ss: SS, call: Int,
 
 // Result<T, Err> type constructor for builtin calls
 fn sm_result_ty(ss: SS, inner: Int) -> CR {
-  let er = sm_ty_make(ss, 11, "Err", -1, -1)
-  return sm_ty_make(er.ss, 10, "Result", inner, er.ty)
+  let t1 = list.push(ss.types, Ty { kind: 11, name: "Err", a: -1, b: -1 })
+  let er_ty = t1.len - 1
+  let t2 = list.push(t1, Ty { kind: 10, name: "Result", a: inner, b: er_ty })
+  return CR { ss: sm_with_types(ss, t2), ty: t2.len - 1 }
 }
 fn sm_named_ty(ss: SS, name: Str) -> CR {
   return sm_ty_make(ss, 11, name, -1, -1)
@@ -636,25 +669,40 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
   if nodes[callee].kind == 25 {
     let base = nodes[callee].kids[0]
     let m = nodes[callee].text
-    if nodes[base].kind == 21 &&
-       sm_var_lookup(ss, nodes[base].text) < 0 &&
-       sm_is_module(nodes[base].text) {
-      return sm_check_module_call(caps, nodes, ss, node,
-                                  nodes[base].text, m)
-    }
-    if sm_is_undefined_base(ss, nodes, base) {
-      mut cur = sm_undefined_module_diag(caps, nodes, ss, base)
-      mut i = 1
-      while i < n.kids.len {
-        let r = sm_check_expr(caps, nodes, cur, n.kids[i])
-        cur = r.ss
-        i = i + 1
+    mut cur = ss
+    mut bt = 0
+    mut base_checked = false
+    if nodes[base].kind == 21 {
+      let bname = nodes[base].text
+      let bvi = sm_var_lookup(ss, bname)
+      if bvi < 0 {
+        if sm_is_module(bname) {
+          return sm_check_module_call(caps, nodes, ss, node, bname, m)
+        }
+        if sm_find_fn(ss, bname) < 0 {
+          cur = sm_undefined_module_diag(caps, nodes, ss, base)
+          mut i = 1
+          while i < n.kids.len {
+            let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+            cur = r.ss
+            i = i + 1
+          }
+          return CR { ss: cur, ty: 0 }
+        }
+      } else {
+        if bname != "unit" {
+          let v = ss.sc.vars[bvi]
+          cur = sm_log2(ss, base, 1, v.uid, 0, v.ty)
+          bt = v.ty
+          base_checked = true
+        }
       }
-      return CR { ss: cur, ty: 0 }
     }
-    let br = sm_check_expr(caps, nodes, ss, base)
-    mut cur = br.ss
-    let bt = br.ty
+    if !base_checked {
+      let br = sm_check_expr(caps, nodes, ss, base)
+      cur = br.ss
+      bt = br.ty
+    }
     let bkind = cur.types[bt].kind
     let bname = cur.types[bt].name
     if bkind == 11 && bname == "Net" && m == "get" {
@@ -1044,9 +1092,10 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
     }
     let fi = sm_find_fn(ss, name)
     if fi >= 0 {
+      let fninfo = ss.prog.fns[fi]
       mut cur = sm_check_args(caps, nodes, ss, node, 1,
-                              ss.fns[fi].ptypes, name)
-      let effs = cur.fns[fi].effs
+                              fninfo.ptypes, name)
+      let effs = fninfo.effs
       mut i = 0
       while i < effs.len {
         if effs[i] != "pure" {
@@ -1054,7 +1103,7 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
         }
         i = i + 1
       }
-      return CR { ss: cur, ty: cur.fns[fi].ret }
+      return CR { ss: cur, ty: fninfo.ret }
     }
     mut cur = ss
     if sm_var_lookup(ss, name) >= 0 {
@@ -1882,6 +1931,27 @@ fn sm_check_expr(caps: Caps, nodes: List<Node>, ss: SS,
   effects [io.write, sys]
   requires true
 {
+  let n = nodes[node]
+  if n.kind == 17 { return CR { ss: sm_log(ss, node, 0, 1), ty: 1 } }
+  if n.kind == 18 { return CR { ss: sm_log(ss, node, 0, 2), ty: 2 } }
+  if n.kind == 19 { return CR { ss: sm_log(ss, node, 0, 4), ty: 4 } }
+  if n.kind == 20 { return CR { ss: sm_log(ss, node, 0, 3), ty: 3 } }
+  if n.kind == 21 {
+    if n.text == "unit" { return CR { ss: sm_log(ss, node, 0, 6), ty: 6 } }
+    let vi = sm_var_lookup(ss, n.text)
+    if vi >= 0 {
+      let v = ss.sc.vars[vi]
+      return CR { ss: sm_log2(ss, node, 1, v.uid, 0, v.ty), ty: v.ty }
+    }
+    if sm_find_fn(ss, n.text) >= 0 {
+      let cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_010", node,
+        "call", "functions are not values; call it", "[]", "", 0,
+        "function '" + n.text + "' used as a value")
+      return CR { ss: sm_log(cur, node, 0, 0), ty: 0 }
+    }
+    let cur = sm_undefined(caps, nodes, ss, node, n.text)
+    return CR { ss: sm_log(cur, node, 0, 0), ty: 0 }
+  }
   let r = sm_check_expr_inner(caps, nodes, ss, node)
   return CR { ss: sm_log(r.ss, node, 0, r.ty), ty: r.ty }
 }
@@ -1892,26 +1962,6 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
   requires true
 {
   let n = nodes[node]
-  if n.kind == 17 { return CR { ss: ss, ty: 1 } }
-  if n.kind == 18 { return CR { ss: ss, ty: 2 } }
-  if n.kind == 19 { return CR { ss: ss, ty: 4 } }
-  if n.kind == 20 { return CR { ss: ss, ty: 3 } }
-  if n.kind == 21 {
-    if n.text == "unit" { return CR { ss: ss, ty: 6 } }
-    let vi = sm_var_lookup(ss, n.text)
-    if vi >= 0 {
-      return CR { ss: sm_log(ss, node, 1, ss.vars[vi].uid),
-                  ty: ss.vars[vi].ty }
-    }
-    if sm_find_fn(ss, n.text) >= 0 {
-      let cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_010", node,
-        "call", "functions are not values; call it", "[]", "", 0,
-        "function '" + n.text + "' used as a value")
-      return CR { ss: cur, ty: 0 }
-    }
-    let cur = sm_undefined(caps, nodes, ss, node, n.text)
-    return CR { ss: cur, ty: 0 }
-  }
   if n.kind == 28 {
     if n.kids.len == 0 {
       return sm_ty_make(ss, 7, "List", 0, -1)
@@ -1932,8 +1982,8 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
     if si < 0 {
       mut pool: List<Str> = []
       mut i = 0
-      while i < ss.structs.len && pool.len < 64 {
-        pool = list.push(pool, ss.structs[i].name)
+      while i < ss.prog.structs.len && pool.len < 64 {
+        pool = list.push(pool, ss.prog.structs[i].name)
         i = i + 1
       }
       mut cur = sm_diag(caps, nodes, ss, "error", "E_SEMA_005", node,
@@ -1949,7 +1999,7 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
       }
       return CR { ss: cur, ty: 0 }
     }
-    let s = ss.structs[si]
+    let s = ss.prog.structs[si]
     mut seen: List<Int> = []
     mut cur = ss
     mut i = 0
@@ -2027,7 +2077,7 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
   }
   if n.kind == 27 {
     mut cur = ss
-    if cur.in_contract == 1 && cur.diag_done == 0 {
+    if cur.st.in_contract == 1 && cur.st.diag_done == 0 {
       cur = sm_with_diag_done(cur, 1)
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_014", node,
         "pure contract expression",
@@ -2038,14 +2088,15 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
     cur = tr.ss
     let t = tr.ty
     if cur.types[t].kind == 10 {
-      if cur.cur_fn >= 0 {
-        let ret = cur.fns[cur.cur_fn].ret
+      if cur.st.cur_fn >= 0 {
+        let f = cur.prog.fns[cur.st.cur_fn]
+        let ret = f.ret
         if cur.types[ret].kind != 10 && cur.types[ret].kind != 0 {
           let rs = sm_type_str(cur.types, ret, 160)
           cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_010", node,
             "Result return type",
             "? propagates Err, so the enclosing function must return Result",
-            "[]", "", 0, "? used in " + cur.fns[cur.cur_fn].name +
+            "[]", "", 0, "? used in " + f.name +
               " which returns " + rs + ", not Result")
         } else {
           if cur.types[ret].kind == 10 &&
@@ -2056,7 +2107,7 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
             cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", node,
               w, "map the error type before propagating with ?", "[]",
               "", 0, "? propagates " + g + " but " +
-                cur.fns[cur.cur_fn].name + " returns Result<_, " + w +
+                f.name + " returns Result<_, " + w +
                 ">")
           }
         }
@@ -2159,10 +2210,7 @@ fn sm_check_block(caps: Caps, nodes: List<Node>, ss: SS,
   effects [io.write, sys]
   requires true
 {
-  let bid = ss.next_block
-  mut cur = sm_with_next_block(ss, bid + 1)
-  cur = sm_with_blocks(cur, list.push(cur.blocks, bid))
-  cur = sm_with_block_depth(cur, cur.block_depth + 1)
+  mut cur = sm_push_block(ss)
   let n = nodes[node]
   mut i = 0
   while i < n.kids.len {
@@ -2202,37 +2250,34 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
                            "initializer")
     }
     let curblock = sm_cur_block(cur)
-    mut i = 0
-    while i < cur.vars.len {
-      if cur.vars[i].block == curblock && cur.vars[i].name == n.text {
-        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008", node,
-          "unique name in this scope",
-          "rename one of them; shadowing is only allowed in a nested block",
-          "[]", "", 0,
-          "redeclaration of '" + n.text + "' in the same scope")
-      }
-      i = i + 1
+    mut dup_vi = sm_var_lookup(cur, n.text)
+    while dup_vi >= 0 && cur.sc.vars[dup_vi].block == curblock {
+      cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008", node,
+        "unique name in this scope",
+        "rename one of them; shadowing is only allowed in a nested block",
+        "[]", "", 0,
+        "redeclaration of '" + n.text + "' in the same scope")
+      dup_vi = cur.sc.var_prev[dup_vi]
     }
     mut varty = gr.ty
     if annot >= 0 { varty = annot }
     let vr = sm_var_push(cur, n.text, varty, ismut, curblock)
-    cur = sm_log(vr.ss, node, 1, vr.uid)
-    cur = sm_log(cur, node, 0, varty)
-    return cur
+    return sm_log2(vr.ss, node, 1, vr.uid, 0, varty)
   }
   if n.kind == 10 {
     mut cur = ss
     if n.kids.len == 0 {
-      if cur.cur_fn >= 0 {
+      if cur.st.cur_fn >= 0 {
         cur = sm_expect_type(caps, nodes, cur, node,
-                             cur.fns[cur.cur_fn].ret, 6, "return value")
+                             cur.prog.fns[cur.st.cur_fn].ret, 6,
+                             "return value")
       }
     } else {
       let gr = sm_check_expr(caps, nodes, cur, n.kids[0])
       cur = gr.ss
-      if cur.cur_fn >= 0 {
+      if cur.st.cur_fn >= 0 {
         cur = sm_expect_type(caps, nodes, cur, n.kids[0],
-                             cur.fns[cur.cur_fn].ret, gr.ty,
+                             cur.prog.fns[cur.st.cur_fn].ret, gr.ty,
                              "return value")
       }
     }
@@ -2240,26 +2285,22 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
   }
   if n.kind == 11 || n.kind == 12 {
     mut cur = ss
-    if cur.cur_fn >= 0 {
+    if cur.st.cur_fn >= 0 {
       cur = sm_with_contract_fns(cur,
-        list.push(cur.contract_fns, cur.cur_fn))
+        list.push(cur.st.contract_fns, cur.st.cur_fn))
     }
-    let saved_depth = cur.block_depth
-    if n.kind == 12 && cur.cur_fn >= 0 {
-      let bid = cur.next_block
-      cur = sm_with_next_block(cur, bid + 1)
-      cur = sm_with_blocks(cur, list.push(cur.blocks, bid))
-      cur = sm_with_block_depth(cur, cur.block_depth + 1)
-      let vr = sm_var_push(cur, "result", cur.fns[cur.cur_fn].ret, 0,
-                           bid)
+    let saved_depth = cur.sc.block_depth
+    if n.kind == 12 && cur.st.cur_fn >= 0 {
+      cur = sm_push_block(cur)
+      let vr = sm_var_push(cur, "result",
+                           cur.prog.fns[cur.st.cur_fn].ret, 0,
+                           sm_cur_block(cur))
       cur = sm_log(vr.ss, node, 2, vr.uid)
     }
-    cur = sm_with_in_contract(cur, 1)
-    cur = sm_with_diag_done(cur, 0)
+    cur = sm_with_in_contract_diag(cur, 1, 0)
     let tr = sm_check_expr(caps, nodes, cur, n.kids[0])
-    cur = tr.ss
-    cur = sm_with_in_contract(cur, 0)
-    if cur.block_depth > saved_depth { cur = sm_pop_block(cur) }
+    cur = sm_with_in_contract(tr.ss, 0)
+    if cur.sc.block_depth > saved_depth { cur = sm_pop_block(cur) }
     if cur.types[tr.ty].kind != 3 && cur.types[tr.ty].kind != 0 {
       mut clause = "ensure"
       if n.kind == 11 { clause = "require" }
@@ -2291,12 +2332,13 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
         "Bool", "while condition must be Bool; there is no truthiness",
         "[]", "", 0, "while condition is not Bool")
     }
+    let saved_loop = cur.st.loop_depth
     let inner = sm_check_block(caps, nodes,
-      sm_with_loop_depth(cur, cur.loop_depth + 1), n.kids[1])
-    return sm_with_loop_depth(inner, cur.loop_depth)
+      sm_with_loop_depth(cur, saved_loop + 1), n.kids[1])
+    return sm_with_loop_depth(inner, saved_loop)
   }
   if n.kind == 31 || n.kind == 32 {
-    if ss.loop_depth == 0 {
+    if ss.st.loop_depth == 0 {
       mut word = "break"
       if n.kind == 32 { word = "continue" }
       return sm_diag(caps, nodes, ss, "error", "E_SEMA_007", node,
@@ -2312,14 +2354,13 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
     mut cur = gr.ss
     if nodes[target].kind == 21 {
       let vi = sm_var_lookup(cur, nodes[target].text)
-      if vi >= 0 {
-        cur = sm_log(cur, target, 1, cur.vars[vi].uid)
-      }
       if vi < 0 {
         cur = sm_undefined(caps, nodes, cur, target,
                            nodes[target].text)
       } else {
-        if cur.vars[vi].is_mut == 0 {
+        let v = cur.sc.vars[vi]
+        cur = sm_log(cur, target, 1, v.uid)
+        if v.is_mut == 0 {
           cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_007",
             target, "mut variable",
             "declare with mut if it must change, or use a new let name",
@@ -2327,7 +2368,7 @@ fn sm_check_stmt(caps: Caps, nodes: List<Node>, ss: SS,
             "cannot assign to immutable '" + nodes[target].text + "'")
         }
         cur = sm_expect_type(caps, nodes, cur, n.kids[1],
-                             cur.vars[vi].ty, gr.ty, "assignment")
+                             v.ty, gr.ty, "assignment")
       }
     } else {
       let tr = sm_check_expr(caps, nodes, cur, target)
@@ -2357,13 +2398,13 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
 {
   let n = nodes[node]
   mut cur = ss
-  if cur.flags % 2 == 1 {
+  if cur.prog.flags % 2 == 1 {
     cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008", node,
       "one program block", "merge the program blocks", "[]", "", 0,
       "duplicate program block")
   }
-  if cur.flags % 2 == 0 {
-    cur = sm_with_flags(cur, cur.flags + 1)
+  if cur.prog.flags % 2 == 0 {
+    cur = sm_with_flags(cur, cur.prog.flags + 1)
   }
   mut i = 0
   while i < n.kids.len {
@@ -2395,13 +2436,13 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
           if ok {
             let parsed = cm_parse_strtoll(nodes[f.kids[0]].text)
             mut already = false
-            if f.text == "cpu_ms" && cur.budget_cpu >= 0 {
+            if f.text == "cpu_ms" && cur.prog.budget_cpu >= 0 {
               already = true
             }
-            if f.text == "mem_mb" && cur.budget_mem >= 0 {
+            if f.text == "mem_mb" && cur.prog.budget_mem >= 0 {
               already = true
             }
-            if f.text == "net_bytes" && cur.budget_net >= 0 {
+            if f.text == "net_bytes" && cur.prog.budget_net >= 0 {
               already = true
             }
             if parsed.b == 1 {
@@ -2433,8 +2474,8 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
       }
     }
     if sec.kind == 2 {
-      if cur.flags % 4 < 2 {
-        cur = sm_with_flags(cur, cur.flags + 2)
+      if cur.prog.flags % 4 < 2 {
+        cur = sm_with_flags(cur, cur.prog.flags + 2)
       }
       mut j = 0
       while j < sec.kids.len {
@@ -2526,9 +2567,16 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
              v.kids.len > 2 && nodes[v.kids[2]].kind == 19 {
             scope = scope + "\n" + nodes[v.kids[2]].text
           }
-          cur = sm_with_capstab(cur, list.push(cur.capstab,
-            CapI { name: f.text, ty: ty, effect: eff, kind: kind,
-                   scope: scope }))
+          let pg = cur.prog
+          let ci = pg.capstab.len
+          cur = sm_with_prog(cur, SProg { fns: pg.fns, fn_map: pg.fn_map,
+            structs: pg.structs, struct_map: pg.struct_map,
+            capstab: list.push(pg.capstab,
+              CapI { name: f.text, ty: ty, effect: eff, kind: kind,
+                     scope: scope }),
+            cap_map: map.put_in_place(pg.cap_map, f.text, ci),
+            budget_cpu: pg.budget_cpu, budget_mem: pg.budget_mem,
+            budget_net: pg.budget_net, flags: pg.flags })
         }
         j = j + 1
       }
@@ -2573,11 +2621,16 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
   effects [io.write, sys]
   requires true
 {
-  mut cur = SS { types: sm_initial_types(), fns: [], structs: [],
-    capstab: [], vars: [], blocks: [], block_depth: 0, next_block: 1,
-    errors: 0, next_uid: 1, cur_fn: -1, in_contract: 0, diag_done: 0,
-    log: [], log_vals: [], budget_cpu: -1, budget_mem: -1,
-    budget_net: -1, flags: 0, contract_fns: [], loop_depth: 0 }
+  let init_prog = SProg { fns: [], fn_map: map.empty(), structs: [],
+    struct_map: map.empty(), capstab: [], cap_map: map.empty(),
+    budget_cpu: -1, budget_mem: -1, budget_net: -1, flags: 0 }
+  let init_st = SState { errors: 0, cur_fn: -1, in_contract: 0,
+    diag_done: 0, contract_fns: [], loop_depth: 0 }
+  let init_sc = SScope { vars: [], var_prev: [], undo_stack: [],
+    var_map: map.empty(), blocks: [], block_bases: [],
+    block_depth: 0, next_block: 1, next_uid: 1 }
+  mut cur = SS { prog: init_prog, st: init_st, sc: init_sc,
+    types: sm_initial_types(), log: [], log_vals: [] }
   let rootnode = nodes[root]
   // pass 0: program + struct names
   mut i = 0
@@ -2589,7 +2642,7 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     if n.kind == 4 {
       let prev = sm_find_struct(cur, n.text)
       if prev >= 0 {
-        let pnode = nodes[cur.structs[prev].node]
+        let pnode = nodes[cur.prog.structs[prev].node]
         cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008",
           rootnode.kids[i], "unique struct name",
           "rename one of them; module names are flat across files",
@@ -2603,9 +2656,16 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
           fnames = list.push(fnames, nodes[n.kids[j]].text)
           j = j + 1
         }
-        cur = sm_with_structs(cur, list.push(cur.structs,
-          StructI { name: n.text, node: rootnode.kids[i],
-                    fnames: fnames, ftypes: [] }))
+        let pg = cur.prog
+        let si = pg.structs.len
+        cur = sm_with_prog(cur, SProg { fns: pg.fns, fn_map: pg.fn_map,
+          structs: list.push(pg.structs,
+            StructI { name: n.text, node: rootnode.kids[i],
+                      fnames: fnames, ftypes: [] }),
+          struct_map: map.put_in_place(pg.struct_map, n.text, si),
+          capstab: pg.capstab, cap_map: pg.cap_map,
+          budget_cpu: pg.budget_cpu, budget_mem: pg.budget_mem,
+          budget_net: pg.budget_net, flags: pg.flags })
       }
     }
     i = i + 1
@@ -2613,8 +2673,8 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
   // struct field types
   mut rebuilt: List<StructI> = []
   i = 0
-  while i < cur.structs.len {
-    let s = cur.structs[i]
+  while i < cur.prog.structs.len {
+    let s = cur.prog.structs[i]
     let snode = nodes[s.node]
     mut ftypes: List<Int> = []
     mut j = 0
@@ -2648,7 +2708,7 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     if n.kind == 3 {
       let prev = sm_find_fn(cur, n.text)
       if prev >= 0 {
-        let pnode = nodes[cur.fns[prev].node]
+        let pnode = nodes[cur.prog.fns[prev].node]
         cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008",
           rootnode.kids[i], "unique function name",
           "rename one of them; there is no overloading and module names are flat across files",
@@ -2765,26 +2825,36 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
             "pure means no effects; remove it or the others", "[]",
             "", 0, n.text + " declares pure together with other effects")
         }
-        cur = sm_with_fns(cur, list.push(cur.fns,
-          FnI { name: n.text, node: rootnode.kids[i], pnames: pnames,
-                ptypes: ptypes, ret: ret, effs: effs,
-                limits: limits, has_contract: has_contract }))
+        let pg = cur.prog
+        let fi = pg.fns.len
+        cur = sm_with_prog(cur, SProg {
+          fns: list.push(pg.fns,
+            FnI { name: n.text, node: rootnode.kids[i], pnames: pnames,
+                  ptypes: ptypes, ret: ret, effs: effs,
+                  limits: limits, has_contract: has_contract }),
+          fn_map: map.put_in_place(pg.fn_map, n.text, fi),
+          structs: pg.structs, struct_map: pg.struct_map,
+          capstab: pg.capstab, cap_map: pg.cap_map,
+          budget_cpu: pg.budget_cpu, budget_mem: pg.budget_mem,
+          budget_net: pg.budget_net, flags: pg.flags })
       }
     }
     i = i + 1
   }
   // pass 2: bodies
   i = 0
-  while i < cur.fns.len {
-    let f = cur.fns[i]
-    cur = sm_with_cur_fn(cur, i)
-    cur = sm_with_vars(cur, [])
-    cur = sm_with_blocks(cur, [])
-    cur = sm_with_block_depth(cur, 0)
-    let bid = cur.next_block
-    cur = sm_with_next_block(cur, bid + 1)
-    cur = sm_with_blocks(cur, list.push(cur.blocks, bid))
-    cur = sm_with_block_depth(cur, 1)
+  while i < cur.prog.fns.len {
+    let f = cur.prog.fns[i]
+    let st = cur.st
+    let bid = cur.sc.next_block
+    let nst = SState { errors: st.errors, cur_fn: i,
+      in_contract: st.in_contract, diag_done: st.diag_done,
+      contract_fns: st.contract_fns, loop_depth: st.loop_depth }
+    let nsc = SScope { vars: [], var_prev: [], undo_stack: [],
+      var_map: map.empty(), blocks: [bid], block_bases: [0],
+      block_depth: 1, next_block: bid + 1, next_uid: cur.sc.next_uid }
+    cur = SS { prog: cur.prog, st: nst, sc: nsc, types: cur.types,
+      log: cur.log, log_vals: cur.log_vals }
     mut param_nodes: List<Int> = []
     let fnnode = nodes[f.node]
     mut j = 0
@@ -2805,21 +2875,17 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     while j < fnnode.kids.len {
       let k = nodes[fnnode.kids[j]]
       if k.kind == 11 || k.kind == 12 {
-        let saved_depth = cur.block_depth
+        let saved_depth = cur.sc.block_depth
         if k.kind == 12 {
-          let bid2 = cur.next_block
-          cur = sm_with_next_block(cur, bid2 + 1)
-          cur = sm_with_blocks(cur, list.push(cur.blocks, bid2))
-          cur = sm_with_block_depth(cur, cur.block_depth + 1)
-          let vr = sm_var_push(cur, "result", f.ret, 0, bid2)
+          cur = sm_push_block(cur)
+          let vr = sm_var_push(cur, "result", f.ret, 0,
+                               sm_cur_block(cur))
           cur = sm_log(vr.ss, fnnode.kids[j], 2, vr.uid)
         }
-        cur = sm_with_in_contract(cur, 1)
-        cur = sm_with_diag_done(cur, 0)
+        cur = sm_with_in_contract_diag(cur, 1, 0)
         let tr = sm_check_expr(caps, nodes, cur, k.kids[0])
-        cur = tr.ss
-        cur = sm_with_in_contract(cur, 0)
-        if cur.block_depth > saved_depth { cur = sm_pop_block(cur) }
+        cur = sm_with_in_contract(tr.ss, 0)
+        if cur.sc.block_depth > saved_depth { cur = sm_pop_block(cur) }
         if cur.types[tr.ty].kind != 3 && cur.types[tr.ty].kind != 0 {
           cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_011",
             fnnode.kids[j], "Bool",
@@ -2854,7 +2920,7 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
       j = j + 1
     }
     if has_real_effect && f.has_contract == 0 &&
-       !cm_contains_int(cur.contract_fns, i) {
+       !cm_contains_int(cur.st.contract_fns, i) {
       cur = sm_diag(caps, nodes, cur, "warning", "W_LINT_001", f.node,
         "requires/ensures contract",
         "effectful functions should state a contract in the signature zone",
@@ -2896,10 +2962,10 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     aux_of = list.push(aux_of, auxv)
     i = i + 1
   }
-  let ctx = Ctx { nodes: nodes, types: cur.types, fns: cur.fns,
-    structs: cur.structs, capstab: cur.capstab, ty_of: ty_of,
-    uid_of: uid_of, aux_of: aux_of, budget_cpu: cur.budget_cpu,
-    budget_mem: cur.budget_mem, budget_net: cur.budget_net,
+  let ctx = Ctx { nodes: nodes, types: cur.types, fns: cur.prog.fns,
+    structs: cur.prog.structs, capstab: cur.prog.capstab, ty_of: ty_of,
+    uid_of: uid_of, aux_of: aux_of, budget_cpu: cur.prog.budget_cpu,
+    budget_mem: cur.prog.budget_mem, budget_net: cur.prog.budget_net,
     root: root }
-  return SR { ctx: ctx, errors: cur.errors }
+  return SR { ctx: ctx, errors: cur.st.errors }
 }

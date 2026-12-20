@@ -27,8 +27,7 @@ program mouc {
   }
 }
 
-struct ModF { canon: Str, display: Str, state: Int }
-struct LS { nodes: List<Node>, merged: List<Int>, files: List<ModF>,
+struct LS { nodes: List<Node>, merged: List<Int>, files: Map<Str, Int>,
             stack: List<Str>, depth: Int, main_dir_norm: Str,
             main_dir_canon: Str, main_display: Str, cur_file: Str }
 struct LP { nodes: List<Node>, root: Int, main_display: Str,
@@ -108,14 +107,9 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
   requires true
 {
   // already loaded (diamond) or on the load stack (cycle)?
-  mut found = -1
-  mut i = ls.files.len - 1
-  while i >= 0 {
-    if ls.files[i].canon == canon && found < 0 { found = i }
-    i = i - 1
-  }
-  if found >= 0 {
-    if ls.files[found].state == 2 { return ok(ls) }
+  let found = option.or(ls.files.get(canon), 0)
+  if found > 0 {
+    if found == 2 { return ok(ls) }
     mut chain = ""
     mut j = ls.stack.len - ls.depth
     while j < ls.stack.len {
@@ -137,8 +131,7 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
              "import cycle: " + chain)
   }
   mut cur = LS { nodes: ls.nodes, merged: ls.merged,
-    files: list.push(ls.files,
-      ModF { canon: canon, display: display, state: 1 }),
+    files: map.put(ls.files, canon, 1),
     stack: list.push(ls.stack, display), depth: ls.depth + 1,
     main_dir_norm: ls.main_dir_norm, main_dir_canon: ls.main_dir_canon,
     main_display: ls.main_display, cur_file: display }
@@ -221,8 +214,7 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
     r = r + 1
   }
   cur = LS { nodes: cur.nodes, merged: cur.merged,
-    files: list.push(cur.files,
-      ModF { canon: canon, display: display, state: 2 }),
+    files: map.put(cur.files, canon, 2),
     stack: cur.stack, depth: cur.depth - 1,
     main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
     main_display: cur.main_display, cur_file: cur.cur_file }
@@ -247,7 +239,7 @@ fn mn_load_program(caps: Caps, srcpath: Str) -> Result<LP, Err>
     let probe = mn_read_source(caps, main_display, main_display)?
     if probe.len >= 0 { canon = mn_abs(caps, main_display)? }
   }
-  let ls = LS { nodes: [], merged: [], files: [], stack: [], depth: 0,
+  let ls = LS { nodes: [], merged: [], files: map.empty(), stack: [], depth: 0,
     main_dir_norm: main_dir_norm, main_dir_canon: main_dir_canon,
     main_display: main_display, cur_file: main_display }
   let loaded = mn_load_module(caps, ls, main_display, canon, 1, -1)?
@@ -262,24 +254,30 @@ fn mn_load_program(caps: Caps, srcpath: Str) -> Result<LP, Err>
 fn mn_stem(srcpath: Str) -> Str {
   mut stem = cm_trunc(cm_basename(srcpath), 255)
   mut dot = -1
-  mut i = 0
-  while i < stem.len {
+  mut i = stem.len - 1
+  while i >= 0 && dot < 0 {
     if str.byte_at(stem, i) == 46 { dot = i }
-    i = i + 1
+    i = i - 1
   }
   if dot >= 0 { stem = str.slice(stem, 0, dot) }
-  mut out = ""
+  let n = stem.len
+  mut start = 0
+  mut chunks: List<Str> = []
+  mut dirty = false
   i = 0
-  while i < stem.len {
+  while i < n {
     let c = str.byte_at(stem, i)
-    if cm_is_alnum(c) || c == 95 || c == 45 {
-      out = out + str.slice(stem, i, i + 1)
-    } else {
-      out = out + "_"
+    if !(cm_is_alnum(c) || c == 95 || c == 45) {
+      dirty = true
+      if i > start { chunks = list.push(chunks, str.slice(stem, start, i)) }
+      chunks = list.push(chunks, "_")
+      start = i + 1
     }
     i = i + 1
   }
-  return out
+  if !dirty { return stem }
+  if start < n { chunks = list.push(chunks, str.slice(stem, start, n)) }
+  return cm_join(chunks)
 }
 
 fn mn_forward(caps: Caps, pr: ProcResult) effects [io.write]
@@ -328,7 +326,6 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
     gen = cg_codegen(caps, ctx, srcpath, cur_file)
   }
   let mk = caps.out_dir.mkdir("build")
-  if result.is_ok(mk) { gen = gen }
   let wr = caps.out_dir.write(genpath, gen)
   if !result.is_ok(wr) {
     dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0,
@@ -344,7 +341,7 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
                "prebuilt runtime object not found (looked for runtime/mou_rt.o)")
     }
     let run = caps.cc.run(["-std=gnu11", "-Wall", "-Wextra", "-O2",
-      "-ffunction-sections", "-fdata-sections",
+      "-fwrapv", "-ffunction-sections", "-fdata-sections",
       "-I" + rt_dir, genpath, rt_dir + "/mou_rt.o",
       "-Wl,--gc-sections", "-s", "-lm", "-o", outpath])
     if !result.is_ok(run) {
