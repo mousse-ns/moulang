@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Bench task A: SSD / NAND price report (M7 comparison vs task.mou).
+"""Bench task A (scenario: fetch a price table, write a report).
 
 Same input, same output as task.mou. Run from the repo root:
-  python3 bench/tasks/ssd/task.py offline      parse bench/tasks/ssd/input.html
-  python3 bench/tasks/ssd/task.py local 18765  fetch http://127.0.0.1:18765/input.html
-  python3 bench/tasks/ssd/task.py live         fetch TrendForce (optional, online)
-Writes bench/work/ssd/report.md and prints the same text to stdout.
+  python3 bench/tasks/fetch_report/task.py offline
+  python3 bench/tasks/fetch_report/task.py local 18765
+Input is a synthetic fixture; no real site is involved.
+Writes bench/work/fetch_report/report.md and prints it to stdout.
 Idiomatic Python: re for cell extraction, Decimal-free integer cents
 via string split (same rounding rule as the Moulang side).
 """
@@ -57,40 +57,35 @@ def fetch_page(url):
 
 def build_report(body, mode):
     rows = []
-    for label in ("1TB-mSATA/M.2 TLC PCIe-Value Grade",
-                  "512GB-mSATA/M.2 TLC PCIe-Value Grade",
-                  "256GB-mSATA/M.2 TLC PCIe-Value Grade"):
+    for label in ("Widget Large", "Widget Medium", "Widget Small"):
         high, low, avg = cells_after(body, label, 3)
         rows.append(row_line(label, high, low, avg))
-    wafers = [cells_after(body, label, 5)[4]
-              for label in ("512Gb TLC", "256Gb TLC", "128Gb TLC")]
-    report = "# SSD / NAND 行情（TrendForce）\n\n"
-    report += ("来源：https://www.trendforce.com/price/flash/flash_spot"
+    series = [cells_after(body, label, 5)[4]
+              for label in ("Series X", "Series Y", "Series Z")]
+    report = "# 价格表报告\n\n"
+    report += ("来源：合成 fixture 页面"
                f"（{mode}）\n\n")
-    report += "## PC-Client OEM SSD 合约价（USD）\n\n"
+    report += "## 合约价（USD）\n\n"
     report += "| 规格 | High | Low | Average |\n|---|---|---|---|\n"
     report += "".join(rows)
-    report += "\n## NAND Wafer 现货 Session Average（USD）\n\n"
-    for label, cents in zip(("512Gb TLC", "256Gb TLC", "128Gb TLC"), wafers):
+    report += "\n## 现货均价（USD）\n\n"
+    for label, cents in zip(("Series X", "Series Y", "Series Z"), series):
         report += f"- {label}: {format_cents(cents)}\n"
     return report
 
 
 def main(argv):
     # BENCH_DIAG_POINT
-    mode = "offline snapshot bench/tasks/ssd/input.html"
-    if argv and argv[0] == "live":
-        body = fetch_page("https://www.trendforce.com/price/flash/flash_spot")
-        mode = "live fetch"
-    elif argv and argv[0] == "local":
+    mode = "offline snapshot bench/tasks/fetch_report/input.html"
+    if argv and argv[0] == "local":
         port = argv[1] if len(argv) > 1 else "18765"
         url = "http://127.0.0.1:" + port + "/input.html"
         body = fetch_page(url)
         mode = "local fetch " + url
     else:
-        body = Path("bench/tasks/ssd/input.html").read_text(encoding="utf-8")
+        body = Path("bench/tasks/fetch_report/input.html").read_text(encoding="utf-8")
     report = build_report(body, mode)
-    out = Path("bench/work/ssd/report.md")
+    out = Path("bench/work/fetch_report/report.md")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report, encoding="utf-8")
     sys.stdout.write(report)

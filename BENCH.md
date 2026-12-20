@@ -1,5 +1,7 @@
 # M7 实战对比 + 赛马实测（2026-12-20）
 
+
+> 注（2026-12-20）：任务 A 已通解化为场景任务 fetch_report（合成 fixture、无具体网站/商品）。下文 M7–M9 数字为通解化前的历史口径，任务结构（抓取→解析三行价格+三行均价→写报告）不变；2026-12-20 通解化后 `--quick` 复跑（3 轮）：抓取报告离线 mou 1.4ms / py 80.9ms、本地抓取 10.2ms / 117.2ms，与历史口径一致；三任务等价断言全过。
 定位验收：Moulang 说要替代 agent 日常的 Python 胶水脚本。M7 拿三个真实
 任务同输入同输出各写一遍，再同机赛马。结论先说：**权限面、诊断、
 启动与小任务上 Moulang 赢得干净；文本批处理与聚合的运行性能输得
@@ -22,16 +24,14 @@ make test                     # 语言本身回归（M7 不改编译器/运行�
   子进程 `wait4` 的 `ru_maxrss`，经 `bench/measure.c` 小 helper 测
   （本机无 `/usr/bin/time`；从 Python 直接测会把每个子进程的 RSS
   地板抬到 runner 自身的 ~17 MiB）。编译类 RSS 只算直接子进程
-  （mouc 本体），它拉起的 as/ld/cc 子进程不计入；SSD 抓取的 curl
+  （mouc 本体），它拉起的 as/ld/cc 子进程不计入；抓取任务的 curl
   子进程同理不计入。
 - 页缓存是热的（构建与等价验证先跑过）：「启动」数是热缓存进程
-  启动，不是冷缓存。SSD live 抓取不进赛马（网络不可复现），用本地
-  HTTP 服务（127.0.0.1:18765 托管同一快照）测端到端；live 模式两边
-  都有，手动可选。
+  启动，不是冷缓存。真实网络抓取不进赛马（不可复现），用本地
+  HTTP 服务（127.0.0.1:18765 托管同一 fixture）测端到端。
 - 输入全部确定性生成（`bench/gen_inputs.py`，固定种子）：日志
   20 文件 × 2000 行 = 40000 行；API 拼装 200 用户 / 3000 订单
-  JSONL；SSD 用真实 TrendForce 页面快照 `bench/tasks/ssd/input.html`
-  （与 apps/ssd_snapshot.html 同一份）。三任务两边 stdout 与报告
+  JSONL；抓取报告用合成 fixture 页面 `bench/tasks/fetch_report/input.html`（2026-12-20 通解化；此前为真实页面快照，M7–M9 数字为历史口径，解析结构相同）。三任务两边 stdout 与报告
   文件逐字节一致才进入计时（脚本断言），kernel 四方输出一致。
 
 ## 三任务总览
@@ -40,20 +40,20 @@ make test                     # 语言本身回归（M7 不改编译器/运行�
 
 | 任务 | Moulang | Python | 行数比 | 运行中位 mou / py | 谁赢 |
 |---|---|---|---|---|---|
-| A SSD 行情报告 bench/tasks/ssd/ | 190（164） | 101（81） | 1.9× | 18.1ms / 84.0ms（离线）；27.4 / 117.0ms（本地抓取） | 速度 mou，代码量 py |
+| A 抓取报告 bench/tasks/fetch_report/ | 190（164） | 101（81） | 1.9× | 18.1ms / 84.0ms（离线）；27.4 / 117.0ms（本地抓取） | 速度 mou，代码量 py |
 | B 日志批处理 bench/tasks/logstats/ | 142（122） | 55（47） | 2.6× | 4341.5ms / 64.3ms | py 全面（68×） |
 | C API 数据拼装 bench/tasks/api_merge/ | 170（148） | 69（60） | 2.5× | 296.1ms / 53.2ms | py（5.6×），且 mou 规模悬崖 |
 
-### A. SSD 行情抓取写报告
+### A. 抓取报告（抓价格表写报告）
 
-同输入（快照 / 本地 HTTP / live 三模式）、同输出（report.md + stdout）。
-Moulang 版由 apps/ssd_watch + ssd_parse 内联而成单文件——import 不能
+同输入（离线 fixture / 本地 HTTP 两模式）、同输出（report.md + stdout）。
+Moulang 版为单文件（历史版本由多文件程序内联而成）——import 不能
 越出主文件目录树，bench 契约又是一边一文件，这本身就是一条摩擦：
 **共享代码只能复制或同目录 import**，没有库路径概念。
 
 权限面：Moulang 在 program 块一处声明全部权限，审计只看这 8 行——
-net 只许 www.trendforce.com 与 127.0.0.1 两个 host、读只许
-bench/tasks/ssd 目录、写只许 bench/work/ssd 目录、stdout、args；
+net 只许 127.0.0.1 一个 host（通解化后无 live 站点）、读只许
+bench/tasks/fetch_report 目录、写只许 bench/work/fetch_report 目录、stdout、args；
 budget cpu 10s / mem 64MiB / net 1MiB，fetch 另有 `net @limit=3`。
 Python 版没有任何声明：进程能读任意文件、连任意 host、起子进程，
 权限面 = 运行用户的全部权限，审代码要通读全文找 open/urlopen/
@@ -120,7 +120,7 @@ traceback（下引末行，全文在 results.json）。
 
 | 注入 | Moulang | Python |
 |---|---|---|
-| SSD 改抓 127.0.0.2（未声明 host） | 退出 1，请求未发出：`{"code":"E_CAP_001",...,"message":"host not in capability scope '127.0.0.1'",...}` | 真的发起了连接，运行时失败：`http.client.RemoteDisconnected: Remote end closed connection without response`（无任何策略概念） |
+| 抓取报告 改抓 127.0.0.2（未声明 host） | 退出 1，请求未发出：`{"code":"E_CAP_001",...,"message":"host not in capability scope '127.0.0.1'",...}` | 真的发起了连接，运行时失败：`http.client.RemoteDisconnected: Remote end closed connection without response`（无任何策略概念） |
 | 日志改读 `../secret.txt` | 退出 1，未开文件：`E_CAP_001 "path escapes the io.read_dir directory scope"` | **退出 0，静默读成功**，报告里出现 `- SECRET: 60` |
 | API 改读 `../secret.txt` 当 users | 退出 1，同上 E_CAP_001 | **退出 0，静默读成功**，users: 1（SECRET 用户），排名全是 `?` |
 
@@ -131,7 +131,7 @@ traceback（下引末行，全文在 results.json）。
 
 Moulang 三任务均在**编译期**拦截，带文件/行/列/期望类型/修复
 提示，程序根本不运行，例如：
-`{"code":"E_SEMA_002","file":"bench/work/diag/ssd_type/task.mou","line":164,"col":3,"message":"initializer: expected Int, found Str","expected":"Int","fix_hint":"convert explicitly; Moulang has no implicit conversions (e.g. number to Str via .str)",...}`
+`{"code":"E_SEMA_002","file":"bench/work/diag/fetch_report_type/task.mou","line":164,"col":3,"message":"initializer: expected Int, found Str","expected":"Int","fix_hint":"convert explicitly; Moulang has no implicit conversions (e.g. number to Str via .str)",...}`
 
 Python 三任务均在**运行期**抛 traceback，定位其实不差
 （文件/行/插入符）：`TypeError: unsupported operand type(s) for +: 'int' and 'str'`。
@@ -142,7 +142,7 @@ Python 三任务均在**运行期**抛 traceback，定位其实不差
 
 ### 超预算 / 超限
 
-Moulang 缩小声明即强制：SSD `net_bytes: 10` 抓取返回
+Moulang 缩小声明即强制：抓取报告 `net_bytes: 10` 抓取返回
 `E_BUDGET "net budget exceeded: net_bytes limit 10, used 4096"`
 退出 1；日志/API `cpu_ms: 1` 结构化 panic
 `E_BUDGET "cpu budget exceeded: cpu_ms limit 1, used 2"` 退出 3。
@@ -175,10 +175,10 @@ line/col 为 0、`fix_hint` 为空——agent 只知道「越界了」，
 
 | 项目 | 中位 | min–max | 峰值 RSS |
 |---|---|---|---|
-| SSD 离线 mou(asm) | 18.1ms | 17.6–27.9ms | 1.8MiB |
-| SSD 离线 py | 84.0ms | 80.8–90.0ms | 19.4MiB |
-| SSD 本地抓取 mou(asm) | 27.4ms | 26.8–28.5ms | 10.6MiB* |
-| SSD 本地抓取 py | 117.0ms | 114.7–121.8ms | 21.5MiB |
+| 抓取报告 离线 mou(asm) | 18.1ms | 17.6–27.9ms | 1.8MiB |
+| 抓取报告 离线 py | 84.0ms | 80.8–90.0ms | 19.4MiB |
+| 抓取报告 本地抓取 mou(asm) | 27.4ms | 26.8–28.5ms | 10.6MiB* |
+| 抓取报告 本地抓取 py | 117.0ms | 114.7–121.8ms | 21.5MiB |
 | 日志 40k 行 mou(asm) | 4341.5ms | 4279.0–4458.6ms | 44.2MiB |
 | 日志 40k 行 mou(C 后端) | 4339.4ms | 4273.2–4352.6ms | 41.6MiB |
 | 日志 40k 行 py | 64.3ms | 59.0–68.5ms | 12.1MiB |
@@ -239,7 +239,7 @@ Map 线性拷贝的代价在它身上放大到极致。自举证明了表达力�
 
 | 产物 | 字节 |
 |---|---|
-| SSD task_mou (asm) / (C 后端) | 94,448 / 94,864 |
+| 抓取报告 task_mou (asm) / (C 后端) | 94,448 / 94,864 |
 | 日志 task_mou (asm) / 等价 C | 85,944 / 16,648 |
 | API task_mou (asm) | 90,136 |
 | kernel_mou (asm) / (C 后端) / C | 77,600 / 82,160 / 16,016 |
@@ -260,7 +260,7 @@ Map 线性拷贝的代价在它身上放大到极致。自举证明了表达力�
    检查，带传播链与候选名。
 2. 诊断时机：类型错编译期全程序拦截 + JSON 稳定错误码 + fix_hint；
    预算是声明式强制，Python 无等价物、默认无保护。
-3. 启动与小任务：1.1ms 启动（Python 24 倍），SSD 这类抓取写报告
+3. 启动与小任务：1.1ms 启动（Python 24 倍），抓取报告 这类抓取写报告
    的典型 agent 任务端到端快 4 倍多，RSS 小一个数量级，单二进制
    部署。
 
@@ -290,7 +290,7 @@ M9 同任务同脚本原样复测，目标值写在 DESIGN.md M7 节。
 
 bench 三任务已用 M8 新标准库重写（功能等价、同输入同输出，
 等价断言全过；diag/mod patch 已同步 bench/diag.py）。
-M8 版行数（wc -l）：SSD mou 162 vs py 101（1.60×，M7 190/101）；
+M8 版行数（wc -l）：抓取报告 mou 162 vs py 101（1.60×，M7 190/101）；
 日志 98 vs 55（1.78×，M7 142/55）；API 123 vs 69（1.78×，
 M7 170/69）；kernel 32 vs 19。
 
@@ -301,12 +301,12 @@ M7 170/69）；kernel 32 vs 19。
 | kernel C 后端 | 1710.3ms | 22.3ms | — | ≤100ms ✓ |
 | API 常规 | 296.1ms | 18.6ms | 55.9ms | — |
 | API 10× | 撞预算失败 | 143–234ms/83.9MiB 完成 | 134ms | ≤500ms/128MiB ✓ |
-| SSD 离线/本地 | 18.1/27.4ms | 1.4/10.9ms | 84.3/123.6ms | — |
+| 抓取报告 离线/本地 | 18.1/27.4ms | 1.4/10.9ms | 84.3/123.6ms | — |
 | mouc C 后端编 logstats | 1543.4ms | 237.5ms | — | ≤400ms ✓ |
 | mouc 编自身 | 10941.1ms/1338.9MiB | ~1.5s/387.6MiB | cc 版 2967.9ms | ≤5.8s ✓ / RSS ≤256MiB ✗ |
 | 任务二进制 | 78–94KB | 27–60KB | — | ≤64KB ✓ |
 | mouc 体积 | 1,025,800B | 985,288B | — | ≤768KB ✗ |
-| 改需求 diff 比 | — | SSD 1.25×/API 1.38×/日志 2.75× | — | ≤1.5×（日志 ✗） |
+| 改需求 diff 比 | — | 抓取报告 1.25×/API 1.38×/日志 2.75× | — | ≤1.5×（日志 ✗） |
 
 运行时诊断注入（M8）：unauthorized 三例均带 file/line/col、
 尝试值+scope、非空 fix_hint。DNS rebinding：localhost scope
@@ -317,7 +317,7 @@ M7 170/69）；kernel 32 vs 19。
 
 同一套任务、同一输入、同一脚本原样重跑：`sh bench/run_bench.sh`
 （非 --quick，7 轮新鲜进程取中位，含自举编译赛马；等价断言
-三任务 stdout+报告逐字节一致、kernel 四方一致、SSD 本地抓取
+三任务 stdout+报告逐字节一致、kernel 四方一致、抓取报告 本地抓取
 一致，全部通过后才计时）。原始数据 `bench/results/results.json`
 （gitignore，不入仓；本节数字均出自该文件，补充探针单独标注）。
 脚本口径未改、未修 bug（本轮未发现脚本 bug）；任务代码即 M8
@@ -326,7 +326,7 @@ M7 170/69）；kernel 32 vs 19。
 环境与 M7 同机同口径：AMD EPYC 9D25（4 vCPU 可见），Linux
 7.0.0-58-generic x86_64，Python 3.12.3，cc 13.3.0（-O2），
 GNU as 2.42；页缓存热；RSS 为 `wait4` ru_maxrss（measure.c
-helper），编译类只算直接子进程，SSD 抓取 curl 子进程不计。
+helper），编译类只算直接子进程，抓取报告 抓取 curl 子进程不计。
 与 M7 的唯一环境差异：无（同一 VM、同一版本组合）。M8 列为
 --quick 3 轮中位（自举编译赛马被跳过，标 —），只作中间参照，
 判定以 M9 全量为准。
@@ -343,8 +343,8 @@ helper），编译类只算直接子进程，SSD 抓取 curl 子进程不计。
 
 | 任务 | 行数 mou（py） | 行数比 | 运行 mou M7→M8→M9 | M9 py | RSS mou M7→M9 / M9 py |
 |---|---|---|---|---|---|
-| A SSD 离线 | 190→162（101） | 1.88×→**1.60×**（142/81） | 18.1→1.4→**1.3** | 82.1 | 1.8→1.8 / 19.4 |
-| A SSD 本地抓取 | 同上 | 同上 | 27.4→10.9→**10.2** | 113.7 | 10.6→10.7* / 21.5 |
+| A 抓取报告 离线 | 190→162（101） | 1.88×→**1.60×**（142/81） | 18.1→1.4→**1.3** | 82.1 | 1.8→1.8 / 19.4 |
+| A 抓取报告 本地抓取 | 同上 | 同上 | 27.4→10.9→**10.2** | 113.7 | 10.6→10.7* / 21.5 |
 | B 日志 40k 行 | 142→98（55） | 2.58×→**1.78×**（88/47） | 4341.5→48.2→**47.2** | 58.4 | 44.2→33.7 / 12.1 |
 | B 日志 C 后端 | 同上 | 同上 | 4339.4→43.5→**37.5** | —（等价 C 5.9） | 41.6→31.4 / C 1.7 |
 | C API 拼装 | 170→123（69） | 2.46×→**1.78×**（110/60） | 296.1→18.6→**13.4** | 51.4 | 68.0→9.0 / 12.3 |
@@ -368,7 +368,7 @@ helper），编译类只算直接子进程，SSD 抓取 curl 子进程不计。
   非 bench 脚本口径）：mou **161ms / RSS 81.9MiB**，py
   134ms / 17.1MiB。mou 墙钟双峰（135–267ms，arena 大块
   分配/页故障抖动），中位仍慢 py 1.2 倍、RSS 4.8 倍。
-- SSD 离线 1.3ms 快 py 63 倍、本地抓取端到端 10.2ms 快
+- 抓取报告 离线 1.3ms 快 py 63 倍、本地抓取端到端 10.2ms 快
   py 11 倍（M7 为 4.3–4.6 倍）；启动 1.1ms 与 C 同级、
   快 py 23 倍，与 M7 一致（本来就赢，未回退）。
 - kernel asm 2354.5→30.9ms（76 倍），快 py 13.7 倍，慢 C
@@ -378,7 +378,7 @@ helper），编译类只算直接子进程，SSD 抓取 curl 子进程不计。
   约 5% 以内，摊销语义没有吃掉性能。
 - 代码量三任务 1.60/1.78/1.78×，全部 ≤1.8× 目标内，但
   仍是实打实的 1.6–1.8 倍（agent token 与人审成本照此涨）；
-  SSD 任务仍是单文件内联解析代码（bench 一边一文件契约 +
+  抓取报告 任务仍是单文件内联解析代码（bench 一边一文件契约 +
   import 不越主文件目录树），无库路径的摩擦 M9 未变。
 
 ### 编译耗时与二进制体积
@@ -389,7 +389,7 @@ helper），编译类只算直接子进程，SSD 抓取 curl 子进程不计。
 | mouc C 后端编 logstats（含 cc） | 1543.4ms / 48.7MiB | 237.5 / 29.4 | **233.3ms / 29.4MiB** | 目标 ≤400ms ✓ |
 | mouc asm 编 kernel | 142.1ms / 8.5MiB | 132.1 / 9.1 | **130.4ms / 8.9MiB** | cc 编 kernel.c 66.3ms / 24.1MiB |
 | mouc 编自身（selfhost，6801 行口径） | 10941.1ms / 1338.9MiB | —（quick 跳过；探针约 1.5s） | **1633.8ms / 378.5MiB** | cc 编 bootstrap/main.c 2905.3ms / 79.1MiB |
-| 任务二进制 asm（SSD/日志/API/kernel） | 94,448/85,944/90,136/77,600B | 59,584/47,168/59,448/26,600B | **同 M8** | 等价 C 16,648/16,016B |
+| 任务二进制 asm（抓取报告/日志/API/kernel） | 94,448/85,944/90,136/77,600B | 59,584/47,168/59,448/26,600B | **同 M8** | 等价 C 16,648/16,016B |
 | mouc 本体 | 1,025,800B | 985,288B | **985,288B（962KiB）** | bootstrap C 版 153,048B；python3 8,020,928B |
 
 读数：中等程序 mouc asm 编译 140.6ms，慢 cc 1.27 倍
@@ -402,7 +402,7 @@ C 编译器 1.78 倍**；但峰值 RSS 378.5MiB 仍是 cc 版
 写的 387.6MiB 与本轮原始 median_peak_rss_kb=387,608 恰好
 同量级，疑为 KB 误标 MiB；按 KiB→MiB 正确换算本轮为
 378.5MiB。无论哪种口径都 >256MiB，未达判定不变。）
-任务二进制全部 ≤64KB 目标内（最大 SSD 59,584B），约为
+任务二进制全部 ≤64KB 目标内（最大 抓取报告 59,584B），约为
 等价 C 的 2.8–3.6 倍（M7 约 5 倍）；mouc 985,288B 距
 768KiB 目标还差 198,856B（超 25%），是 bootstrap C 版
 的 6.4 倍，对 Python 8MB 解释器部署仍赢。
@@ -411,10 +411,10 @@ C 编译器 1.78 倍**；但峰值 RSS 378.5MiB 仍是 cc 版
 
 | 注入 | M9 Moulang | M9 Python | vs M7 |
 |---|---|---|---|
-| SSD 抓未声明 host 127.0.0.2 | 退出 1，E_CAP_001 带 file/line94/col21、尝试 host+URL+声明 scope、fix_hint 非空，请求未发出 | 真发连接，RemoteDisconnected | M7 运行时诊断 file/line 空、消息只引 scope——已补齐 |
+| 抓取报告 抓未声明 host 127.0.0.2 | 退出 1，E_CAP_001 带 file/line94/col21、尝试 host+URL+声明 scope、fix_hint 非空，请求未发出 | 真发连接，RemoteDisconnected | M7 运行时诊断 file/line 空、消息只引 scope——已补齐 |
 | 日志/API 读 `../secret.txt` | 退出 1，E_CAP_001 带位置、尝试路径+scope、fix_hint，未开文件 | **退出 0 静默读成功**（SECRET 进报告） | 拦截不变，定位补齐 |
 | 三任务类型错误 | 编译期 E_SEMA_002，expected="Int"、fix_hint、文件/行/列，程序不运行 | 运行期 TypeError traceback | 不变（本来就赢） |
-| SSD net_bytes:10 / 日志·API cpu_ms:1 | E_BUDGET 带位置+fix_hint，退出 1/3 | 无等价旋钮，全部退出 0 正常完成 | 定位补齐 |
+| 抓取报告 net_bytes:10 / 日志·API cpu_ms:1 | E_BUDGET 带位置+fix_hint，退出 1/3 | 无等价旋钮，全部退出 0 正常完成 | 定位补齐 |
 | 删 effects [net] / 引用未声明能力 | 编译期 E_SEMA_004（expected="net"，带传播链）/ E_SEMA_006（expected="declared capability"，candidates） | 无对应物 | 不变 |
 | DNS rebinding（localhost scope 解析到回环） | 被拦 E_CAP_001（make test 内 m8_dns_rebinding_blocked 本轮 PASS；127.0.0.1 字面量 scope 本地抓取正常） | 无概念 | M7 已知边界已关 |
 
@@ -429,7 +429,7 @@ C 编译器 1.78 倍**；但峰值 RSS 378.5MiB 仍是 cc 版
 
 | 变更 | M7 mou / py（added+removed） | M9 mou / py | diff 比 | 目标 ≤1.5× |
 |---|---|---|---|---|
-| SSD 加 Spread 列 | +3/-2 / +2/-2（5/4） | +3/-2 / +2/-2（5/4） | 1.25× | ✓ |
+| 抓取报告 加 Spread 列 | +3/-2 / +2/-2（5/4） | +3/-2 / +2/-2（5/4） | 1.25× | ✓ |
 | 日志加 warn_lines | +10/-3 / +4/-0（13/4） | +8/-3 / +4/-0（11/4） | **2.75×** | ✗ |
 | API 加 region 列 | +8/-3 / +5/-3（11/8） | +8/-3 / +5/-3（11/8） | 1.38× | ✓ |
 

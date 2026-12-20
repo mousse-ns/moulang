@@ -12,7 +12,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10] {
 }
 
 fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
-  let price = fetch_price(caps.net, "ssd-1tb")?
+  let price = fetch_price(caps.net, "widget-large")?
   caps.out.write("price=" + price.str + "\n")?
   return ok(unit)
 }

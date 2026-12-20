@@ -1,7 +1,7 @@
 #!/bin/sh
 # M5 acceptance beyond parity: module import safety (symlink escape),
-# duplicate-name diagnostic carries both files, SSD watch offline
-# acceptance on the real-page snapshot with both backends, and
+# duplicate-name diagnostic carries both files, fetch_report example offline
+# acceptance on the synthetic snapshot with both backends, and
 # deterministic assembly for a multi-file program.
 set -u
 cd "$(dirname "$0")/.."
@@ -33,28 +33,28 @@ else
   echo "FAIL m5 dup-diag-files"; cat "$TMP/err"; fail=1
 fi
 
-# SSD watch, offline snapshot, both backends: same stdout, same
-# report file, real prices from the captured TrendForce page
-if ./mouc build apps/ssd_watch.mou -o "$TMP/ssd_c" >"$TMP/build.log" 2>&1 &&
-   ./mouc build --backend=asm apps/ssd_watch.mou -o "$TMP/ssd_a" >>"$TMP/build.log" 2>&1 &&
-   "$TMP/ssd_c" offline >"$TMP/ssd_c.out" 2>"$TMP/err" &&
-   cp build/ssd_report.md "$TMP/report_c.md" &&
-   "$TMP/ssd_a" offline >"$TMP/ssd_a.out" 2>"$TMP/err" &&
-   cp build/ssd_report.md "$TMP/report_a.md" &&
-   cmp -s "$TMP/ssd_c.out" "$TMP/ssd_a.out" &&
+# fetch_report example, offline snapshot, both backends: same
+# stdout, same report file (synthetic fixture prices)
+if ./mouc build examples/fetch_report.mou -o "$TMP/fr_c" >"$TMP/build.log" 2>&1 &&
+   ./mouc build --backend=asm examples/fetch_report.mou -o "$TMP/fr_a" >>"$TMP/build.log" 2>&1 &&
+   "$TMP/fr_c" offline >"$TMP/fr_c.out" 2>"$TMP/err" &&
+   cp build/fetch_report.md "$TMP/report_c.md" &&
+   "$TMP/fr_a" offline >"$TMP/fr_a.out" 2>"$TMP/err" &&
+   cp build/fetch_report.md "$TMP/report_a.md" &&
+   cmp -s "$TMP/fr_c.out" "$TMP/fr_a.out" &&
    cmp -s "$TMP/report_c.md" "$TMP/report_a.md" &&
-   grep -q '| 1TB-mSATA/M.2 TLC PCIe-Value Grade | 385.00 | 270.00 | 335.13 |' "$TMP/report_c.md" &&
-   grep -q '512Gb TLC: 10.07' "$TMP/report_c.md"; then
-  echo "PASS m5 ssd-watch-offline (both backends, report identical)"
+   grep -q '| Widget Large | 385.00 | 270.00 | 335.13 |' "$TMP/report_c.md" &&
+   grep -q 'Series X: 10.07' "$TMP/report_c.md"; then
+  echo "PASS m5 fetch-report-offline (both backends, report identical)"
 else
-  echo "FAIL m5 ssd-watch-offline"; cat "$TMP/build.log" "$TMP/err"; fail=1
+  echo "FAIL m5 fetch-report-offline"; cat "$TMP/build.log" "$TMP/err"; fail=1
 fi
 
 # multi-file assembly is deterministic (import order fixed)
-if ./mouc build --backend=asm apps/ssd_watch.mou -o "$TMP/det1" >"$TMP/build.log" 2>&1 &&
-   cp build/ssd_watch.s "$TMP/det1.s" &&
-   ./mouc build --backend=asm ./apps/ssd_watch.mou -o "$TMP/det2" >>"$TMP/build.log" 2>&1 &&
-   cmp -s "$TMP/det1.s" build/ssd_watch.s; then
+if ./mouc build --backend=asm examples/fetch_report.mou -o "$TMP/det1" >"$TMP/build.log" 2>&1 &&
+   cp build/fetch_report.s "$TMP/det1.s" &&
+   ./mouc build --backend=asm ./examples/fetch_report.mou -o "$TMP/det2" >>"$TMP/build.log" 2>&1 &&
+   cmp -s "$TMP/det1.s" build/fetch_report.s; then
   echo "PASS m5 module-asm-deterministic"
 else
   echo "FAIL m5 module-asm-deterministic"; cat "$TMP/build.log"; fail=1

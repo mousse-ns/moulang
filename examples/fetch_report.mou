@@ -1,0 +1,83 @@
+// Scenario example: fetch a price-table page and write a report.
+// Multi-file program: parsing lives in fetch_parse.mou.
+//   ./mouc build examples/fetch_report.mou -o build/fetch_report
+//   ./build/fetch_report offline   # parse examples/fetch_snapshot.html
+//   ./build/fetch_report local 18765
+// The snapshot is a synthetic fixture; no real site is involved.
+
+import "fetch_parse.mou"
+
+program fetch_report {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
+  caps {
+    net_local: net.allow("127.0.0.1"),
+    inp: io.read_dir("examples"),
+    out_dir: io.write_dir("build"),
+    stdout: io.write("/dev/stdout"),
+    args: args.system()
+  }
+}
+
+fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
+  requires url.len > 0
+{
+  let resp = net.get(url)?
+  if resp.status != 200 {
+    return err(err.make("E_FETCH_002", "fetch returned HTTP " + resp.status.str))
+  }
+  return ok(resp.body)
+}
+
+fn build_report(body: Str, mode: Str) -> Result<Str, Err>
+  requires body.len > 0
+{
+  let labels = ["Widget Large", "Widget Medium", "Widget Small"]
+  mut rows: List<Str> = []
+  mut i = 0
+  while i < labels.len {
+    let cells = cells_after(body, labels[i], 3)?
+    rows = list.push(rows, row_line(PriceRow { label: labels[i],
+      high_cents: cells[0], low_cents: cells[1], avg_cents: cells[2] }))
+    i = i + 1
+  }
+  let series = ["Series X", "Series Y", "Series Z"]
+  mut series_lines: List<Str> = []
+  i = 0
+  while i < series.len {
+    let cells = cells_after(body, series[i], 5)?
+    series_lines = list.push(series_lines,
+      "- " + series[i] + ": " + format_cents(cells[4]) + "\n")
+    i = i + 1
+  }
+  mut report = "# 价格表报告\n\n"
+  report = report + "来源：合成 fixture 页面"
+  report = report + "（" + mode + "）\n\n"
+  report = report + "## 合约价（USD）\n\n"
+  report = report + "| 规格 | High | Low | Average |\n|---|---|---|---|\n"
+  report = report + str.join(rows, "")
+  report = report + "\n## 现货均价（USD）\n\n"
+  report = report + str.join(series_lines, "")
+  return ok(report)
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, io.read, io.write, args]
+  requires true
+{
+  let argv = caps.args.list()
+  mut body = ""
+  mut mode = "offline snapshot examples/fetch_snapshot.html"
+  if argv.len > 0 && argv[0] == "local" {
+    mut port = "18765"
+    if argv.len > 1 { port = argv[1] }
+    let url = "http://127.0.0.1:" + port + "/fetch_snapshot.html"
+    body = fetch_page(caps.net_local, url)?
+    mode = "local fetch " + url
+  } else {
+    body = caps.inp.read("fetch_snapshot.html")?
+  }
+  let report = build_report(body, mode)?
+  caps.out_dir.write("fetch_report.md", report)?
+  caps.stdout.write(report)?
+  return ok(unit)
+}

@@ -1,18 +1,17 @@
-// Bench task A: SSD / NAND price report (M8 version; M7 data in
-// BENCH.md). Same input/output as task.py. Run from repo root:
-//   task_mou offline        parse bench/tasks/ssd/input.html
+// Bench task A (scenario: fetch a price table, write a report).
+// Same input/output as task.py. Run from repo root:
+//   task_mou offline        parse bench/tasks/fetch_report/input.html
 //   task_mou local 18765    fetch http://127.0.0.1:18765/input.html
-//   task_mou live           fetch TrendForce (optional, online)
+// Input is a synthetic fixture; no real site is involved.
 // Prices are integer cents end to end; str.split cuts the decimal,
-// float.format_fixed renders cents. Writes bench/work/ssd/report.md.
+// float.format_fixed renders cents. Writes bench/work/fetch_report/report.md.
 
-program ssd_bench {
+program fetch_report_bench {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
   caps {
-    net_live: net.allow("www.trendforce.com"),
     net_local: net.allow("127.0.0.1"),
-    inp: io.read_dir("bench/tasks/ssd"),
-    out_dir: io.write_dir("bench/work/ssd"),
+    inp: io.read_dir("bench/tasks/fetch_report"),
+    out_dir: io.write_dir("bench/work/fetch_report"),
     stdout: io.write("/dev/stdout"),
     args: args.system()
   }
@@ -48,12 +47,12 @@ fn cell_after(body: Str, pos: Int) -> Result<Cell, Err>
   let marker = "lcd-num-l\">"
   let at = str.find(body, marker, pos)
   if at < 0 {
-    return err(err.make("E_SSD_001", "price cell not found in page"))
+    return err(err.make("E_FETCH_001", "price cell not found in page"))
   }
   let start = at + marker.len
   let end = str.find(body, "</td>", start)
   if end < 0 {
-    return err(err.make("E_SSD_001", "price cell not closed in page"))
+    return err(err.make("E_FETCH_001", "price cell not closed in page"))
   }
   let cents = parse_cents(str.slice(body, start, end))?
   return ok(Cell { cents: cents, next: end + 5 })
@@ -65,7 +64,7 @@ fn cells_after(body: Str, label: Str, count: Int)
 {
   mut pos = str.find(body, label, 0)
   if pos < 0 {
-    return err(err.make("E_SSD_001", "row not found in page: " + label))
+    return err(err.make("E_FETCH_001", "row not found in page: " + label))
   }
   mut cells: List<Int> = []
   mut i = 0
@@ -93,7 +92,7 @@ fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
 {
   let resp = net.get(url)?
   if resp.status != 200 {
-    return err(err.make("E_SSD_002", "fetch returned HTTP " + resp.status.str))
+    return err(err.make("E_FETCH_002", "fetch returned HTTP " + resp.status.str))
   }
   return ok(resp.body)
 }
@@ -101,9 +100,7 @@ fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
 fn build_report(body: Str, mode: Str) -> Result<Str, Err>
   requires body.len > 0
 {
-  let labels = ["1TB-mSATA/M.2 TLC PCIe-Value Grade",
-                "512GB-mSATA/M.2 TLC PCIe-Value Grade",
-                "256GB-mSATA/M.2 TLC PCIe-Value Grade"]
+  let labels = ["Widget Large", "Widget Medium", "Widget Small"]
   mut rows: List<Str> = []
   mut i = 0
   while i < labels.len {
@@ -112,23 +109,23 @@ fn build_report(body: Str, mode: Str) -> Result<Str, Err>
       high_cents: cells[0], low_cents: cells[1], avg_cents: cells[2] }))
     i = i + 1
   }
-  let wafers = ["512Gb TLC", "256Gb TLC", "128Gb TLC"]
-  mut wafer_lines: List<Str> = []
+  let series = ["Series X", "Series Y", "Series Z"]
+  mut series_lines: List<Str> = []
   i = 0
-  while i < wafers.len {
-    let cells = cells_after(body, wafers[i], 5)?
-    wafer_lines = list.push(wafer_lines,
-      "- " + wafers[i] + ": " + format_cents(cells[4]) + "\n")
+  while i < series.len {
+    let cells = cells_after(body, series[i], 5)?
+    series_lines = list.push(series_lines,
+      "- " + series[i] + ": " + format_cents(cells[4]) + "\n")
     i = i + 1
   }
-  mut report = "# SSD / NAND 行情（TrendForce）\n\n"
-  report = report + "来源：https://www.trendforce.com/price/flash/flash_spot"
+  mut report = "# 价格表报告\n\n"
+  report = report + "来源：合成 fixture 页面"
   report = report + "（" + mode + "）\n\n"
-  report = report + "## PC-Client OEM SSD 合约价（USD）\n\n"
+  report = report + "## 合约价（USD）\n\n"
   report = report + "| 规格 | High | Low | Average |\n|---|---|---|---|\n"
   report = report + str.join(rows, "")
-  report = report + "\n## NAND Wafer 现货 Session Average（USD）\n\n"
-  report = report + str.join(wafer_lines, "")
+  report = report + "\n## 现货均价（USD）\n\n"
+  report = report + str.join(series_lines, "")
   return ok(report)
 }
 
@@ -139,21 +136,15 @@ fn main(caps: Caps) -> Result<Unit, Err>
   // BENCH_DIAG_POINT
   let argv = caps.args.list()
   mut body = ""
-  mut mode = "offline snapshot bench/tasks/ssd/input.html"
-  if argv.len > 0 && argv[0] == "live" {
-    body = fetch_page(caps.net_live,
-      "https://www.trendforce.com/price/flash/flash_spot")?
-    mode = "live fetch"
-  } else {
-    if argv.len > 0 && argv[0] == "local" {
+  mut mode = "offline snapshot bench/tasks/fetch_report/input.html"
+  if argv.len > 0 && argv[0] == "local" {
       mut port = "18765"
       if argv.len > 1 { port = argv[1] }
       let url = "http://127.0.0.1:" + port + "/input.html"
       body = fetch_page(caps.net_local, url)?
       mode = "local fetch " + url
     } else {
-      body = caps.inp.read("input.html")?
-    }
+    body = caps.inp.read("input.html")?
   }
   let report = build_report(body, mode)?
   caps.out_dir.write("report.md", report)?

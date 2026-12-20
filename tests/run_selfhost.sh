@@ -41,11 +41,11 @@ fi
 note_pass "build-A (bootstrap -> A, asm backend)"
 A=$TMP/mouc_a
 
-ALL_FILES="tests/*.mou examples/*.mou apps/*.mou tests/m5_mod/main.mou selfhost/main.mou"
+ALL_FILES="tests/*.mou examples/*.mou tests/m5_mod/main.mou selfhost/main.mou"
 GEN_SUBSET="examples/hello.mou examples/price_watch_local.mou
   tests/ok_struct.mou tests/ok_contract_struct.mou tests/m5_stdlib.mou
   tests/m5_mod/main.mou tests/err_cap_scope.mou tests/asm_coverage.mou
-  tests/asm_edge.mou apps/ssd_watch.mou tests/m6_sys.mou
+  tests/asm_edge.mou examples/fetch_report.mou tests/m6_sys.mou
   tests/m8_stdlib.mou"
 
 # ast_parity <compiler> <label>: AST stdout, diagnostics stderr and
@@ -141,14 +141,14 @@ if [ "$MODE" = full ]; then
   GEN_BACKENDS=c gen_parity "$A" A $GEN_SUBSET
 else
   GEN_BACKENDS=c gen_parity "$A" A examples/hello.mou tests/m5_stdlib.mou \
-    tests/m5_mod/main.mou apps/ssd_watch.mou tests/m6_sys.mou \
+    tests/m5_mod/main.mou examples/fetch_report.mou tests/m6_sys.mou \
     tests/m8_stdlib.mou
 fi
 cli_parity "$A" A
 
 if [ "$MODE" = full ]; then
   # shellcheck disable=SC2086
-  gen_parity "$A" A $(ls tests/*.mou examples/*.mou apps/*.mou) \
+  gen_parity "$A" A $(ls tests/*.mou examples/*.mou) \
     tests/m5_mod/main.mou
   # A compiles the compiler source -> B (asm backend, proc as/ld only)
   if ! "$A" build --backend=asm selfhost/main.mou -o "$TMP/mouc_b" \
@@ -159,7 +159,7 @@ if [ "$MODE" = full ]; then
     B=$TMP/mouc_b
     ast_parity "$B" B
     # shellcheck disable=SC2086
-    gen_parity "$B" B $(ls tests/*.mou examples/*.mou apps/*.mou) \
+    gen_parity "$B" B $(ls tests/*.mou examples/*.mou) \
       tests/m5_mod/main.mou
     cli_parity "$B" B
     # A/B/bootstrap generated code for the compiler source itself,

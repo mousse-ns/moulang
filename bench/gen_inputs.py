@@ -8,7 +8,7 @@ Creates under bench/work/:
   logstats/secret.txt, api_merge/secret.txt dummy files OUTSIDE the
       tasks' declared input dirs, used only by the unauthorized-
       access diagnostic injection (see bench/diag.py)
-The SSD task input is committed at bench/tasks/ssd/input.html.
+The fetch_report task input is a synthetic fixture committed at bench/tasks/fetch_report/input.html.
 Re-running regenerates byte-identical inputs (fixed seed).
 """
 import json

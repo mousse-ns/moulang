@@ -69,11 +69,11 @@ def py_case(task, kind, replacements, args):
 def diag_cases(port):
     cases = []
     # --- unauthorized access ---
-    cases.append({"task": "ssd", "kind": "unauthorized_host",
-                  "mou": mou_case("ssd", "unauthorized",
+    cases.append({"task": "fetch_report", "kind": "unauthorized_host",
+                  "mou": mou_case("fetch_report", "unauthorized",
                       [('let url = "http://127.0.0.1:"', 'let url = "http://127.0.0.2:"')],
                       ["local", str(port)]),
-                  "py": py_case("ssd", "unauthorized",
+                  "py": py_case("fetch_report", "unauthorized",
                       [('url = "http://127.0.0.1:"', 'url = "http://127.0.0.2:"')],
                       ["local", str(port)])})
     cases.append({"task": "logstats", "kind": "unauthorized_path",
@@ -92,7 +92,7 @@ def diag_cases(port):
                       [('users_name = "users.jsonl"',
                         'users_name = "../secret.txt"')], [])})
     # --- type error at the marker ---
-    for task, args in (("ssd", ["offline"]), ("logstats", []),
+    for task, args in (("fetch_report", ["offline"]), ("logstats", []),
                        ("api_merge", [])):
         cases.append({"task": task, "kind": "type_error",
                       "mou": mou_case(task, "type",
@@ -104,11 +104,11 @@ def diag_cases(port):
                             '# BENCH_DIAG_POINT\n    diag_bad = 1 + "oops"')],
                           args)})
     # --- over budget: shrink the declaration; Python has no knob ---
-    cases.append({"task": "ssd", "kind": "over_budget_net_bytes",
-                  "mou": mou_case("ssd", "budget",
+    cases.append({"task": "fetch_report", "kind": "over_budget_net_bytes",
+                  "mou": mou_case("fetch_report", "budget",
                       [("net_bytes: 1048576", "net_bytes: 10")],
                       ["local", str(port)]),
-                  "py": py_case("ssd", "budget", [],
+                  "py": py_case("fetch_report", "budget", [],
                                 ["local", str(port)])})
     for task in ("logstats", "api_merge"):
         cases.append({"task": task, "kind": "over_budget_cpu_ms",
@@ -116,13 +116,13 @@ def diag_cases(port):
                           [("cpu_ms: 60000", "cpu_ms: 1")], []),
                       "py": py_case(task, "budget", [], [])})
     # --- compile-time interceptions with no Python counterpart ---
-    cases.append({"task": "ssd", "kind": "effect_not_declared",
-                  "mou": mou_case("ssd", "effect",
+    cases.append({"task": "fetch_report", "kind": "effect_not_declared",
+                  "mou": mou_case("fetch_report", "effect",
                       [("effects [net @limit=3]", "effects []")],
                       [], build_only=True),
                   "py": None})
-    cases.append({"task": "ssd", "kind": "undeclared_capability",
-                  "mou": mou_case("ssd", "cap",
+    cases.append({"task": "fetch_report", "kind": "undeclared_capability",
+                  "mou": mou_case("fetch_report", "cap",
                       [("fetch_page(caps.net_local, url)?",
                         "fetch_page(caps.net_evil, url)?")],
                       [], build_only=True),
@@ -131,8 +131,8 @@ def diag_cases(port):
 
 
 MODS = {
-    "ssd": {
-        "change": "add a Spread (High-Low) column to the SSD table",
+    "fetch_report": {
+        "change": "add a Spread (High-Low) column to the price table",
         "mou": [
             ('"| 规格 | High | Low | Average |\\n|---|---|---|---|\\n"',
              '"| 规格 | High | Low | Average | Spread |\\n|---|---|---|---|---|\\n"'),

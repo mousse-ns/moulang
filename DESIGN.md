@@ -40,7 +40,7 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net] {
 }
 
 fn main(caps: Caps) -> Result<Unit, Err> effects [net, io.write] {
-  let price = fetch_price(caps.net, "ssd-1tb")?
+  let price = fetch_price(caps.net, "widget-large")?
   caps.out.write("price=" + price.str + "\n")?
   return ok(unit)
 }
@@ -183,10 +183,9 @@ selfhost（asm 后端）产出；`make selfhost` 跑完整验收。
   实测 `make test` 136/136，含双后端 parity（hello/price_watch_local/coverage/
   m3 全套：args/proc/契约违约/预算超限/递归）、确定性断言与无 cc 构建断言。
 - **M5 模块 + 标准库 + 真实任务验收**（已完成 2026-12-20）：模块系统落地（不只是设计）、
-  io 目录作用域、标准库补齐自举必需项；SSD 行情抓取用 Moulang 重写并双后端实跑。
-  验收见文末 M5 决议。原「实际跑一周」未做：基线日志
-  ~/workspace/goals/ssd/hidden_files/market-log.md 不存在（目录为空），无现流程产出可比对，
-  以真实数据源 live 抓取 + 快照离线验收代替，周报 cron 切换与否待 NineStars 定。
+  io 目录作用域、标准库补齐自举必需项；一个抓取+报告场景程序用 Moulang 写成并双后端实跑。
+  验收见文末 M5 决议。原「实际跑一周」未做，无现流程产出可比对，
+  以 live 抓取 + 快照离线验收代替。
 - **M6 自举**（已完成 2026-12-20）：编译器用 Moulang 重写（selfhost/，
   lexer/parser/sema/双后端 codegen 按模块拆分），按上文 A/B 标准验收通过
   （`make selfhost`：A 编 B，A/B 对全部用例诊断/AST/生成代码逐字节一致）；
@@ -312,7 +311,7 @@ IoReadDir/IoWriteDir，效应仍是 io.read/io.write），方法
 摊销 O(1)，旧表头看不到追加/更新——编译器建 token/AST 表的性能
 前提，纯拷贝版是 O(n²)）、`list.sort`（仅 Int/Str，稳定，新表）、
 `map.keys`（升序，唯一确定性迭代序）。
-写 SSD 程序与对照自举需求时另发现三个洞，一并补：
+写抓取报告程序与对照自举需求时另发现三个洞，一并补：
 `err.make(code, message)` + `Err.code/.message`（此前用户根本造不出
 Err 值，编译器报诊断无路）、`option.or(opt, fallback)`（此前
 map.get/list.get 的值取不出来，Option 只能比相等）、
@@ -324,26 +323,16 @@ map.get/list.get 的值取不出来，Option 只能比相等）、
 str.to_float（价格用整数分，Float %g 格式化会漂移）、
 list 排序比较器（抽键排序）、列目录。摩擦记录见下。
 
-### SSD 真实任务验收
+### 抓取+报告场景验收
 
-基线日志 `~/workspace/goals/ssd/hidden_files/market-log.md` 不存在
-（目录为空，只读确认未改动），无现流程产出可比对。数据源实测：
-京东搜索 302 无结构化数据、Amazon 503 反爬、TrendForce NAND 页
-`https://www.trendforce.com/price/flash/flash_spot` curl 直达 200
-（180,124 字节，含 PC-Client OEM SSD 合约价表与 NAND wafer 现货表）。
-SSD 行情程序（多文件实演，2026-12-20 已移出仓库——特解不进远程仓，通解示例见 examples/price_watch.mou）：
-net 能力只许 www.trendforce.com，解析 1TB/512GB/256GB 的
-High/Low/Average 与 512/256/128Gb TLC wafer session average，
-价格全程整数分，报告写 `build/ssd_report.md`（io.write_dir）并打印；
-`offline` 参数改读本地快照（2026-12-20 抓取的真实
-页面两张表节选，5,088 字节）供离线验收进 make test。
-证据：live 双后端各跑一次 stdout 与报告文件逐字节一致
-（1TB 385.00/270.00/335.13，512GB 225.00/170.00/206.88，
-256GB 185.00/130.00/156.50，wafer 512Gb TLC 10.07 等；
-页面标注 NAND 现货 Last Update 2026-12-07、SSD 合约表 4Q26
-2026-10-29 更新——数据新鲜度是源的问题，程序如实转述）。
+M5 用一个多文件程序验收「抓取价格表 → 解析 → 写报告」场景：
+net 能力只许声明的单个域名，价格全程整数分，报告经 io.write_dir
+写出并打印；`offline` 参数改读本地快照供离线验收进 make test。
+当时绑定的具体网站与商品是特解，已于 2026-12-20 移出仓库；
+场景化通解见 examples/fetch_report.mou（合成 fixture，双后端
+stdout 与报告逐字节一致，tests/run_m5.sh 覆盖）。
 
-### 摩擦点（写 SSD 程序 + 对照自举时记录）
+### 摩擦点（写抓取报告程序 + 对照自举时记录）
 
 1. 无 split/trim：解析 HTML 单元格靠 find 标记 + slice，够用但啰嗦；
    标记字符串在每行重复。编译器 lexer 同理靠 byte_at 循环。
@@ -376,7 +365,7 @@ M6 开工前要定的设计（不阻塞开工）：下标式 AST 表示（摩擦
 明确不做（等证明必要）：命名空间模块、列目录、split/trim、
 to_float、match。C 版编译器退役标准不变（DESIGN 自举路线节）。
 验收：`make test` 169/169（M4 基线 136 + M5 新增 33），含模块五类
-诊断、io 目录越界拦截（词法 + 符号链接）、标准库每项、SSD 离线
+诊断、io 目录越界拦截（词法 + 符号链接）、标准库每项、抓取报告离线
 双后端一致、多文件 asm 确定性、ASan/UBSan 与 -Wall -Wextra 无警告。
 
 ## 安全边界补充（2026-12-20 外部审查）
@@ -392,12 +381,12 @@ to_float、match。C 版编译器退役标准不变（DESIGN 自举路线节）�
 
 ## M7 实战对比 + 赛马 + 后续计划（2026-12-20）
 
-M7 做了什么：三个 agent 日常任务（SSD 行情报告 / 日志批处理 /
+M7 做了什么：三个 agent 日常场景任务（抓取报告 / 日志批处理 /
 API 数据拼装）Moulang 与 Python 同输入同输出各写一遍
 （bench/tasks/），同机 7 轮赛马（bench/run_bench.sh，离线可复现），
 同类错误注入对比诊断。完整数据与原文见 BENCH.md。要点：权限面/
 诊断时机/启动与小任务 Moulang 赢（未授权路径 Python 静默读出
-SECRET、Moulang 事前拦截；SSD 端到端快 4.3 倍）；文本批处理慢
+SECRET、Moulang 事前拦截；抓取报告端到端快 4.3 倍）；文本批处理慢
 Python 68 倍、聚合 10 倍规模撞 512MiB 内存预算失败、代码量约
 2.5 倍、编译器编自身 10.9 秒且峰值 RSS 1.34GiB。定位「替代
 Python 胶水」目前只对小抓取类任务成立，批处理/聚合要等 M8。
@@ -452,7 +441,7 @@ match/if-let 继续不做：option.or + result.is_ok 在三任务中
 审计，包管理引入传递依赖后 caps 审计面被依赖树稀释，与核心
 卖点冲突；② 模块系统是平铺合并、无命名空间/版本概念，
 包管理需要先解决命名冲突与版本解析，那是独立里程碑的量；
-③ M7 数据显示当前瓶颈是性能与标准库，不是代码复用（SSD 任务
+③ M7 数据显示当前瓶颈是性能与标准库，不是代码复用（抓取报告任务
 复制解析代码的痛是真的，但量级小于 68 倍性能差）。触发重估的
 条件：出现第二个真实项目需要共享同一库、或标准库扩充后仍有
 高频重复代码。届时先做 vendoring + 内容哈希锁定（无注册中心），
@@ -523,10 +512,10 @@ M8 数据附在 BENCH.md M8 节，M9 同脚本复测。
    io.list_dir（IoReadDir 方法，作用域复查+排序）、JSON 树
    （json.parse/get/keys/len + as_int/as_str/as_float/as_bool
    提取器——树值取标量所必需，属 JSON 树解析一部分；未加
-   starts_with，清单外）。bench 行数比：SSD 162/101=1.60×、
+   starts_with，清单外）。bench 行数比：抓取报告 162/101=1.60×、
    日志 98/55=1.78×、API 123/69=1.78×（目标均 ≤1.8× **达成**；
    M7 为 1.88/2.58/2.46×）。改需求 diff（added+removed）：
-   SSD 5 vs 4（1.25×）、API 11 vs 8（1.38×）达成 ≤1.5×；
+   抓取报告 5 vs 4（1.25×）、API 11 vs 8（1.38×）达成 ≤1.5×；
    日志 11 vs 4（2.75×）**未达成**——warn 计数须穿过 Stats
    结构体（字段+初始化+返回+局部+自增+报告六处），Python
    局部变量三处；这是结构体线程化成本，标准库修不了。
@@ -541,7 +530,7 @@ M8 数据附在 BENCH.md M8 节，M9 同脚本复测。
    三任务 unauthorized 均带位置+尝试值+scope+fix_hint（目标达成）。
    剩余：运行时诊断 `expected` 仍为空字符串；用户自造 Err 无位置。
 8. **二进制瘦身**：两后端 gc-sections+strip、每函数独立 section。
-   任务二进制 SSD 59,584 / 日志 47,168 / API 59,448 / kernel
+   任务二进制抓取报告 59,584 / 日志 47,168 / API 59,448 / kernel
    26,600 字节（目标 ≤64KB **达成**；M7 为 78–94KB）。
    mouc 1,025,800 → **985,288 字节**（目标 ≤768KB **未达成**：
    text 约 961KB，诊断位置注入约 1581 处，描述符化估计只省
@@ -554,7 +543,7 @@ M8 数据附在 BENCH.md M8 节，M9 同脚本复测。
    127.0.0.1 本地测试通过（目标达成）。剩余边界：只固定第一个
    已校验地址、无多地址回退；TLS 按 hostname 校验证书/SNI。
 
-其它实测：SSD 离线 1.4ms（py 84.3）、本地抓取 10.9ms（py 123.6）；
+其它实测：抓取报告离线 1.4ms（py 84.3）、本地抓取 10.9ms（py 123.6）；
 API 常规 18.6ms/RSS 9.3MiB（py 55.9ms/12.6MiB）；日志 RSS
 44.2 → 34.5MiB（py 12.2，仍偏高：split 逐行分配字符串）。
 验收：make test 全绿（见汇报 PASS 数）、make selfhost 完整 A/B
@@ -620,7 +609,7 @@ M7 节定的达标标准是「目标全达或仅剩明确记录的未达项且
    分发体积，不阻塞使用，优先级最低。768KiB 目标
    保留但不设期限，或 1.0 时按实测重定目标并记录
    理由——不许悄悄改口径。
-4. 库路径/共享代码：SSD 任务内联复制的摩擦仍在
+4. 库路径/共享代码：抓取报告任务内联复制的摩擦仍在
    （import 不越主文件目录树）；触发条件同 M7 包管理
    节（第二个真实项目需共享库时先做 vendoring +
    内容哈希），不预先做。

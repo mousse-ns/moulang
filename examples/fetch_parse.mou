@@ -1,0 +1,73 @@
+// Price-table parsing for the fetch_report example (scenario:
+// fetch a table page, extract rows, write a Markdown report).
+
+struct PriceRow { label: Str, high_cents: Int, low_cents: Int, avg_cents: Int }
+struct Cell { cents: Int, next: Int }
+
+// "385.00" -> 38500, "10.069" -> 1007 (third decimal rounds half up)
+fn parse_cents(text: Str) -> Result<Int, Err>
+  requires text.len > 0
+{
+  let parts = str.split(str.trim(text), ".")
+  mut cents = str.to_int(parts[0])? * 100
+  if parts.len > 1 && parts[1].len > 0 {
+    let frac = parts[1]
+    if frac.len == 1 {
+      cents = cents + str.to_int(frac)? * 10
+    } else {
+      cents = cents + str.to_int(str.slice(frac, 0, 2))?
+      if frac.len > 2 && str.byte_at(frac, 2) >= 53 {
+        cents = cents + 1
+      }
+    }
+  }
+  return ok(cents)
+}
+
+// one <td class="lcd-num-l">NUMBER</td> cell at or after pos
+fn cell_after(body: Str, pos: Int) -> Result<Cell, Err>
+  requires pos >= 0
+{
+  let marker = "lcd-num-l\">"
+  let at = str.find(body, marker, pos)
+  if at < 0 {
+    return err(err.make("E_FETCH_001", "price cell not found in page"))
+  }
+  let start = at + marker.len
+  let end = str.find(body, "</td>", start)
+  if end < 0 {
+    return err(err.make("E_FETCH_001", "price cell not closed in page"))
+  }
+  let cents = parse_cents(str.slice(body, start, end))?
+  return ok(Cell { cents: cents, next: end + 5 })
+}
+
+fn cells_after(body: Str, label: Str, count: Int)
+  -> Result<List<Int>, Err>
+  requires label.len > 0
+{
+  mut pos = str.find(body, label, 0)
+  if pos < 0 {
+    return err(err.make("E_FETCH_001", "row not found in page: " + label))
+  }
+  mut cells: List<Int> = []
+  mut i = 0
+  while i < count {
+    let cell = cell_after(body, pos)?
+    cells = list.push(cells, cell.cents)
+    pos = cell.next
+    i = i + 1
+  }
+  return ok(cells)
+}
+
+fn format_cents(cents: Int) -> Str {
+  return float.format_fixed(int.to_float(cents) / 100.0, 2)
+}
+
+fn row_line(row: PriceRow) -> Str {
+  return "| " + row.label + " | " + format_cents(row.high_cents) +
+    " | " + format_cents(row.low_cents) +
+    " | " + format_cents(row.avg_cents) + " |\n"
+}
+

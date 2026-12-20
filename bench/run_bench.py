@@ -91,7 +91,7 @@ def loc(path):
 
 def main():
     RESULTS.mkdir(parents=True, exist_ok=True)
-    for task in ("ssd", "logstats", "api_merge", "kernel"):
+    for task in ("fetch_report", "logstats", "api_merge", "kernel"):
         (WORK / task).mkdir(parents=True, exist_ok=True)
     gen_inputs.gen_logs()
     gen_inputs.gen_api()
@@ -109,7 +109,7 @@ def main():
 
     print("== build ==")
     sh(["cc", "-O2", "-o", MEASURE, "bench/measure.c"])
-    for task in ("ssd", "logstats", "api_merge"):
+    for task in ("fetch_report", "logstats", "api_merge"):
         sh(["./mouc", "build", "--backend=asm",
             f"bench/tasks/{task}/task.mou", "-o", str(WORK / task / "task_mou")])
         sh(["./mouc", "build", "--backend=c",
@@ -126,9 +126,9 @@ def main():
 
     print("== equivalence (stdout + report file, byte-identical) ==")
     equivalence = {}
-    report_file = {"ssd": "report.md", "logstats": "summary.md",
+    report_file = {"fetch_report": "report.md", "logstats": "summary.md",
                    "api_merge": "report.md"}
-    for task in ("ssd", "logstats", "api_merge"):
+    for task in ("fetch_report", "logstats", "api_merge"):
         mou = sh([str(WORK / task / "task_mou")])
         mou_report = (WORK / task / report_file[task]).read_bytes()
         py = sh(["python3", f"bench/tasks/{task}/task.py"])
@@ -156,7 +156,7 @@ def main():
 
     server = subprocess.Popen(
         ["python3", "-m", "http.server", str(PORT), "--bind", "127.0.0.1",
-         "--directory", "bench/tasks/ssd"],
+         "--directory", "bench/tasks/fetch_report"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(50):
@@ -170,27 +170,27 @@ def main():
             time.sleep(0.1)
         else:
             raise RuntimeError("local HTTP server did not start")
-        mou_local = sh([str(WORK / "ssd" / "task_mou"), "local", str(PORT)])
-        py_local = sh(["python3", "bench/tasks/ssd/task.py",
+        mou_local = sh([str(WORK / "fetch_report" / "task_mou"), "local", str(PORT)])
+        py_local = sh(["python3", "bench/tasks/fetch_report/task.py",
                        "local", str(PORT)])
-        equivalence["ssd_local_fetch"] = {
+        equivalence["fetch_report_local_fetch"] = {
             "stdout_equal": mou_local.stdout == py_local.stdout}
-        print(f"  ssd local fetch equal="
-              f"{equivalence['ssd_local_fetch']['stdout_equal']}")
-        assert equivalence["ssd_local_fetch"]["stdout_equal"]
+        print(f"  fetch_report local fetch equal="
+              f"{equivalence['fetch_report_local_fetch']['stdout_equal']}")
+        assert equivalence["fetch_report_local_fetch"]["stdout_equal"]
 
         print("== race: runtime (median of %d) ==" % ROUNDS)
         race = {}
-        race["ssd_offline_mou_asm"] = timed(
-            "ssd offline mou(asm)", [str(WORK / "ssd" / "task_mou")])
-        race["ssd_offline_py"] = timed(
-            "ssd offline py", ["python3", "bench/tasks/ssd/task.py"])
-        race["ssd_local_fetch_mou_asm"] = timed(
-            "ssd local-fetch mou(asm)",
-            [str(WORK / "ssd" / "task_mou"), "local", str(PORT)])
-        race["ssd_local_fetch_py"] = timed(
-            "ssd local-fetch py",
-            ["python3", "bench/tasks/ssd/task.py", "local", str(PORT)])
+        race["fetch_report_offline_mou_asm"] = timed(
+            "fetch_report offline mou(asm)", [str(WORK / "fetch_report" / "task_mou")])
+        race["fetch_report_offline_py"] = timed(
+            "fetch_report offline py", ["python3", "bench/tasks/fetch_report/task.py"])
+        race["fetch_report_local_fetch_mou_asm"] = timed(
+            "fetch_report local-fetch mou(asm)",
+            [str(WORK / "fetch_report" / "task_mou"), "local", str(PORT)])
+        race["fetch_report_local_fetch_py"] = timed(
+            "fetch_report local-fetch py",
+            ["python3", "bench/tasks/fetch_report/task.py", "local", str(PORT)])
         race["logstats_mou_asm"] = timed(
             "logstats 40k lines mou(asm)",
             [str(WORK / "logstats" / "task_mou")])
@@ -292,13 +292,13 @@ def main():
     # leave correct reports/inputs behind after diag/mod/scale runs
     gen_inputs.gen_logs()
     gen_inputs.gen_api()
-    for task in ("ssd", "logstats", "api_merge"):
+    for task in ("fetch_report", "logstats", "api_merge"):
         sh([str(WORK / task / "task_mou")])
 
     sizes = {}
     for label, path in (
-            ("ssd task_mou (asm)", WORK / "ssd" / "task_mou"),
-            ("ssd task_mou_c (C backend)", WORK / "ssd" / "task_mou_c"),
+            ("fetch_report task_mou (asm)", WORK / "fetch_report" / "task_mou"),
+            ("fetch_report task_mou_c (C backend)", WORK / "fetch_report" / "task_mou_c"),
             ("logstats task_mou (asm)", WORK / "logstats" / "task_mou"),
             ("logstats task_c", WORK / "logstats" / "task_c"),
             ("api_merge task_mou (asm)", WORK / "api_merge" / "task_mou"),
@@ -314,7 +314,7 @@ def main():
         print(f"  {label:<34} {size:>10} bytes")
 
     locs = {}
-    for task in ("ssd", "logstats", "api_merge"):
+    for task in ("fetch_report", "logstats", "api_merge"):
         locs[task] = {"mou": loc(f"bench/tasks/{task}/task.mou"),
                       "py": loc(f"bench/tasks/{task}/task.py")}
     locs["logstats"]["c"] = loc("bench/tasks/logstats/task.c")

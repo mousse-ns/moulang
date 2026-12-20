@@ -81,7 +81,7 @@ v1.0.0（M10 收尾，2026-12-20）：运行时诊断 `expected` 定版
 （E_CAP_001 填声明 scope、E_BUDGET 填上限描述）、发布形态
 定版（`make dist` + SHA256SUMS）、平台明写仅 Linux x86-64
 （ARM64 未验证）、`mem_mb` 累计分配语义定版；兼容承诺见
-SPEC_FOR_AI.md。M9 全量复测：三类真实任务（SSD 行情、日志
+SPEC_FOR_AI.md。M9 全量复测：三类场景任务（抓取报告、日志
 批处理、API 数据拼装）同输入同输出对比 Python，Moulang
 均更快；9 项目标 6 项全达、3 项半达。还输的如实记着：
 自编峰值内存 378MiB、mouc 体积 985KB、日志任务 RSS 高于
