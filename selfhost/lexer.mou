@@ -2,29 +2,51 @@
 // token for token (kinds, texts, line/col, diagnostics).
 
 fn lx_keyword(word: Str) -> Int {
-  if word == "program" { return 5 }
-  if word == "budget" { return 6 }
-  if word == "caps" { return 7 }
-  if word == "fn" { return 8 }
-  if word == "let" { return 9 }
-  if word == "mut" { return 10 }
-  if word == "return" { return 11 }
-  if word == "require" { return 12 }
-  if word == "ensure" { return 13 }
-  if word == "requires" { return 14 }
-  if word == "ensures" { return 15 }
-  if word == "effects" { return 16 }
-  if word == "if" { return 17 }
-  if word == "else" { return 18 }
-  if word == "while" { return 19 }
-  if word == "true" { return 20 }
-  if word == "false" { return 21 }
-  if word == "struct" { return 22 }
-  if word == "import" { return 23 }
-  if word == "for" { return 52 }
-  if word == "in" { return 53 }
-  if word == "break" { return 54 }
-  if word == "continue" { return 55 }
+  let n = word.len
+  if n == 2 {
+    if word == "fn" { return 8 }
+    if word == "if" { return 17 }
+    if word == "in" { return 53 }
+    return 1
+  }
+  if n == 3 {
+    if word == "let" { return 9 }
+    if word == "mut" { return 10 }
+    if word == "for" { return 52 }
+    return 1
+  }
+  if n == 4 {
+    if word == "caps" { return 7 }
+    if word == "else" { return 18 }
+    if word == "true" { return 20 }
+    return 1
+  }
+  if n == 5 {
+    if word == "while" { return 19 }
+    if word == "false" { return 21 }
+    if word == "break" { return 54 }
+    return 1
+  }
+  if n == 6 {
+    if word == "budget" { return 6 }
+    if word == "return" { return 11 }
+    if word == "ensure" { return 13 }
+    if word == "struct" { return 22 }
+    if word == "import" { return 23 }
+    return 1
+  }
+  if n == 7 {
+    if word == "program" { return 5 }
+    if word == "require" { return 12 }
+    if word == "ensures" { return 15 }
+    if word == "effects" { return 16 }
+    return 1
+  }
+  if n == 8 {
+    if word == "requires" { return 14 }
+    if word == "continue" { return 55 }
+    return 1
+  }
   return 1
 }
 
@@ -109,6 +131,8 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
               if c == 34 {
                 i = i + 1
                 col = col + 1
+                mut span_start = i
+                mut has_esc = false
                 mut chunks: List<Str> = []
                 mut closed = false
                 while !closed {
@@ -121,8 +145,9 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                   let d = str.byte_at(src, i)
                   if d == 34 {
                     closed = true
-                    i = i + 1
-                    col = col + 1
+                    if has_esc && i > span_start {
+                      chunks = list.push(chunks, str.slice(src, span_start, i))
+                    }
                   } else {
                     if d == 10 {
                       dg_fatal(caps, "E_LEX_002", file, line, scol,
@@ -131,6 +156,10 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                                "unterminated string literal")
                     }
                     if d == 92 {
+                      has_esc = true
+                      if i > span_start {
+                        chunks = list.push(chunks, str.slice(src, span_start, i))
+                      }
                       i = i + 1
                       col = col + 1
                       mut e = -1
@@ -172,49 +201,95 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                       }
                       i = i + 1
                       col = col + 1
+                      span_start = i
                     } else {
-                      chunks = list.push(chunks, str.slice(src, i, i + 1))
                       i = i + 1
                       col = col + 1
                     }
                   }
                 }
+                mut sval = ""
+                if has_esc {
+                  sval = cm_join(chunks)
+                } else {
+                  sval = str.slice(src, span_start, i)
+                }
+                i = i + 1
+                col = col + 1
                 toks = list.push(toks, Tok { kind: 4,
-                  text: cm_join(chunks), line: line, col: scol,
+                  text: sval, line: line, col: scol,
                   file: file })
               } else {
-                let two = str.slice(src, i, i + 2)
                 mut kind = -1
                 mut plen = 1
-                if two == "->" { kind = 35 plen = 2 }
-                if two == "==" { kind = 38 plen = 2 }
-                if two == "!=" { kind = 39 plen = 2 }
-                if two == "<=" { kind = 41 plen = 2 }
-                if two == ">=" { kind = 43 plen = 2 }
-                if two == "&&" { kind = 50 plen = 2 }
-                if two == "||" { kind = 51 plen = 2 }
-                if kind < 0 {
-                  if c == 123 { kind = 24 }
-                  if c == 125 { kind = 25 }
-                  if c == 40 { kind = 26 }
-                  if c == 41 { kind = 27 }
-                  if c == 91 { kind = 28 }
-                  if c == 93 { kind = 29 }
-                  if c == 44 { kind = 30 }
-                  if c == 58 { kind = 31 }
-                  if c == 59 { kind = 32 }
-                  if c == 46 { kind = 33 }
-                  if c == 63 { kind = 34 }
-                  if c == 64 { kind = 36 }
-                  if c == 61 { kind = 37 }
-                  if c == 60 { kind = 40 }
-                  if c == 62 { kind = 42 }
-                  if c == 43 { kind = 44 }
-                  if c == 45 { kind = 45 }
-                  if c == 42 { kind = 46 }
-                  if c == 47 { kind = 47 }
-                  if c == 37 { kind = 48 }
-                  if c == 33 { kind = 49 }
+                if c == 45 {
+                  if i + 1 < n && str.byte_at(src, i + 1) == 62 {
+                    kind = 35 plen = 2
+                  } else {
+                    kind = 45
+                  }
+                } else {
+                  if c == 61 {
+                    if i + 1 < n && str.byte_at(src, i + 1) == 61 {
+                      kind = 38 plen = 2
+                    } else {
+                      kind = 37
+                    }
+                  } else {
+                    if c == 33 {
+                      if i + 1 < n && str.byte_at(src, i + 1) == 61 {
+                        kind = 39 plen = 2
+                      } else {
+                        kind = 49
+                      }
+                    } else {
+                      if c == 60 {
+                        if i + 1 < n && str.byte_at(src, i + 1) == 61 {
+                          kind = 41 plen = 2
+                        } else {
+                          kind = 40
+                        }
+                      } else {
+                        if c == 62 {
+                          if i + 1 < n && str.byte_at(src, i + 1) == 61 {
+                            kind = 43 plen = 2
+                          } else {
+                            kind = 42
+                          }
+                        } else {
+                          if c == 38 {
+                            if i + 1 < n && str.byte_at(src, i + 1) == 38 {
+                              kind = 50 plen = 2
+                            }
+                          } else {
+                            if c == 124 {
+                              if i + 1 < n && str.byte_at(src, i + 1) == 124 {
+                                kind = 51 plen = 2
+                              }
+                            } else {
+                              if c == 123 { kind = 24 } else {
+                              if c == 125 { kind = 25 } else {
+                              if c == 40 { kind = 26 } else {
+                              if c == 41 { kind = 27 } else {
+                              if c == 91 { kind = 28 } else {
+                              if c == 93 { kind = 29 } else {
+                              if c == 44 { kind = 30 } else {
+                              if c == 58 { kind = 31 } else {
+                              if c == 59 { kind = 32 } else {
+                              if c == 46 { kind = 33 } else {
+                              if c == 63 { kind = 34 } else {
+                              if c == 64 { kind = 36 } else {
+                              if c == 43 { kind = 44 } else {
+                              if c == 42 { kind = 46 } else {
+                              if c == 47 { kind = 47 } else {
+                              if c == 37 { kind = 48 }
+                              }}}}}}}}}}}}}}}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
                 if kind < 0 {
                   dg_fatal(caps, "E_LEX_001", file, line, scol,

@@ -718,12 +718,26 @@ fn ps_binary(caps: Caps, toks: List<Tok>, ps: PS, level: Int) -> PR
   effects [io.write, sys]
   requires true
 {
-  mut left: PR = PR { ps: ps, node: -1 }
-  if level < 5 {
-    left = ps_binary(caps, toks, ps, level + 1)
-  } else {
-    left = ps_unary(caps, toks, ps)
+  if level >= 5 {
+    let left = ps_unary(caps, toks, ps)
+    mut cur = left.ps
+    mut node = left.node
+    mut more = true
+    while more {
+      let t = ps_cur(toks, cur)
+      if t.kind == 46 || t.kind == 47 || t.kind == 48 {
+        cur = ps_advance(cur)
+        let right = ps_unary(caps, toks, cur)
+        let n = ps_node(right.ps, 22, t.text, 1, t, [node, right.node])
+        cur = n.ps
+        node = n.node
+      } else {
+        more = false
+      }
+    }
+    return PR { ps: cur, node: node }
   }
+  let left = ps_binary(caps, toks, ps, level + 1)
   mut cur = left.ps
   mut node = left.node
   mut more = true
@@ -731,14 +745,8 @@ fn ps_binary(caps: Caps, toks: List<Tok>, ps: PS, level: Int) -> PR
     let t = ps_cur(toks, cur)
     if ps_is_op(level, t.kind) {
       cur = ps_advance(cur)
-      mut right: PR = PR { ps: cur, node: -1 }
-      if level < 5 {
-        right = ps_binary(caps, toks, cur, level + 1)
-      } else {
-        right = ps_unary(caps, toks, cur)
-      }
-      cur = right.ps
-      let n = ps_node(cur, 22, t.text, 1, t, [node, right.node])
+      let right = ps_binary(caps, toks, cur, level + 1)
+      let n = ps_node(right.ps, 22, t.text, 1, t, [node, right.node])
       cur = n.ps
       node = n.node
     } else {
@@ -812,30 +820,35 @@ fn ps_file(caps: Caps, toks: List<Tok>, ps: PS) -> PR
 }
 
 // AST dump (same format as the C compiler's dump)
-fn ps_dump_rec(nodes: List<Node>, node: Int, depth: Int,
-               chunks: List<Str>) -> List<Str> {
+fn ps_dump_rec_ind(nodes: List<Node>, node: Int, indent: Str,
+                   chunks: List<Str>) -> List<Str> {
   let n = nodes[node]
   mut cur = chunks
-  mut indent = ""
-  mut i = 0
-  while i < depth {
-    indent = indent + "  "
-    i = i + 1
-  }
   mut head = indent + "(" + cm_kind_name(n.kind)
   if n.has_text == 1 { head = head + " " + n.text }
   if n.kids.len == 0 {
     return list.push(cur, head + ")\n")
   }
   cur = list.push(cur, head + "\n")
+  let next_indent = indent + "  "
   mut j = 0
   while j < n.kids.len {
-    cur = ps_dump_rec(nodes, n.kids[j], depth + 1, cur)
+    cur = ps_dump_rec_ind(nodes, n.kids[j], next_indent, cur)
     j = j + 1
   }
   cur = list.push(cur, indent + ")\n")
   return cur
 }
+fn ps_dump_rec(nodes: List<Node>, node: Int, depth: Int,
+               chunks: List<Str>) -> List<Str> {
+  mut indent = ""
+  mut i = 0
+  while i < depth {
+    indent = indent + "  "
+    i = i + 1
+  }
+  return ps_dump_rec_ind(nodes, node, indent, chunks)
+}
 fn ps_dump(nodes: List<Node>, root: Int) -> Str {
-  return cm_join(ps_dump_rec(nodes, root, 0, []))
+  return cm_join(ps_dump_rec_ind(nodes, root, "", []))
 }

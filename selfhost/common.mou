@@ -32,12 +32,49 @@ struct Ctx { nodes: List<Node>, types: List<Ty>, fns: List<FnI>,
 // 22 binary 23 unary 24 call 25 member 26 index 27 try 28 list
 // 29 struct_lit 30 import 31 break 32 continue
 fn cm_kind_name(k: Int) -> Str {
-  let names = ["program_decl", "budget", "caps", "fn", "struct", "param",
-    "effect", "field", "type", "let", "return", "require", "ensure", "if",
-    "while", "assign", "expr_stmt", "int", "float", "str", "bool", "ident",
-    "binary", "unary", "call", "member", "index", "try", "list",
-    "struct_lit", "import", "break", "continue"]
-  return names[k]
+  if k < 16 {
+    if k < 8 {
+      if k == 0 { return "program_decl" }
+      if k == 1 { return "budget" }
+      if k == 2 { return "caps" }
+      if k == 3 { return "fn" }
+      if k == 4 { return "struct" }
+      if k == 5 { return "param" }
+      if k == 6 { return "effect" }
+      if k == 7 { return "field" }
+    } else {
+      if k == 8 { return "type" }
+      if k == 9 { return "let" }
+      if k == 10 { return "return" }
+      if k == 11 { return "require" }
+      if k == 12 { return "ensure" }
+      if k == 13 { return "if" }
+      if k == 14 { return "while" }
+      if k == 15 { return "assign" }
+    }
+  } else {
+    if k < 24 {
+      if k == 16 { return "expr_stmt" }
+      if k == 17 { return "int" }
+      if k == 18 { return "float" }
+      if k == 19 { return "str" }
+      if k == 20 { return "bool" }
+      if k == 21 { return "ident" }
+      if k == 22 { return "binary" }
+      if k == 23 { return "unary" }
+    } else {
+      if k == 24 { return "call" }
+      if k == 25 { return "member" }
+      if k == 26 { return "index" }
+      if k == 27 { return "try" }
+      if k == 28 { return "list" }
+      if k == 29 { return "struct_lit" }
+      if k == 30 { return "import" }
+      if k == 31 { return "break" }
+      if k == 32 { return "continue" }
+    }
+  }
+  return ""
 }
 
 // Token kinds: 0 EOF 1 IDENT 2 INT 3 FLOAT 4 STR 5 PROGRAM 6 BUDGET
@@ -71,22 +108,9 @@ fn cm_ends(s: Str, suf: Str) -> Bool {
   return str.slice(s, s.len - suf.len, s.len) == suf
 }
 fn cm_join(chunks: List<Str>) -> Str {
-  mut cur = chunks
-  if cur.len == 0 { return "" }
-  while cur.len > 1 {
-    mut next: List<Str> = []
-    mut i = 0
-    while i < cur.len {
-      if i + 1 < cur.len {
-        next = list.push(next, cur[i] + cur[i + 1])
-      } else {
-        next = list.push(next, cur[i])
-      }
-      i = i + 2
-    }
-    cur = next
-  }
-  return cur[0]
+  if chunks.len == 0 { return "" }
+  if chunks.len == 1 { return chunks[0] }
+  return str.join(chunks, "")
 }
 fn cm_contains_int(xs: List<Int>, v: Int) -> Bool {
   mut i = 0
@@ -99,29 +123,35 @@ fn cm_contains_int(xs: List<Int>, v: Int) -> Bool {
 
 // ---------- diagnostics (byte-identical to the C compiler) ----------
 fn dg_escape(s: Str) -> Str {
-  mut chunks: List<Str> = []
+  let n = s.len
   mut i = 0
-  while i < s.len {
+  mut start = 0
+  mut chunks: List<Str> = []
+  mut dirty = false
+  while i < n {
     let c = str.byte_at(s, i)
-    if c == 34 {
-      chunks = list.push(chunks, "\\\"")
-    } else {
-      if c == 92 {
-        chunks = list.push(chunks, "\\\\")
+    if c == 34 || c == 92 || c < 32 {
+      dirty = true
+      if i > start { chunks = list.push(chunks, str.slice(s, start, i)) }
+      if c == 34 {
+        chunks = list.push(chunks, "\\\"")
       } else {
-        if c == 10 {
-          chunks = list.push(chunks, "\\n")
+        if c == 92 {
+          chunks = list.push(chunks, "\\\\")
         } else {
-          if c < 32 {
-            chunks = list.push(chunks, "\\u00" + cm_hex2(c))
+          if c == 10 {
+            chunks = list.push(chunks, "\\n")
           } else {
-            chunks = list.push(chunks, str.slice(s, i, i + 1))
+            chunks = list.push(chunks, "\\u00" + cm_hex2(c))
           }
         }
       }
+      start = i + 1
     }
     i = i + 1
   }
+  if !dirty { return s }
+  if start < n { chunks = list.push(chunks, str.slice(s, start, n)) }
   return cm_join(chunks)
 }
 fn cm_hex_digit(d: Int) -> Str {
@@ -163,6 +193,9 @@ fn dg_fatal(caps: Caps, code: Str, file: Str, line: Int, col: Int,
 fn cm_normalize(path: Str) -> Str {
   let absolute = path.len > 0 && str.byte_at(path, 0) == 47
   mut comps: List<Str> = []
+  mut prev: List<Int> = []
+  mut top = -1
+  mut depth = 0
   mut i = 0
   while i <= path.len {
     mut j = str.find(path, "/", i)
@@ -170,37 +203,41 @@ fn cm_normalize(path: Str) -> Str {
     let tok = str.slice(path, i, j)
     if tok.len > 0 && tok != "." {
       if tok == ".." {
-        if comps.len > 0 && comps[comps.len - 1] != ".." {
-          mut kept: List<Str> = []
-          mut q = 0
-          while q < comps.len - 1 {
-            kept = list.push(kept, comps[q])
-            q = q + 1
-          }
-          comps = kept
+        if top >= 0 && comps[top] != ".." {
+          top = prev[top]
+          depth = depth - 1
         } else {
-          if absolute {
-            // ".." at the root is dropped
-          } else {
-            if comps.len < 512 { comps = list.push(comps, "..") }
+          if !absolute && depth < 512 {
+            prev = list.push(prev, top)
+            comps = list.push(comps, "..")
+            top = comps.len - 1
+            depth = depth + 1
           }
         }
       } else {
-        if comps.len < 512 { comps = list.push(comps, tok) }
+        if depth < 512 {
+          prev = list.push(prev, top)
+          comps = list.push(comps, tok)
+          top = comps.len - 1
+          depth = depth + 1
+        }
       }
     }
     if j >= path.len { i = path.len + 1 } else { i = j + 1 }
   }
-  mut out = ""
-  if absolute { out = "/" }
-  mut q = 0
-  while q < comps.len {
-    if q > 0 { out = out + "/" }
-    out = out + comps[q]
-    q = q + 1
+  if top < 0 {
+    if absolute { return "/" }
+    return "."
   }
-  if out.len == 0 { return "." }
-  return out
+  mut rev: List<Str> = []
+  mut cur = top
+  while cur >= 0 {
+    rev = list.push(rev, comps[cur])
+    cur = prev[cur]
+  }
+  let joined = str.join(list.reverse(rev), "/")
+  if absolute { return "/" + joined }
+  return joined
 }
 fn cm_dir_of(path: Str) -> Str {
   mut slash = -1
@@ -312,13 +349,8 @@ fn cm_parse_strtoll(text: Str) -> Pair {
 fn bn_norm(a: List<Int>) -> List<Int> {
   mut n = a.len
   while n > 0 && a[n - 1] == 0 { n = n - 1 }
-  mut out: List<Int> = []
-  mut i = 0
-  while i < n {
-    out = list.push(out, a[i])
-    i = i + 1
-  }
-  return out
+  if n == a.len { return a }
+  return list.slice(a, 0, n)
 }
 fn bn_from_digits(digits: Str) -> List<Int> {
   mut out: List<Int> = []
@@ -446,6 +478,19 @@ fn cm_pow2_int(n: Int) -> Int {
   }
   return v
 }
+fn bn_shr1(a: List<Int>) -> List<Int> {
+  mut rev: List<Int> = []
+  mut rem = 0
+  mut i = a.len - 1
+  while i >= 0 {
+    let v = rem * 1000000000 + a[i]
+    let q = v / 2
+    if q != 0 || rev.len > 0 { rev = list.push(rev, q) }
+    rem = v % 2
+    i = i - 1
+  }
+  return list.reverse(rev)
+}
 fn cm_float_bits_hex(text: Str) -> Str {
   mut intpart = ""
   mut fracpart = ""
@@ -456,12 +501,24 @@ fn cm_float_bits_hex(text: Str) -> Str {
     intpart = str.slice(text, 0, dot)
     fracpart = str.slice(text, dot + 1, text.len)
   }
-  mut digits = ""
+  mut dchunks: List<Str> = []
+  mut dstart = 0
+  mut ddirty = false
   mut i = 0
   while i < intpart.len {
-    let c = str.byte_at(intpart, i)
-    if cm_is_digit(c) { digits = digits + str.slice(intpart, i, i + 1) }
+    if !cm_is_digit(str.byte_at(intpart, i)) {
+      ddirty = true
+      if i > dstart { dchunks = list.push(dchunks, str.slice(intpart, dstart, i)) }
+      dstart = i + 1
+    }
     i = i + 1
+  }
+  mut digits = intpart
+  if ddirty {
+    if dstart < intpart.len {
+      dchunks = list.push(dchunks, str.slice(intpart, dstart, intpart.len))
+    }
+    digits = cm_join(dchunks)
   }
   digits = digits + fracpart
   mut k = fracpart.len
@@ -469,13 +526,14 @@ fn cm_float_bits_hex(text: Str) -> Str {
   while start < digits.len && str.byte_at(digits, start) == 48 {
     start = start + 1
   }
-  digits = str.slice(digits, start, digits.len)
-  if digits.len == 0 { return "0" }
-  while k > 0 && digits.len > 1 &&
-        str.byte_at(digits, digits.len - 1) == 48 {
-    digits = str.slice(digits, 0, digits.len - 1)
+  if start >= digits.len { return "0" }
+  mut end = digits.len
+  while k > 0 && end - start > 1 &&
+        str.byte_at(digits, end - 1) == 48 {
+    end = end - 1
     k = k - 1
   }
+  digits = str.slice(digits, start, end)
   let n = bn_from_digits(digits)
   let m = bn_pow10(k)
   let d = bn_digits10(n) - bn_digits10(m)
@@ -502,25 +560,27 @@ fn cm_float_bits_hex(text: Str) -> Str {
     a = n
     b = bn_shl_bits(m, 0 - s)
   }
+  mut bs = bn_shl_bits(b, 53)
   mut q = 0
   mut bit = 53
   while bit >= 0 {
-    let bs = bn_shl_bits(b, bit)
+    q = q * 2
     if bn_cmp(a, bs) >= 0 {
       a = bn_sub(a, bs)
-      q = q + cm_pow2_int(bit)
+      q = q + 1
     }
+    if bit > 0 { bs = bn_shr1(bs) }
     bit = bit - 1
   }
   let twice = bn_cmp(bn_shl_bits(a, 1), b)
   if twice > 0 || (twice == 0 && q % 2 == 1) { q = q + 1 }
   if expfield > 0 {
-    if q == cm_pow2_int(53) {
-      q = cm_pow2_int(52)
+    if q == 9007199254740992 {
+      q = 4503599627370496
       expfield = expfield + 1
       if expfield >= 2047 { return "7ff0000000000000" }
     }
-    let mant = q - cm_pow2_int(52)
+    let mant = q - 4503599627370496
     let hi = expfield * 1048576 + mant / 4294967296
     let lo = mant % 4294967296
     return cm_hex_min(hi, lo)
