@@ -40,7 +40,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read]
 }
 ```
 
-真实任务示例：`apps/ssd_watch.mou` 抓 TrendForce SSD/NAND 行情出报告。
+真实任务形态见 `examples/price_watch.mou`：限定域名抓价格、出报告。
 
 ## 跑起来
 

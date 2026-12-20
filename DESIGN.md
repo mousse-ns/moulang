@@ -331,11 +331,11 @@ list 排序比较器（抽键排序）、列目录。摩擦记录见下。
 京东搜索 302 无结构化数据、Amazon 503 反爬、TrendForce NAND 页
 `https://www.trendforce.com/price/flash/flash_spot` curl 直达 200
 （180,124 字节，含 PC-Client OEM SSD 合约价表与 NAND wafer 现货表）。
-`apps/ssd_watch.mou`（import `apps/ssd_parse.mou`，多文件实演）：
+SSD 行情程序（多文件实演，2026-12-20 已移出仓库——特解不进远程仓，通解示例见 examples/price_watch.mou）：
 net 能力只许 www.trendforce.com，解析 1TB/512GB/256GB 的
 High/Low/Average 与 512/256/128Gb TLC wafer session average，
 价格全程整数分，报告写 `build/ssd_report.md`（io.write_dir）并打印；
-`offline` 参数改读 `apps/ssd_snapshot.html`（2026-12-20 抓取的真实
+`offline` 参数改读本地快照（2026-12-20 抓取的真实
 页面两张表节选，5,088 字节）供离线验收进 make test。
 证据：live 双后端各跑一次 stdout 与报告文件逐字节一致
 （1TB 385.00/270.00/335.13，512GB 225.00/170.00/206.88，

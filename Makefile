@@ -38,7 +38,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
-	         apps/ssd_watch.mou; do \
+	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
 	done; \
@@ -84,7 +84,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	if ./mouc "$$TMP/big.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS big-struct-80-fields"; else echo "FAIL big-struct-80-fields"; cat "$$TMP/err"; fail=1; fi; \
 	python3 -c "print('fn f() -> Int effects [' + ', '.join(['net']*20) + '] requires true { return 1 }')" > "$$TMP/effects.mou"; \
 	if ./mouc "$$TMP/effects.mou" > /dev/null 2>"$$TMP/err"; then echo "PASS many-effects"; else echo "FAIL many-effects"; cat "$$TMP/err"; fail=1; fi; \
-	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou tests/m3_*.mou tests/m5_*.mou tests/m5_mod/main.mou apps/ssd_watch.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
+	for f in examples/price_watch.mou tests/ok_*.mou tests/err_*.mou tests/m3_*.mou tests/m5_*.mou tests/m5_mod/main.mou examples/price_watch.mou "$$TMP/long.mou" "$$TMP/big.mou"; do \
 	  ASAN_OPTIONS=detect_leaks=0 ./mouc_asan $$f > /dev/null 2>"$$TMP/err"; \
 	  if grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
 	    echo "FAIL asan $$f"; cat "$$TMP/err"; fail=1; \
