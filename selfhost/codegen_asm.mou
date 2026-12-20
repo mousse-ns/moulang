@@ -241,7 +241,15 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         cur = ag_lea_slot(cur, regs[i], ag_temp_off(cur, tr.id + i))
         i = i + 1
       }
-      cur = ag_emit(cur, "    call mou_asm_" + mod + "_" + m + "\n")
+      mut fname = "mou_asm_" + mod + "_" + m
+      if mod == "list" && (m == "sum" || m == "min" || m == "max") {
+        if ctx.types[ctx.ty_of[node]].kind == 2 {
+          fname = fname + "_float"
+        } else {
+          fname = fname + "_int"
+        }
+      }
+      cur = ag_emit(cur, "    call " + fname + "\n")
       return ag_temp_release(cur, nargs)
     }
     let bt = ctx.ty_of[base]

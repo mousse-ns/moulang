@@ -346,7 +346,15 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         cur = cg_unbox_var(ctx, cur, "_or" + tr.id.str, ctx.ty_of[node])
         return cg_emit(cur, "; })")
       }
-      mut cur = cg_emit(cs, "mou_" + mod + "_" + m + "(")
+      mut fname = "mou_" + mod + "_" + m
+      if mod == "list" && (m == "sum" || m == "min" || m == "max") {
+        if ctx.types[ctx.ty_of[node]].kind == 2 {
+          fname = fname + "_float"
+        } else {
+          fname = fname + "_int"
+        }
+      }
+      mut cur = cg_emit(cs, fname + "(")
       mut i = 1
       while i < n.kids.len {
         if i > 1 { cur = cg_emit(cur, ", ") }

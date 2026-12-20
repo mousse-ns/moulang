@@ -433,7 +433,7 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
   }
   let bi = ["ok", "err", "some", "none", "unit", "json", "map", "str",
             "list", "err", "option", "result", "int", "float", "time",
-            "re"]
+            "re", "csv", "html"]
   i = 0
   while i < bi.len && pool.len < 256 {
     pool = list.push(pool, bi[i])
@@ -448,7 +448,8 @@ fn sm_is_module(name: Str) -> Bool {
   return name == "json" || name == "map" || name == "str" ||
     name == "list" || name == "err" || name == "option" ||
     name == "result" || name == "int" || name == "float" ||
-    name == "time" || name == "re"
+    name == "time" || name == "re" || name == "csv" ||
+    name == "html"
 }
 
 fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
@@ -923,6 +924,23 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
                           [jr.ty, 4, jr.ty], what)
       return sm_result_ty(cur, jr.ty)
     }
+    if m == "stringify_pretty" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty, 1], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "items" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return sm_ty_make(cur, 7, "List", jr.ty, -1)
+    }
+    mut ginner = -1
+    if m == "get_int" { ginner = 1 }
+    if m == "get_str" { ginner = 4 }
+    if m == "get_float" { ginner = 2 }
+    if m == "get_bool" { ginner = 3 }
+    if ginner >= 0 {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty, 4], what)
+      return sm_result_ty(cur, ginner)
+    }
   }
   if mod == "str" {
     if m == "find" {
@@ -984,28 +1002,65 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
       return sm_ty_make(cur, 7, "List", 4, -1)
     }
+    if m == "pad_left" || m == "pad_right" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 1, 4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "repeat" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 1], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "format" {
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      cur = sm_check_args(caps, nodes, lt.ss, node, 1, [4, lt.ty], what)
+      return CR { ss: cur, ty: 4 }
+    }
   }
-  if mod == "int" && m == "to_float" {
-    cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
-    return CR { ss: cur, ty: 2 }
+  if mod == "int" {
+    if m == "to_float" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
+      return CR { ss: cur, ty: 2 }
+    }
+    if m == "abs" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
+      return CR { ss: cur, ty: 1 }
+    }
+    if m == "min" || m == "max" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [1, 1], what)
+      return CR { ss: cur, ty: 1 }
+    }
   }
   if mod == "float" {
     if m == "to_int" {
       cur = sm_check_args(caps, nodes, cur, node, 1, [2], what)
       return CR { ss: cur, ty: 1 }
     }
-    if m == "format_fixed" {
+    if m == "format_fixed" || m == "format_signed" {
       cur = sm_check_args(caps, nodes, cur, node, 1, [2, 1], what)
       return CR { ss: cur, ty: 4 }
+    }
+    if m == "abs" || m == "floor" || m == "ceil" || m == "sqrt" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [2], what)
+      return CR { ss: cur, ty: 2 }
+    }
+    if m == "min" || m == "max" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [2, 2], what)
+      return CR { ss: cur, ty: 2 }
+    }
+    if m == "round" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [2, 1], what)
+      return CR { ss: cur, ty: 2 }
     }
   }
   if mod == "list" && (m == "push" || m == "sort" || m == "sort_by" ||
      m == "slice" || m == "reverse" || m == "remove" ||
-     m == "contains" || m == "index_of") {
+     m == "contains" || m == "index_of" || m == "unique" ||
+     m == "sum" || m == "min" || m == "max") {
     if n.kids.len < 2 {
       mut want: List<Int> = [0]
       if m == "slice" { want = [0, 0, 0] }
-      if m != "sort" && m != "reverse" && m != "slice" {
+      if m != "sort" && m != "reverse" && m != "slice" &&
+         m != "unique" && m != "sum" && m != "min" && m != "max" {
         want = [0, 0]
       }
       cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
@@ -1021,10 +1076,12 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
         "[]", "", 0, what + ": expected List, found non-List")
     }
     if m == "slice" || m == "reverse" || m == "remove" ||
-       m == "contains" || m == "index_of" {
+       m == "contains" || m == "index_of" || m == "unique" ||
+       m == "sum" || m == "min" || m == "max" {
       mut nargs = 2
       if m == "slice" { nargs = 3 }
-      if m == "reverse" { nargs = 1 }
+      if m == "reverse" || m == "unique" || m == "sum" ||
+         m == "min" || m == "max" { nargs = 1 }
       if n.kids.len != nargs + 1 {
         mut exp = "two arguments"
         if nargs == 3 { exp = "three arguments" }
@@ -1043,6 +1100,13 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
         if m == "index_of" {
           hint = "list.index_of(xs, value) returns the first " +
             "index or -1"
+        }
+        if m == "unique" {
+          hint = "list.unique(xs) keeps first occurrences"
+        }
+        if m == "sum" || m == "min" || m == "max" {
+          hint = "list.sum/min/max(xs) aggregate a List<Int> or " +
+            "List<Float>"
         }
         cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
           exp, hint, "[]", "", 0, what + " takes " + nargs.str +
@@ -1074,6 +1138,21 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       }
       if m == "contains" { return CR { ss: cur, ty: 3 } }
       if m == "index_of" { return CR { ss: cur, ty: 1 } }
+      if m == "sum" || m == "min" || m == "max" {
+        if cur.types[lt].kind == 7 {
+          let ek = cur.types[cur.types[lt].a].kind
+          if ek != 1 && ek != 2 && ek != 0 {
+            let es = sm_type_str(cur.types, cur.types[lt].a, 160)
+            cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002",
+              n.kids[1], "List<Int> or List<Float>",
+              "list.sum/min/max aggregate numbers only", "[]", "", 0,
+              what + " does not aggregate List<" + es + ">")
+            return CR { ss: cur, ty: 0 }
+          }
+          if ek == 2 { return CR { ss: cur, ty: 2 } }
+        }
+        return CR { ss: cur, ty: 1 }
+      }
       if cur.types[lt].kind == 7 { return CR { ss: cur, ty: lt } }
       return sm_ty_make(cur, 7, "List", 0, -1)
     }
@@ -1236,6 +1315,84 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     }
     return sm_ty_make(cur, 7, "List", 4, -1)
   }
+  if mod == "map" && (m == "values" || m == "keys_by_value" ||
+     m == "remove" || m == "bump") {
+    mut nargs = 3
+    if m == "values" || m == "keys_by_value" { nargs = 1 }
+    if m == "remove" { nargs = 2 }
+    if n.kids.len < 2 {
+      mut want: List<Int> = [0, 0, 0]
+      if nargs == 1 { want = [0] }
+      if nargs == 2 { want = [0, 0] }
+      cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
+      return CR { ss: cur, ty: 0 }
+    }
+    let mr = sm_check_expr(caps, nodes, cur, n.kids[1])
+    cur = mr.ss
+    let mt = mr.ty
+    if cur.types[mt].kind != 8 && cur.types[mt].kind != 0 {
+      cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
+        "Map", "map functions take a Map as first argument", "[]", "",
+        0, what + ": expected Map, found non-Map")
+    }
+    if (m == "bump" || m == "keys_by_value") &&
+       cur.types[mt].kind == 8 {
+      let vk = cur.types[cur.types[mt].b].kind
+      if vk != 1 && vk != 0 {
+        let es = sm_type_str(cur.types, cur.types[mt].b, 160)
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002",
+          n.kids[1], "Map<Str, Int>",
+          "map.bump/keys_by_value count Int values (Counter)",
+          "[]", "", 0, what + ": expected Map<Str, Int>, found " +
+          "Map<Str, " + es + ">")
+      }
+    }
+    if n.kids.len != nargs + 1 {
+      mut exp = "three arguments"
+      if nargs == 1 { exp = "one argument" }
+      if nargs == 2 { exp = "two arguments" }
+      mut hint = "map.bump(m, key, by) adds by to the Int count"
+      if m == "values" {
+        hint = "map.values(m) returns values in ascending key order"
+      }
+      if m == "keys_by_value" {
+        hint = "map.keys_by_value(m) orders keys by Int value " +
+          "descending, ties by key"
+      }
+      if m == "remove" {
+        hint = "map.remove(m, key) returns a new map without the key"
+      }
+      cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
+        exp, hint, "[]", "", 0, what + " takes " + nargs.str +
+        " argument(s), found " + (n.kids.len - 1).str)
+    }
+    if n.kids.len > 2 {
+      let kr = sm_check_expr(caps, nodes, cur, n.kids[2])
+      cur = sm_expect_type(caps, nodes, kr.ss, n.kids[2], 4, kr.ty,
+                           what + " key")
+    }
+    if n.kids.len > 3 {
+      let vr = sm_check_expr(caps, nodes, cur, n.kids[3])
+      cur = sm_expect_type(caps, nodes, vr.ss, n.kids[3], 1, vr.ty,
+                           "map.bump by")
+    }
+    mut i = nargs + 1
+    while i < n.kids.len {
+      let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+      cur = r.ss
+      i = i + 1
+    }
+    if m == "values" {
+      mut vt = 0
+      if cur.types[mt].kind == 8 { vt = cur.types[mt].b }
+      return sm_ty_make(cur, 7, "List", vt, -1)
+    }
+    if m == "keys_by_value" {
+      return sm_ty_make(cur, 7, "List", 4, -1)
+    }
+    if cur.types[mt].kind == 8 { return CR { ss: cur, ty: mt } }
+    return sm_ty_make(cur, 8, "Map", 4, 0)
+  }
   if mod == "err" && m == "make" {
     cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
     return sm_named_ty(cur, "Err")
@@ -1357,6 +1514,36 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4, 4], what)
       return sm_result_ty(cur, 4)
     }
+    if m == "captures" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      return sm_result_ty(lt.ss, lt.ty)
+    }
+    if m == "find_captures" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      let inner = sm_ty_make(cur, 7, "List", 4, -1)
+      let lt = sm_ty_make(inner.ss, 7, "List", inner.ty, -1)
+      return sm_result_ty(lt.ss, lt.ty)
+    }
+  }
+  if mod == "csv" {
+    if m == "parse" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      let inner = sm_ty_make(cur, 7, "List", 4, -1)
+      let lt = sm_ty_make(inner.ss, 7, "List", inner.ty, -1)
+      return sm_result_ty(lt.ss, lt.ty)
+    }
+    if m == "format_row" {
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty], what)
+      return CR { ss: cur, ty: 4 }
+    }
+  }
+  if mod == "html" {
+    if m == "unescape" || m == "strip_tags" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return CR { ss: cur, ty: 4 }
+    }
   }
   let pool = ["int", "str", "float", "bool", "empty", "put", "keys",
     "find", "slice", "byte_at", "intern", "to_int", "push", "sort",
@@ -1367,10 +1554,15 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     "reverse", "remove", "index_of", "stringify", "type_of",
     "is_null", "from_str", "from_int", "from_float", "from_bool",
     "null", "object", "array", "error", "is_some", "is_none",
-    "format", "find_all", "is_match"]
+    "format", "find_all", "is_match", "stringify_pretty", "items",
+    "get_int", "get_str", "get_float", "get_bool", "pad_left",
+    "pad_right", "repeat", "abs", "min", "max", "floor", "ceil",
+    "sqrt", "round", "format_signed", "unique", "sum", "bump",
+    "values", "keys_by_value", "captures", "find_captures",
+    "unescape", "strip_tags", "format_row"]
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", callee,
     "known module function",
-    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace; list: push/sort/sort_by/slice/reverse/remove/contains/index_of; map: empty/put/keys; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float; float: to_int/format_fixed; time: format/parse; re: find_all/is_match/replace",
+    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/stringify_pretty/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put/items/get_int/get_str/get_float/get_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace/pad_left/pad_right/repeat/format; list: push/sort/sort_by/slice/reverse/remove/contains/index_of/unique/sum/min/max; map: empty/put/keys/values/remove/bump/keys_by_value; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float/abs/min/max; float: to_int/format_fixed/format_signed/abs/min/max/floor/ceil/round/sqrt; time: format/parse; re: find_all/is_match/replace/captures/find_captures; csv: parse/format_row; html: unescape/strip_tags",
     sm_candidates(m, pool), "", 0,
     "unknown function '" + mod + "." + m + "'")
   mut i = 1

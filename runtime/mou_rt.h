@@ -306,6 +306,48 @@ MouResult mou_re_find_all(MouStr text, MouStr pattern);
 MouResult mou_re_is_match(MouStr text, MouStr pattern);
 MouResult mou_re_replace(MouStr text, MouStr pattern, MouStr repl);
 
+/* generality round 3: csv/html modules, Counter helpers, json
+   pretty/items/get_*, pad/repeat/format, math, list aggregates,
+   regex capture extraction. See SPEC_FOR_AI.md for semantics. */
+MouResult mou_csv_parse(MouStr body);
+MouStr mou_csv_format_row(MouList fields);
+MouStr mou_html_unescape(MouStr s);
+MouStr mou_html_strip_tags(MouStr s);
+MouMap mou_map_bump(MouMap m, MouStr key, int64_t by);
+MouList mou_map_values(MouMap m);
+MouMap mou_map_remove(MouMap m, MouStr key);
+MouList mou_map_keys_by_value(MouMap m);
+MouList mou_list_unique(MouList xs);
+int64_t mou_list_sum_int(MouList xs);
+double mou_list_sum_float(MouList xs);
+int64_t mou_list_min_int(MouList xs);
+int64_t mou_list_max_int(MouList xs);
+double mou_list_min_float(MouList xs);
+double mou_list_max_float(MouList xs);
+MouStr mou_json_stringify_pretty(MouJson j, int64_t indent);
+MouList mou_json_items(MouJson j);
+MouResult mou_json_get_int(MouJson j, MouStr key);
+MouResult mou_json_get_str(MouJson j, MouStr key);
+MouResult mou_json_get_float(MouJson j, MouStr key);
+MouResult mou_json_get_bool(MouJson j, MouStr key);
+MouStr mou_str_pad_left(MouStr s, int64_t width, MouStr fill);
+MouStr mou_str_pad_right(MouStr s, int64_t width, MouStr fill);
+MouStr mou_str_repeat(MouStr s, int64_t n);
+MouStr mou_str_format(MouStr tmpl, MouList args);
+int64_t mou_int_abs(int64_t v);
+int64_t mou_int_min(int64_t a, int64_t b);
+int64_t mou_int_max(int64_t a, int64_t b);
+double mou_float_abs(double v);
+double mou_float_min(double a, double b);
+double mou_float_max(double a, double b);
+double mou_float_floor(double v);
+double mou_float_ceil(double v);
+double mou_float_sqrt(double v);
+double mou_float_round(double v, int64_t digits);
+MouStr mou_float_format_signed(double v, int64_t digits);
+MouResult mou_re_captures(MouStr text, MouStr pattern);
+MouResult mou_re_find_captures(MouStr text, MouStr pattern);
+
 /* deferred body-ensure checks (ensure mentioning `result`): registered
    when the ensure statement executes, with captured variable values,
    and run in registration order at the function's epilogue. */
@@ -450,5 +492,43 @@ void mou_asm_cap_net_request(MouVal *out, MouVal *cap, MouVal *method,
                              MouVal *url, MouVal *body,
                              MouVal *headers);
 void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value);
+void mou_asm_int_abs(MouVal *out, MouVal *v);
+void mou_asm_int_min(MouVal *out, MouVal *a, MouVal *b);
+void mou_asm_int_max(MouVal *out, MouVal *a, MouVal *b);
+void mou_asm_float_abs(MouVal *out, MouVal *v);
+void mou_asm_float_min(MouVal *out, MouVal *a, MouVal *b);
+void mou_asm_float_max(MouVal *out, MouVal *a, MouVal *b);
+void mou_asm_float_floor(MouVal *out, MouVal *v);
+void mou_asm_float_ceil(MouVal *out, MouVal *v);
+void mou_asm_float_sqrt(MouVal *out, MouVal *v);
+void mou_asm_float_round(MouVal *out, MouVal *v, MouVal *digits);
+void mou_asm_float_format_signed(MouVal *out, MouVal *v, MouVal *digits);
+void mou_asm_str_pad_left(MouVal *out, MouVal *s, MouVal *width, MouVal *fill);
+void mou_asm_str_pad_right(MouVal *out, MouVal *s, MouVal *width, MouVal *fill);
+void mou_asm_str_repeat(MouVal *out, MouVal *s, MouVal *n);
+void mou_asm_str_format(MouVal *out, MouVal *tmpl, MouVal *args);
+void mou_asm_list_unique(MouVal *out, MouVal *xs);
+void mou_asm_list_sum_int(MouVal *out, MouVal *xs);
+void mou_asm_list_sum_float(MouVal *out, MouVal *xs);
+void mou_asm_list_min_int(MouVal *out, MouVal *xs);
+void mou_asm_list_min_float(MouVal *out, MouVal *xs);
+void mou_asm_list_max_int(MouVal *out, MouVal *xs);
+void mou_asm_list_max_float(MouVal *out, MouVal *xs);
+void mou_asm_map_bump(MouVal *out, MouVal *m, MouVal *key, MouVal *by);
+void mou_asm_map_values(MouVal *out, MouVal *m);
+void mou_asm_map_remove(MouVal *out, MouVal *m, MouVal *key);
+void mou_asm_map_keys_by_value(MouVal *out, MouVal *m);
+void mou_asm_json_stringify_pretty(MouVal *out, MouVal *j, MouVal *indent);
+void mou_asm_json_items(MouVal *out, MouVal *j);
+void mou_asm_json_get_int(MouVal *out, MouVal *j, MouVal *key);
+void mou_asm_json_get_str(MouVal *out, MouVal *j, MouVal *key);
+void mou_asm_json_get_float(MouVal *out, MouVal *j, MouVal *key);
+void mou_asm_json_get_bool(MouVal *out, MouVal *j, MouVal *key);
+void mou_asm_csv_parse(MouVal *out, MouVal *body);
+void mou_asm_csv_format_row(MouVal *out, MouVal *fields);
+void mou_asm_html_unescape(MouVal *out, MouVal *s);
+void mou_asm_html_strip_tags(MouVal *out, MouVal *s);
+void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat);
+void mou_asm_re_find_captures(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

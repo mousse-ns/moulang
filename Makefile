@@ -38,7 +38,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
-         tests/m11_stdlib.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou \
+         tests/m11_stdlib.mou tests/m12_stdlib.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -151,6 +151,14 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	   grep -q 'm11 failures=\[\]' "$$TMP/out"; then \
 	  echo "PASS m11 stdlib (both backends)"; \
 	else echo "FAIL m11 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m12_stdlib.mou -o build/m12_stdlib 2>"$$TMP/err" && \
+   ./build/m12_stdlib > "$$TMP/out" 2>"$$TMP/err" && \
+   grep -q 'm12 failures=\[\]' "$$TMP/out" && \
+   ./mouc build --backend=asm tests/m12_stdlib.mou -o build/m12_stdlib_asm 2>"$$TMP/err" && \
+   ./build/m12_stdlib_asm > "$$TMP/out" 2>"$$TMP/err" && \
+   grep -q 'm12 failures=\[\]' "$$TMP/out"; then \
+  echo "PASS m12 stdlib round3 (both backends)"; \
+else echo "FAIL m12 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if ./mouc build tests/m11_for.mou -o "$$TMP/m11for" 2>"$$TMP/err" && "$$TMP/m11for" | grep -q 'm11_for failures=\[\]'; then echo "PASS m11 for/break/continue"; else cat "$$TMP/err"; echo "FAIL m11 for"; fail=1; fi; \
 	mkdir -p "$$TMP/m11io"; \
 	if ./mouc build --backend=asm tests/m11_io.mou -o "$$TMP/m11io/prog" 2>"$$TMP/err" && \
@@ -160,7 +168,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	else echo "FAIL m11 io"; cat "$$TMP/m11io/out.txt" "$$TMP/m11io/err.txt" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_m11_net.sh > "$$TMP/m11net.log" 2>&1; then cat "$$TMP/m11net.log"; else cat "$$TMP/m11net.log"; echo "FAIL m11 net suite"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
-	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
+	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q hello-proc "$$TMP/out" && ! grep -qE 'AddressSanitizer|runtime error' "$$TMP/err"; then \
 	  echo "PASS m3 proc asan-runtime"; else echo "FAIL m3 proc asan-runtime"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \

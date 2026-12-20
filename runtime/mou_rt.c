@@ -120,6 +120,12 @@ static const char *mou_fix_hint(const char *code) {
   if (!strcmp(code, "E_STR_001"))
     return "pass a plain number string (optional '-', digits, "
            "optional fraction for to_float); trim/split first";
+  if (!strcmp(code, "E_STR_002"))
+    return "match {} placeholders to arguments one for one; "
+           "escape literal braces as {{ and }}";
+  if (!strcmp(code, "E_CSV_001"))
+    return "check the CSV quoting: a quoted field must close "
+           "with a double quote before end of input";
   if (!strcmp(code, "E_MAIN_001"))
     return "return err(err.make(code, message)) from main";
   return "";
@@ -3516,24 +3522,28 @@ MouResult mou_time_parse(MouStr s, MouStr fmt) {
    cpu budget checkpoint fires during long scans. */
 #define RE_MAX_STATES 8192
 #define RE_MAX_REPEAT 1000
-enum { RE_CHAR, RE_SPLIT, RE_ASSERT, RE_MATCH };
+enum { RE_CHAR, RE_SPLIT, RE_ASSERT, RE_MATCH, RE_SAVE };
 enum { RE_A_BOL, RE_A_EOL, RE_A_WB, RE_A_NWB };
 typedef struct {
   int kind;
-  int out, out2;        /* SPLIT: both; CHAR/ASSERT: out */
+  int out, out2;        /* SPLIT: both; CHAR/ASSERT/SAVE: out */
   int assert_kind;
+  int save_slot;        /* SAVE: capture slot 2*group / 2*group+1 */
   unsigned char set[32]; /* CHAR: byte bitmap */
 } ReState;
 typedef struct {
   ReState *st;
   int n, cap;
   int start;
+  int ngroups;          /* capturing groups, <= RE_MAX_GROUPS */
 } ReProg;
+#define RE_MAX_GROUPS 32
 enum { RA_CHAR, RA_ASSERT, RA_CAT, RA_ALT, RA_STAR, RA_PLUS, RA_QUEST,
-       RA_REPEAT, RA_EMPTY };
+       RA_REPEAT, RA_EMPTY, RA_GROUP };
 typedef struct ReAst {
   int kind;
   int assert_kind;
+  int group;            /* GROUP: 1-based capture index */
   int rep_min, rep_max; /* REPEAT: max -1 = unbounded */
   unsigned char set[32];
   struct ReAst *l, *r;
@@ -3542,6 +3552,7 @@ typedef struct {
   MouStr pat;
   int64_t pos;
   const char *err;
+  int ngroups;
 } ReParser;
 static void re_set_bit(unsigned char *set, int c) {
   set[(c & 255) >> 3] |= (unsigned char)(1u << (c & 7));
@@ -3645,6 +3656,7 @@ static ReAst *re_parse_atom(ReParser *p) {
   if (c < 0) { p->err = "unexpected end of pattern"; return NULL; }
   if (c == '(') {
     p->pos++;
+    int group = 0; /* 0 = non-capturing */
     if (re_peek(p) == '?') {
       p->pos++;
       if (re_peek(p) != ':') {
@@ -3652,12 +3664,22 @@ static ReAst *re_parse_atom(ReParser *p) {
         return NULL;
       }
       p->pos++;
+    } else {
+      group = ++p->ngroups;
+      if (group > RE_MAX_GROUPS) {
+        p->err = "too many capture groups (max 32)";
+        return NULL;
+      }
     }
     ReAst *inner = re_parse_alt(p);
     if (!inner) return NULL;
     if (re_peek(p) != ')') { p->err = "missing closing )"; return NULL; }
     p->pos++;
-    return inner;
+    if (!group) return inner;
+    ReAst *a = re_ast_new(p, RA_GROUP);
+    a->group = group;
+    a->l = inner;
+    return a;
   }
   if (c == '[') {
     p->pos++;
@@ -3820,6 +3842,19 @@ static int re_emit(ReProg *prog, int kind) {
 static int re_compile(ReProg *prog, ReAst *a, int next) {
   switch (a->kind) {
     case RA_EMPTY: return next;
+    case RA_GROUP: {
+      int end = re_emit(prog, RE_SAVE);
+      if (end < 0) return -1;
+      prog->st[end].save_slot = 2 * a->group + 1;
+      prog->st[end].out = next;
+      int body = re_compile(prog, a->l, end);
+      if (body < 0) return -1;
+      int begin = re_emit(prog, RE_SAVE);
+      if (begin < 0) return -1;
+      prog->st[begin].save_slot = 2 * a->group;
+      prog->st[begin].out = body;
+      return begin;
+    }
     case RA_CHAR: {
       int id = re_emit(prog, RE_CHAR);
       if (id < 0) return -1;
@@ -3926,7 +3961,7 @@ static MouResult re_build(MouStr pattern, ReProg *prog) {
       return mou_result_ok(mou_box_unit(0));
     }
   }
-  ReParser p = {pattern, 0, NULL};
+  ReParser p = {pattern, 0, NULL, 0};
   ReAst *ast = re_parse_alt(&p);
   if (!ast || p.pos != pattern.len) {
     char msg[256];
@@ -3943,6 +3978,7 @@ static MouResult re_build(MouStr pattern, ReProg *prog) {
     return mou_err_result("E_RE_001",
                           "re: pattern expands past 8192 NFA states");
   prog->start = start;
+  prog->ngroups = p.ngroups;
   {
     int slot = re_cache_next;
     re_cache_next = (re_cache_next + 1) % RE_CACHE_SIZE;
@@ -4032,8 +4068,9 @@ static void re_closure(ReProg *prog, int *starts, ReWork *w,
     if (st->kind == RE_SPLIT) {
       succ[0] = st->out;
       succ[1] = st->out2;
-    } else if (st->kind == RE_ASSERT &&
-               re_assert_ok(st->assert_kind, text, pos)) {
+    } else if (st->kind == RE_SAVE ||
+               (st->kind == RE_ASSERT &&
+                re_assert_ok(st->assert_kind, text, pos))) {
       succ[0] = st->out;
     }
     for (int k = 0; k < 2; k++) {
@@ -4170,6 +4207,834 @@ MouResult mou_re_replace(MouStr text, MouStr pattern, MouStr repl) {
   if (pos < text.len) sb_put(&b, text.data + pos, (size_t)(text.len - pos));
   MouStr out = {b.buf ? b.buf : "", (int64_t)b.len};
   return mou_result_ok(mou_box_str(out));
+}
+
+
+
+/* Capture extraction (round 3): re.captures / re.find_captures.
+   The whole match is exactly the leftmost-longest match
+   re.find_all reports (found by re_search first); captures are
+   then extracted by an anchored Pike VM run over that span,
+   keeping the highest-priority thread (pattern order, greedy
+   branches first) that achieves the whole match. That is a
+   documented, deterministic rule -- not POSIX longest-submatch
+   and not Python leftmost-first whole-match. A group that did
+   not participate, or participated empty, yields "". Repeated
+   groups capture their last iteration. Still no backtracking:
+   the Pike run is O(span * states) threads, each with a capture
+   vector of 2*(ngroups+1) positions. */
+typedef struct {
+  int state;
+  int64_t *caps;
+} ReThread;
+typedef struct {
+  ReProg *prog;
+  MouStr text;
+  int *visited;
+  int gen;
+  int ncaps;
+} RePike;
+static int64_t *re_caps_copy(RePike *pk, const int64_t *caps) {
+  int64_t *copy = mou_alloc(sizeof(int64_t) * (size_t)pk->ncaps);
+  memcpy(copy, caps, sizeof(int64_t) * (size_t)pk->ncaps);
+  return copy;
+}
+static void re_addthread(RePike *pk, ReThread *list, int *n, int state,
+                         int64_t *caps, int64_t pos) {
+  if (pk->visited[state] == pk->gen) {
+    mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
+    return;
+  }
+  pk->visited[state] = pk->gen;
+  ReState *st = &pk->prog->st[state];
+  switch (st->kind) {
+    case RE_SPLIT: {
+      int64_t *copy = re_caps_copy(pk, caps);
+      re_addthread(pk, list, n, st->out, caps, pos);
+      re_addthread(pk, list, n, st->out2, copy, pos);
+      return;
+    }
+    case RE_SAVE: {
+      int64_t *next = re_caps_copy(pk, caps);
+      mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
+      next[st->save_slot] = pos;
+      re_addthread(pk, list, n, st->out, next, pos);
+      return;
+    }
+    case RE_ASSERT:
+      if (re_assert_ok(st->assert_kind, pk->text, pos)) {
+        re_addthread(pk, list, n, st->out, caps, pos);
+        return;
+      }
+      mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
+      return;
+    default: /* CHAR / MATCH */
+      list[*n].state = state;
+      list[*n].caps = caps;
+      (*n)++;
+      return;
+  }
+}
+static MouList re_extract_captures(ReProg *prog, MouStr text,
+                                   int64_t ms, int64_t me) {
+  int ncaps = 2 * (prog->ngroups + 1);
+  RePike pk = {prog, text, NULL, 0, ncaps};
+  pk.visited = mou_alloc(sizeof(int) * (size_t)prog->n);
+  memset(pk.visited, 0, sizeof(int) * (size_t)prog->n);
+  ReThread *clist = mou_alloc(sizeof(ReThread) * (size_t)prog->n);
+  ReThread *nlist = mou_alloc(sizeof(ReThread) * (size_t)prog->n);
+  int cn = 0, nn = 0;
+  int64_t *caps0 = mou_alloc(sizeof(int64_t) * (size_t)ncaps);
+  for (int i = 0; i < ncaps; i++) caps0[i] = -1;
+  caps0[0] = ms;
+  caps0[1] = me;
+  pk.gen = 1;
+  re_addthread(&pk, clist, &cn, prog->start, caps0, ms);
+  int64_t *best = NULL;
+  for (int64_t pos = ms; pos <= me; pos++) {
+    if (pos == me) {
+      for (int i = 0; i < cn; i++) {
+        if (prog->st[clist[i].state].kind == RE_MATCH && !best) {
+          best = clist[i].caps;
+          clist[i].caps = NULL;
+        }
+      }
+      break;
+    }
+    nn = 0;
+    pk.gen++;
+    unsigned char c = (unsigned char)text.data[pos];
+    for (int i = 0; i < cn; i++) {
+      ReState *st = &prog->st[clist[i].state];
+      if (st->kind == RE_CHAR && re_get_bit(st->set, c)) {
+        re_addthread(&pk, nlist, &nn, st->out, clist[i].caps, pos + 1);
+      } else {
+        mou_scratch_free(clist[i].caps,
+                         sizeof(int64_t) * (size_t)ncaps);
+      }
+    }
+    ReThread *tmp = clist;
+    clist = nlist;
+    nlist = tmp;
+    cn = nn;
+    if ((pos & 4095) == 0) mou_budget_checkpoint();
+  }
+  for (int i = 0; i < cn; i++)
+    if (clist[i].caps)
+      mou_scratch_free(clist[i].caps, sizeof(int64_t) * (size_t)ncaps);
+  mou_scratch_free(pk.visited, sizeof(int) * (size_t)prog->n);
+  mou_scratch_free(clist, sizeof(ReThread) * (size_t)prog->n);
+  mou_scratch_free(nlist, sizeof(ReThread) * (size_t)prog->n);
+  MouList out = mou_list_new();
+  out = mou_list_push(out, mou_box_str(mou_str_slice(text, ms, me)));
+  for (int g = 1; g <= prog->ngroups; g++) {
+    MouStr part = mou_str_lit("", 0);
+    if (best && best[2 * g] >= 0 && best[2 * g + 1] >= best[2 * g])
+      part = mou_str_slice(text, best[2 * g], best[2 * g + 1]);
+    out = mou_list_push(out, mou_box_str(part));
+  }
+  if (best) mou_scratch_free(best, sizeof(int64_t) * (size_t)ncaps);
+  return out;
+}
+MouResult mou_re_captures(MouStr text, MouStr pattern) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  int64_t ms, me;
+  if (!re_search(&prog, text, 0, &ms, &me))
+    return mou_result_ok(mou_box_list(mou_list_new()));
+  return mou_result_ok(
+      mou_box_list(re_extract_captures(&prog, text, ms, me)));
+}
+MouResult mou_re_find_captures(MouStr text, MouStr pattern) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  MouList out = mou_list_new();
+  int64_t pos = 0;
+  while (pos <= text.len) {
+    int64_t ms, me;
+    if (!re_search(&prog, text, pos, &ms, &me)) break;
+    out = mou_list_push(
+        out, mou_box_list(re_extract_captures(&prog, text, ms, me)));
+    pos = me > ms ? me : me + 1;
+    if (me == text.len && me == ms) break;
+  }
+  return mou_result_ok(mou_box_list(out));
+}
+
+/* ---------- generality round 3 stdlib ----------
+   Added only where scenario/probe evidence showed hand-rolled
+   repeats: csv (45-line state machine in csv_json_convert), html
+   entity/tag handling (fetch_report), Counter helpers (log_batch,
+   api_merge, file_organize), json pretty/items/get_* (api_merge),
+   pad/repeat/format (aligned reports, report assembly), math
+   abs/min/max/round (pct/abs/avg hand code in three scenarios),
+   list.unique/sum/min/max (text_extract dedupe, csv stats).
+   One entry per operation, module form, like the rest. */
+
+/* --- math: int.abs/min/max, float.abs/min/max/floor/ceil/round/
+   sqrt/format_signed. int.abs(INT64_MIN) wraps to INT64_MIN
+   (defined, like INT64_MIN / -1). float.min/max are fmin/fmax:
+   a NaN operand is ignored. float.round is half away from zero
+   (not Python's banker's rounding), digits clamped to [-15, 15].
+   float.sqrt of a negative is NaN. format_signed always carries
+   a sign, like Python f"{x:+.1f}" without the percent sign. --- */
+int64_t mou_int_abs(int64_t v) { return v < 0 ? -v : v; }
+int64_t mou_int_min(int64_t a, int64_t b) { return a < b ? a : b; }
+int64_t mou_int_max(int64_t a, int64_t b) { return a > b ? a : b; }
+double mou_float_abs(double v) { return fabs(v); }
+double mou_float_min(double a, double b) { return fmin(a, b); }
+double mou_float_max(double a, double b) { return fmax(a, b); }
+double mou_float_floor(double v) { return floor(v); }
+double mou_float_ceil(double v) { return ceil(v); }
+double mou_float_sqrt(double v) { return sqrt(v); }
+double mou_float_round(double v, int64_t digits) {
+  if (isnan(v) || isinf(v)) return v;
+  if (digits < -15) digits = -15;
+  if (digits > 15) digits = 15;
+  double scale = pow(10.0, (double)digits);
+  double scaled = v * scale;
+  if (isinf(scaled)) return v;
+  return round(scaled) / scale;
+}
+MouStr mou_float_format_signed(double v, int64_t digits) {
+  MouStr body = mou_float_format_fixed(v, digits);
+  if (body.len > 0 && (body.data[0] == '-' || body.data[0] == 'n'))
+    return body; /* negative, -inf, nan keep their form */
+  return mou_str_concat(mou_str_lit("+", 1), body);
+}
+
+/* --- str.pad_left/pad_right/repeat/format. Widths are byte
+   counts (Str is bytes). pad fill repeats and truncates to the
+   needed byte count; empty fill pads nothing. repeat with
+   n <= 0 is "". format substitutes {} placeholders in order,
+   {{ and }} are literal braces; a placeholder/argument count
+   mismatch or a lone brace panics E_STR_002 (counts are static
+   in agent-written code, so fail loud instead of guessing). --- */
+static MouStr str_pad(MouStr s, int64_t width, MouStr fill, int left) {
+  if (width <= s.len || fill.len == 0) return s;
+  int64_t need = width - s.len;
+  char *buf = mou_alloc((size_t)width + 1);
+  int64_t at = left ? 0 : s.len;
+  for (int64_t i = 0; i < need; i++)
+    buf[at + i] = fill.data[i % fill.len];
+  memcpy(buf + (left ? need : 0), s.data, (size_t)s.len);
+  MouStr r = {buf, width};
+  return r;
+}
+MouStr mou_str_pad_left(MouStr s, int64_t width, MouStr fill) {
+  return str_pad(s, width, fill, 1);
+}
+MouStr mou_str_pad_right(MouStr s, int64_t width, MouStr fill) {
+  return str_pad(s, width, fill, 0);
+}
+MouStr mou_str_repeat(MouStr s, int64_t n) {
+  if (n <= 0 || s.len == 0) return mou_str_lit("", 0);
+  if (n > (int64_t)1 << 30 || s.len > ((int64_t)1 << 30) / n)
+    mou_panic("E_STR_002", "str.repeat result is unreasonably large");
+  int64_t total = s.len * n;
+  char *buf = mou_alloc((size_t)total + 1);
+  for (int64_t i = 0; i < n; i++)
+    memcpy(buf + i * s.len, s.data, (size_t)s.len);
+  MouStr r = {buf, total};
+  return r;
+}
+MouStr mou_str_format(MouStr tmpl, MouList args) {
+  StrBuf b = {NULL, 0, 0};
+  int64_t argi = 0;
+  for (int64_t i = 0; i < tmpl.len; i++) {
+    char c = tmpl.data[i];
+    if (c == '{' || c == '}') {
+      if (i + 1 < tmpl.len && tmpl.data[i + 1] == c) {
+        sb_put(&b, &c, 1);
+        i++;
+        continue;
+      }
+      if (c == '{' && i + 1 < tmpl.len && tmpl.data[i + 1] == '}') {
+        if (argi >= args.len)
+          mou_panic("E_STR_002",
+                    "str.format: more {} placeholders than arguments");
+        MouVal v = args.items[argi++];
+        if (v.tag != MOU_TAG_STR)
+          mou_panic("E_STR_002", "str.format: argument is not a Str");
+        sb_put(&b, v.s.data, (size_t)v.s.len);
+        i++;
+        continue;
+      }
+      mou_panic("E_STR_002",
+                "str.format: lone brace (use {{ or }} for a literal)");
+    }
+    sb_put(&b, &c, 1);
+  }
+  if (argi != args.len)
+    mou_panic("E_STR_002",
+              "str.format: more arguments than {} placeholders");
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+
+/* --- list.unique/sum/min/max. unique keeps first occurrences
+   (deep equality, O(n^2) like contains). sum/min/max are numeric:
+   the C backend emits mou_list_sum_int/_float by element type,
+   the asm wrapper boxes either. Empty sum is 0 / 0.0; empty
+   min/max panics E_INDEX_001 like indexing. --- */
+MouList mou_list_unique(MouList xs) {
+  MouList r = mou_list_new();
+  for (int64_t i = 0; i < xs.len; i++)
+    if (!mou_list_contains(r, xs.items[i]))
+      r = mou_list_push(r, xs.items[i]);
+  return r;
+}
+int64_t mou_list_sum_int(MouList xs) {
+  int64_t total = 0;
+  for (int64_t i = 0; i < xs.len; i++) total += xs.items[i].i;
+  return total;
+}
+double mou_list_sum_float(MouList xs) {
+  double total = 0.0;
+  for (int64_t i = 0; i < xs.len; i++) total += xs.items[i].f;
+  return total;
+}
+int64_t mou_list_min_int(MouList xs) {
+  if (xs.len == 0) mou_panic("E_INDEX_001", "list.min of empty list");
+  int64_t best = xs.items[0].i;
+  for (int64_t i = 1; i < xs.len; i++)
+    if (xs.items[i].i < best) best = xs.items[i].i;
+  return best;
+}
+int64_t mou_list_max_int(MouList xs) {
+  if (xs.len == 0) mou_panic("E_INDEX_001", "list.max of empty list");
+  int64_t best = xs.items[0].i;
+  for (int64_t i = 1; i < xs.len; i++)
+    if (xs.items[i].i > best) best = xs.items[i].i;
+  return best;
+}
+double mou_list_min_float(MouList xs) {
+  if (xs.len == 0) mou_panic("E_INDEX_001", "list.min of empty list");
+  double best = xs.items[0].f;
+  for (int64_t i = 1; i < xs.len; i++) best = fmin(best, xs.items[i].f);
+  return best;
+}
+double mou_list_max_float(MouList xs) {
+  if (xs.len == 0) mou_panic("E_INDEX_001", "list.max of empty list");
+  double best = xs.items[0].f;
+  for (int64_t i = 1; i < xs.len; i++) best = fmax(best, xs.items[i].f);
+  return best;
+}
+
+/* --- map.bump/values/remove/keys_by_value (Counter helpers).
+   bump is map.put(m, k, get-or-0 + by) for Map<Str, Int> in one
+   entry. values are in ascending key order, pairing with
+   map.keys. remove returns a new map without the key (absent
+   key: unchanged), persistent like put. keys_by_value orders
+   Map<Str, Int> keys by value descending, ties by key ascending
+   (the Counter.most_common report order the scenarios hand-roll
+   with negated sort_by keys). --- */
+MouMap mou_map_bump(MouMap m, MouStr key, int64_t by) {
+  MouOption cur = mou_map_get(m, key);
+  int64_t next = (cur.has ? cur.val.i : 0) + by;
+  return mou_map_put(m, key, mou_box_int(next));
+}
+static int map_values_cb(MouStr key, MouVal v, void *ctx) {
+  (void)key;
+  MouList *r = ctx;
+  r->items[r->len++] = v;
+  return 1;
+}
+MouList mou_map_values(MouMap m) {
+  MouList r = mou_list_new();
+  if (m.len == 0) return r;
+  r.items = mou_alloc(sizeof(MouVal) * (size_t)m.len);
+  r.cap = m.len;
+  mou_map_foreach((MouMapNode *)m.root, map_values_cb, &r);
+  return r;
+}
+static MouMapNode *map_merge_rec(MouMapNode *a, MouMapNode *b) {
+  if (!a) return b;
+  if (!b) return a;
+  if (a->prio > b->prio) {
+    MouMapNode *c = map_node_copy(a);
+    c->r = map_merge_rec(a->r, b);
+    return c;
+  }
+  MouMapNode *c = map_node_copy(b);
+  c->l = map_merge_rec(a, b->l);
+  return c;
+}
+static MouMapNode *map_remove_rec(MouMapNode *n, MouStr key,
+                                  int *removed) {
+  if (!n) return NULL;
+  int cmp = mou_str_cmp(key, n->key);
+  if (cmp == 0) {
+    *removed = 1;
+    return map_merge_rec(n->l, n->r);
+  }
+  MouMapNode *c = map_node_copy(n);
+  if (cmp < 0) c->l = map_remove_rec(n->l, key, removed);
+  else c->r = map_remove_rec(n->r, key, removed);
+  return c;
+}
+MouMap mou_map_remove(MouMap m, MouStr key) {
+  int removed = 0;
+  MouMap r;
+  r.root = map_remove_rec((MouMapNode *)m.root, key, &removed);
+  r.len = m.len - removed;
+  return r;
+}
+typedef struct { MouStr key; int64_t val; } MapKV;
+static int map_kv_cmp(const void *a, const void *b) {
+  const MapKV *x = a, *y = b;
+  if (x->val != y->val) return x->val < y->val ? 1 : -1; /* desc */
+  return mou_str_cmp(x->key, y->key);                    /* asc */
+}
+static int map_kv_cb(MouStr key, MouVal v, void *ctx) {
+  struct { MapKV *kvs; int64_t n; } *c = ctx;
+  c->kvs[c->n].key = key;
+  c->kvs[c->n].val = v.i;
+  c->n++;
+  return 1;
+}
+MouList mou_map_keys_by_value(MouMap m) {
+  MouList r = mou_list_new();
+  if (m.len == 0) return r;
+  MapKV *kvs = mou_alloc(sizeof(MapKV) * (size_t)m.len);
+  struct { MapKV *kvs; int64_t n; } ctx = {kvs, 0};
+  mou_map_foreach((MouMapNode *)m.root, map_kv_cb, &ctx);
+  qsort(kvs, (size_t)m.len, sizeof(MapKV), map_kv_cmp);
+  r.items = mou_alloc(sizeof(MouVal) * (size_t)m.len);
+  r.cap = m.len;
+  for (int64_t i = 0; i < m.len; i++)
+    r.items[r.len++] = mou_box_str(kvs[i].key);
+  mou_scratch_free(kvs, sizeof(MapKV) * (size_t)m.len);
+  return r;
+}
+
+/* --- json.stringify_pretty / items / get_*. Pretty printing
+   preserves object insertion order (parse order or put order),
+   like Python json.dumps(indent=N); stringify stays the sorted
+   canonical form. Empty containers print {} / []. indent is
+   spaces per level, clamped to [0, 16]. items: array elements
+   in order, object values in ascending key order (pairing with
+   json.keys), scalar -> []. get_* is get+as_* in one entry. --- */
+static void json_write_pretty(StrBuf *b, MouJson j, int64_t indent,
+                              int depth) {
+  if (depth > 512) { sb_puts(b, "null"); return; }
+  if (j.tag != MOU_TAG_JSON) {
+    /* scalar: reuse compact writer via a one-value buffer */
+    StrBuf one = {NULL, 0, 0};
+    json_write(&one, j, depth);
+    sb_put(b, one.buf ? one.buf : "", one.len);
+    return;
+  }
+  MouJsonNode *node = (MouJsonNode *)j.ptr;
+  if (node->len == 0) {
+    sb_puts(b, node->kind == 1 ? "{}" : "[]");
+    return;
+  }
+  sb_puts(b, node->kind == 1 ? "{\n" : "[\n");
+  for (int64_t i = 0; i < node->len; i++) {
+    if (i) sb_puts(b, ",\n");
+    for (int64_t k = 0; k < indent * (depth + 1); k++) sb_puts(b, " ");
+    if (node->kind == 1) {
+      json_write_str(b, node->keys[i]);
+      sb_puts(b, ": ");
+    }
+    json_write_pretty(b, node->vals[i], indent, depth + 1);
+  }
+  sb_puts(b, "\n");
+  for (int64_t k = 0; k < indent * depth; k++) sb_puts(b, " ");
+  sb_puts(b, node->kind == 1 ? "}" : "]");
+}
+MouStr mou_json_stringify_pretty(MouJson j, int64_t indent) {
+  if (indent < 0) indent = 0;
+  if (indent > 16) indent = 16;
+  StrBuf b = {NULL, 0, 0};
+  json_write_pretty(&b, j, indent, 0);
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+MouList mou_json_items(MouJson j) {
+  MouList r = mou_list_new();
+  if (j.tag != MOU_TAG_JSON) return r;
+  MouJsonNode *node = (MouJsonNode *)j.ptr;
+  if (node->kind == 2) {
+    for (int64_t i = 0; i < node->len; i++)
+      r = mou_list_push(r, node->vals[i]);
+    return r;
+  }
+  MouList keys = mou_json_keys(j); /* ascending */
+  for (int64_t i = 0; i < keys.len; i++) {
+    MouResult v = mou_json_get(j, keys.items[i].s);
+    if (v.ok) r = mou_list_push(r, v.val);
+  }
+  return r;
+}
+MouResult mou_json_get_int(MouJson j, MouStr key) {
+  MouResult v = mou_json_get(j, key);
+  return v.ok ? mou_json_as_int(v.val) : v;
+}
+MouResult mou_json_get_str(MouJson j, MouStr key) {
+  MouResult v = mou_json_get(j, key);
+  return v.ok ? mou_json_as_str(v.val) : v;
+}
+MouResult mou_json_get_float(MouJson j, MouStr key) {
+  MouResult v = mou_json_get(j, key);
+  return v.ok ? mou_json_as_float(v.val) : v;
+}
+MouResult mou_json_get_bool(MouJson j, MouStr key) {
+  MouResult v = mou_json_get(j, key);
+  return v.ok ? mou_json_as_bool(v.val) : v;
+}
+
+/* --- csv.parse / csv.format_row. RFC 4180 with Python csv
+   (excel dialect) semantics: quote only at field start, doubled
+   quotes inside, embedded commas/newlines in quoted fields,
+   CRLF/LF/CR row terminators, blank line -> empty row [],
+   trailing terminator -> no extra row, empty input -> [].
+   One deviation: an unterminated quoted field is Err
+   E_CSV_001 (Python strict=True behavior), not silently
+   accepted. format_row quotes fields containing , " CR LF
+   (doubling quotes), no trailing newline; a single empty field
+   formats as "" so it round-trips distinct from an empty row. --- */
+MouResult mou_csv_parse(MouStr body) {
+  MouList rows = mou_list_new();
+  MouList row = mou_list_new();
+  StrBuf field = {NULL, 0, 0};
+  int in_quotes = 0, field_started = 0, row_started = 0;
+  int64_t i = 0;
+  while (i < body.len) {
+    char c = body.data[i];
+    if (in_quotes) {
+      if (c == '"') {
+        if (i + 1 < body.len && body.data[i + 1] == '"') {
+          sb_put(&field, "\"", 1);
+          i += 2;
+        } else {
+          in_quotes = 0;
+          i++;
+        }
+      } else {
+        sb_put(&field, &c, 1);
+        i++;
+      }
+      continue;
+    }
+    if (c == '"' && !field_started) {
+      in_quotes = 1;
+      field_started = 1;
+      row_started = 1;
+      i++;
+    } else if (c == ',') {
+      MouStr f = {field.buf ? field.buf : "", (int64_t)field.len};
+      row = mou_list_push(row, mou_box_str(f));
+      field.buf = NULL; field.len = field.cap = 0;
+      field_started = 0;
+      row_started = 1;
+      i++;
+    } else if (c == '\r' || c == '\n') {
+      if (c == '\r' && i + 1 < body.len && body.data[i + 1] == '\n')
+        i++;
+      i++;
+      if (!row_started && !field_started && field.len == 0 &&
+          row.len == 0) {
+        rows = mou_list_push(rows, mou_box_list(mou_list_new()));
+      } else {
+        MouStr f = {field.buf ? field.buf : "", (int64_t)field.len};
+        row = mou_list_push(row, mou_box_str(f));
+        rows = mou_list_push(rows, mou_box_list(row));
+      }
+      row = mou_list_new();
+      field.buf = NULL; field.len = field.cap = 0;
+      field_started = 0;
+      row_started = 0;
+    } else {
+      sb_put(&field, &c, 1);
+      field_started = 1;
+      row_started = 1;
+      i++;
+    }
+    if ((i & 65535) == 0) mou_budget_checkpoint();
+  }
+  if (in_quotes)
+    return mou_err_result("E_CSV_001",
+                          "csv.parse: unterminated quoted field");
+  if (row_started || field_started || field.len > 0 || row.len > 0) {
+    MouStr f = {field.buf ? field.buf : "", (int64_t)field.len};
+    row = mou_list_push(row, mou_box_str(f));
+    rows = mou_list_push(rows, mou_box_list(row));
+  }
+  return mou_result_ok(mou_box_list(rows));
+}
+MouStr mou_csv_format_row(MouList fields) {
+  StrBuf b = {NULL, 0, 0};
+  if (fields.len == 1 && fields.items[0].tag == MOU_TAG_STR &&
+      fields.items[0].s.len == 0) {
+    sb_puts(&b, "\"\"");
+    MouStr r = {b.buf, (int64_t)b.len};
+    return r;
+  }
+  for (int64_t i = 0; i < fields.len; i++) {
+    if (i) sb_puts(&b, ",");
+    MouVal v = fields.items[i];
+    if (v.tag != MOU_TAG_STR) continue;
+    int quote = 0;
+    for (int64_t k = 0; k < v.s.len; k++) {
+      char c = v.s.data[k];
+      if (c == ',' || c == '"' || c == '\r' || c == '\n') quote = 1;
+    }
+    if (!quote) {
+      sb_put(&b, v.s.data, (size_t)v.s.len);
+    } else {
+      sb_puts(&b, "\"");
+      for (int64_t k = 0; k < v.s.len; k++) {
+        if (v.s.data[k] == '"') sb_puts(&b, "\"\"");
+        else sb_put(&b, v.s.data + k, 1);
+      }
+      sb_puts(&b, "\"");
+    }
+  }
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+
+/* --- html.unescape / html.strip_tags. unescape covers the
+   HTML4 named entities plus apos, decimal/hex numeric
+   references (semicolon optional for numeric, required for
+   named except a small legacy set), C1 numeric references map
+   through the HTML5 windows-1252 table, invalid code points
+   become U+FFFD, unknown entities pass through literally.
+   strip_tags removes <...> markup (quote-aware inside tags,
+   comments included); a '<' not starting a tag and an
+   unterminated tag at EOF stay literal; script/style text
+   content is kept, entities are not decoded -- compose with
+   unescape. Neither is an HTML parser. --- */
+static const struct { const char *name; int cp; } html_entities[] = {
+  {"AElig", 198}, {"Aacute", 193}, {"Acirc", 194}, {"Agrave", 192},
+  {"Alpha", 913}, {"Aring", 197}, {"Atilde", 195}, {"Auml", 196},
+  {"Beta", 914}, {"Ccedil", 199}, {"Chi", 935}, {"Dagger", 8225},
+  {"Delta", 916}, {"ETH", 208}, {"Eacute", 201}, {"Ecirc", 202},
+  {"Egrave", 200}, {"Epsilon", 917}, {"Eta", 919}, {"Euml", 203},
+  {"Gamma", 915}, {"Iacute", 205}, {"Icirc", 206}, {"Igrave", 204},
+  {"Iota", 921}, {"Iuml", 207}, {"Kappa", 922}, {"Lambda", 923},
+  {"Mu", 924}, {"Ntilde", 209}, {"Nu", 925}, {"OElig", 338},
+  {"Oacute", 211}, {"Ocirc", 212}, {"Ograve", 210}, {"Omega", 937},
+  {"Omicron", 927}, {"Oslash", 216}, {"Otilde", 213}, {"Ouml", 214},
+  {"Phi", 934}, {"Pi", 928}, {"Prime", 8243}, {"Psi", 936},
+  {"Rho", 929}, {"Scaron", 352}, {"Sigma", 931}, {"THORN", 222},
+  {"Tau", 932}, {"Theta", 920}, {"Uacute", 218}, {"Ucirc", 219},
+  {"Ugrave", 217}, {"Upsilon", 933}, {"Uuml", 220}, {"Xi", 926},
+  {"Yacute", 221}, {"Yuml", 376}, {"Zeta", 918}, {"aacute", 225},
+  {"acirc", 226}, {"acute", 180}, {"aelig", 230}, {"agrave", 224},
+  {"alefsym", 8501}, {"alpha", 945}, {"amp", 38}, {"and", 8743},
+  {"ang", 8736}, {"apos", 39}, {"aring", 229}, {"asymp", 8776},
+  {"atilde", 227}, {"auml", 228}, {"bdquo", 8222}, {"beta", 946},
+  {"brvbar", 166}, {"bull", 8226}, {"cap", 8745}, {"ccedil", 231},
+  {"cedil", 184}, {"cent", 162}, {"chi", 967}, {"circ", 710},
+  {"clubs", 9827}, {"cong", 8773}, {"copy", 169}, {"crarr", 8629},
+  {"cup", 8746}, {"curren", 164}, {"dArr", 8659}, {"dagger", 8224},
+  {"darr", 8595}, {"deg", 176}, {"delta", 948}, {"diams", 9830},
+  {"divide", 247}, {"eacute", 233}, {"ecirc", 234}, {"egrave", 232},
+  {"empty", 8709}, {"emsp", 8195}, {"ensp", 8194}, {"epsilon", 949},
+  {"equiv", 8801}, {"eta", 951}, {"eth", 240}, {"euml", 235},
+  {"euro", 8364}, {"exist", 8707}, {"fnof", 402}, {"forall", 8704},
+  {"frac12", 189}, {"frac14", 188}, {"frac34", 190}, {"frasl", 8260},
+  {"gamma", 947}, {"ge", 8805}, {"gt", 62}, {"hArr", 8660},
+  {"harr", 8596}, {"hearts", 9829}, {"hellip", 8230}, {"iacute", 237},
+  {"icirc", 238}, {"iexcl", 161}, {"igrave", 236}, {"image", 8465},
+  {"infin", 8734}, {"int", 8747}, {"iota", 953}, {"iquest", 191},
+  {"isin", 8712}, {"iuml", 239}, {"kappa", 954}, {"lArr", 8656},
+  {"lambda", 955}, {"lang", 9001}, {"laquo", 171}, {"larr", 8592},
+  {"lceil", 8968}, {"ldquo", 8220}, {"le", 8804}, {"lfloor", 8970},
+  {"lowast", 8727}, {"loz", 9674}, {"lrm", 8206}, {"lsaquo", 8249},
+  {"lsquo", 8216}, {"lt", 60}, {"macr", 175}, {"mdash", 8212},
+  {"micro", 181}, {"middot", 183}, {"minus", 8722}, {"mu", 956},
+  {"nabla", 8711}, {"nbsp", 160}, {"ndash", 8211}, {"ne", 8800},
+  {"ni", 8715}, {"not", 172}, {"notin", 8713}, {"nsub", 8836},
+  {"ntilde", 241}, {"nu", 957}, {"oacute", 243}, {"ocirc", 244},
+  {"oelig", 339}, {"ograve", 242}, {"oline", 8254}, {"omega", 969},
+  {"omicron", 959}, {"oplus", 8853}, {"or", 8744}, {"ordf", 170},
+  {"ordm", 186}, {"oslash", 248}, {"otilde", 245}, {"otimes", 8855},
+  {"ouml", 246}, {"para", 182}, {"part", 8706}, {"permil", 8240},
+  {"perp", 8869}, {"phi", 966}, {"pi", 960}, {"piv", 982},
+  {"plusmn", 177}, {"pound", 163}, {"prime", 8242}, {"prod", 8719},
+  {"prop", 8733}, {"psi", 968}, {"quot", 34}, {"rArr", 8658},
+  {"radic", 8730}, {"rang", 9002}, {"raquo", 187}, {"rarr", 8594},
+  {"rceil", 8969}, {"rdquo", 8221}, {"real", 8476}, {"reg", 174},
+  {"rfloor", 8971}, {"rho", 961}, {"rlm", 8207}, {"rsaquo", 8250},
+  {"rsquo", 8217}, {"sbquo", 8218}, {"scaron", 353}, {"sdot", 8901},
+  {"sect", 167}, {"shy", 173}, {"sigma", 963}, {"sigmaf", 962},
+  {"sim", 8764}, {"spades", 9824}, {"sub", 8834}, {"sube", 8838},
+  {"sum", 8721}, {"sup", 8835}, {"sup1", 185}, {"sup2", 178},
+  {"sup3", 179}, {"supe", 8839}, {"szlig", 223}, {"tau", 964},
+  {"there4", 8756}, {"theta", 952}, {"thetasym", 977}, {"thinsp", 8201},
+  {"thorn", 254}, {"tilde", 732}, {"times", 215}, {"trade", 8482},
+  {"uArr", 8657}, {"uacute", 250}, {"uarr", 8593}, {"ucirc", 251},
+  {"ugrave", 249}, {"uml", 168}, {"upsih", 978}, {"upsilon", 965},
+  {"uuml", 252}, {"weierp", 8472}, {"xi", 958}, {"yacute", 253},
+  {"yen", 165}, {"yuml", 255}, {"zeta", 950}, {"zwj", 8205},
+  {"zwnj", 8204},
+};
+static void sb_put_utf8(StrBuf *b, unsigned cp) {
+  char tmp[4];
+  int n = 0;
+  if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+    cp = 0xFFFD;
+  if (cp < 0x80) {
+    tmp[n++] = (char)cp;
+  } else if (cp < 0x800) {
+    tmp[n++] = (char)(0xC0 | (cp >> 6));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    tmp[n++] = (char)(0xE0 | (cp >> 12));
+    tmp[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  } else {
+    tmp[n++] = (char)(0xF0 | (cp >> 18));
+    tmp[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    tmp[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  }
+  sb_put(b, tmp, (size_t)n);
+}
+static unsigned html_c1_map(unsigned cp) {
+  /* HTML5 numeric-reference remapping for 0x80..0x9F */
+  static const unsigned short map[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
+  return (cp >= 0x80 && cp <= 0x9F) ? map[cp - 0x80] : cp;
+}
+static int html_entity_cp(const char *name, int64_t len) {
+  int lo = 0, hi = (int)(sizeof html_entities / sizeof html_entities[0]);
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    int c = strncmp(name, html_entities[mid].name, (size_t)len);
+    if (c == 0 && html_entities[mid].name[len] != 0) c = -1;
+    if (c == 0) return html_entities[mid].cp;
+    if (c < 0) hi = mid;
+    else lo = mid + 1;
+  }
+  return -1;
+}
+static int html_legacy_entity(const char *name, int64_t len) {
+  static const char *legacy[] = {"amp", "lt", "gt", "quot", "copy",
+                                 "reg", "nbsp", "not", NULL};
+  for (int i = 0; legacy[i]; i++)
+    if ((int64_t)strlen(legacy[i]) == len &&
+        !strncmp(name, legacy[i], (size_t)len))
+      return 1;
+  return 0;
+}
+MouStr mou_html_unescape(MouStr s) {
+  StrBuf b = {NULL, 0, 0};
+  int64_t i = 0;
+  while (i < s.len) {
+    if (s.data[i] != '&' || i + 1 >= s.len) {
+      sb_put(&b, s.data + i, 1);
+      i++;
+      continue;
+    }
+    if (s.data[i + 1] == '#') {
+      int64_t j = i + 2;
+      int hex = j < s.len && (s.data[j] == 'x' || s.data[j] == 'X');
+      if (hex) j++;
+      int64_t digits = j;
+      unsigned long cp = 0;
+      while (j < s.len &&
+             (hex ? isxdigit((unsigned char)s.data[j])
+                  : isdigit((unsigned char)s.data[j]))) {
+        int d = isdigit((unsigned char)s.data[j])
+                    ? s.data[j] - '0'
+                    : (tolower((unsigned char)s.data[j]) - 'a' + 10);
+        cp = cp * (hex ? 16 : 10) + (unsigned)d;
+        if (cp > 0x7FFFFFFF) cp = 0x7FFFFFFF;
+        j++;
+      }
+      if (j == digits) { /* "&#" with no digits: literal */
+        sb_put(&b, s.data + i, 1);
+        i++;
+        continue;
+      }
+      if (j < s.len && s.data[j] == ';') j++;
+      sb_put_utf8(&b, html_c1_map((unsigned)cp));
+      i = j;
+      continue;
+    }
+    /* named: longest alnum run, then optional ';' */
+    int64_t j = i + 1;
+    while (j < s.len && isalnum((unsigned char)s.data[j])) j++;
+    int64_t name_len = j - (i + 1);
+    int cp = -1;
+    int64_t consumed = 0;
+    if (name_len > 0 && j < s.len && s.data[j] == ';') {
+      cp = html_entity_cp(s.data + i + 1, name_len);
+      if (cp >= 0) consumed = j + 1 - i;
+    }
+    if (cp < 0) {
+      /* legacy no-semicolon entities, longest prefix match */
+      for (int64_t k = name_len; k >= 2 && cp < 0; k--) {
+        if (!html_legacy_entity(s.data + i + 1, k)) continue;
+        cp = html_entity_cp(s.data + i + 1, k);
+        if (cp >= 0) consumed = 1 + k;
+      }
+    }
+    if (cp < 0) {
+      sb_put(&b, s.data + i, 1);
+      i++;
+      continue;
+    }
+    sb_put_utf8(&b, (unsigned)cp);
+    i += consumed;
+  }
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+MouStr mou_html_strip_tags(MouStr s) {
+  StrBuf b = {NULL, 0, 0};
+  int64_t i = 0;
+  while (i < s.len) {
+    if (s.data[i] != '<' || i + 1 >= s.len ||
+        !(isalpha((unsigned char)s.data[i + 1]) ||
+          s.data[i + 1] == '/' || s.data[i + 1] == '!' ||
+          s.data[i + 1] == '?')) {
+      sb_put(&b, s.data + i, 1);
+      i++;
+      continue;
+    }
+    if (i + 3 < s.len && !strncmp(s.data + i, "<!--", 4)) {
+      const char *end = NULL;
+      for (int64_t k = i + 4; k + 2 < s.len; k++)
+        if (!strncmp(s.data + k, "-->", 3)) { end = s.data + k; break; }
+      if (!end) { /* unterminated comment: literal rest */
+        sb_put(&b, s.data + i, (size_t)(s.len - i));
+        break;
+      }
+      i = (end - s.data) + 3;
+      continue;
+    }
+    int64_t j = i + 1;
+    char quote = 0;
+    while (j < s.len) {
+      char c = s.data[j];
+      if (quote) {
+        if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '>') {
+        break;
+      }
+      j++;
+    }
+    if (j >= s.len) { /* unterminated tag: literal rest */
+      sb_put(&b, s.data + i, (size_t)(s.len - i));
+      break;
+    }
+    i = j + 1;
+  }
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
 }
 
 /* ---------- entry ---------- */
@@ -4683,6 +5548,182 @@ void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value) {
   MouCap c = cap->cap;
   MouStr v = value->s;
   *out = mou_box_result(mou_cap_narrow(c, v));
+}
+
+/* generality round 3 asm adapters */
+void mou_asm_int_abs(MouVal *out, MouVal *v) {
+  int64_t x = v->i;
+  *out = mou_box_int(mou_int_abs(x));
+}
+void mou_asm_int_min(MouVal *out, MouVal *a, MouVal *b) {
+  int64_t x = a->i, y = b->i;
+  *out = mou_box_int(mou_int_min(x, y));
+}
+void mou_asm_int_max(MouVal *out, MouVal *a, MouVal *b) {
+  int64_t x = a->i, y = b->i;
+  *out = mou_box_int(mou_int_max(x, y));
+}
+void mou_asm_float_abs(MouVal *out, MouVal *v) {
+  double x = v->f;
+  *out = mou_box_float(mou_float_abs(x));
+}
+void mou_asm_float_min(MouVal *out, MouVal *a, MouVal *b) {
+  double x = a->f, y = b->f;
+  *out = mou_box_float(mou_float_min(x, y));
+}
+void mou_asm_float_max(MouVal *out, MouVal *a, MouVal *b) {
+  double x = a->f, y = b->f;
+  *out = mou_box_float(mou_float_max(x, y));
+}
+void mou_asm_float_floor(MouVal *out, MouVal *v) {
+  double x = v->f;
+  *out = mou_box_float(mou_float_floor(x));
+}
+void mou_asm_float_ceil(MouVal *out, MouVal *v) {
+  double x = v->f;
+  *out = mou_box_float(mou_float_ceil(x));
+}
+void mou_asm_float_sqrt(MouVal *out, MouVal *v) {
+  double x = v->f;
+  *out = mou_box_float(mou_float_sqrt(x));
+}
+void mou_asm_float_round(MouVal *out, MouVal *v, MouVal *digits) {
+  double x = v->f;
+  int64_t d = digits->i;
+  *out = mou_box_float(mou_float_round(x, d));
+}
+void mou_asm_float_format_signed(MouVal *out, MouVal *v,
+                                 MouVal *digits) {
+  double x = v->f;
+  int64_t d = digits->i;
+  *out = mou_box_str(mou_float_format_signed(x, d));
+}
+void mou_asm_str_pad_left(MouVal *out, MouVal *s, MouVal *width,
+                          MouVal *fill) {
+  MouStr x = s->s, f = fill->s;
+  int64_t w = width->i;
+  *out = mou_box_str(mou_str_pad_left(x, w, f));
+}
+void mou_asm_str_pad_right(MouVal *out, MouVal *s, MouVal *width,
+                           MouVal *fill) {
+  MouStr x = s->s, f = fill->s;
+  int64_t w = width->i;
+  *out = mou_box_str(mou_str_pad_right(x, w, f));
+}
+void mou_asm_str_repeat(MouVal *out, MouVal *s, MouVal *n) {
+  MouStr x = s->s;
+  int64_t k = n->i;
+  *out = mou_box_str(mou_str_repeat(x, k));
+}
+void mou_asm_str_format(MouVal *out, MouVal *tmpl, MouVal *args) {
+  MouStr t = tmpl->s;
+  MouList a = *(MouList *)args->ptr;
+  *out = mou_box_str(mou_str_format(t, a));
+}
+void mou_asm_list_unique(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_list(mou_list_unique(list));
+}
+/* list.sum/min/max: codegen picks the _int/_float adapter by
+   element type (empty lists carry no element tag to sniff) */
+void mou_asm_list_sum_int(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_int(mou_list_sum_int(list));
+}
+void mou_asm_list_sum_float(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_float(mou_list_sum_float(list));
+}
+void mou_asm_list_min_int(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_int(mou_list_min_int(list));
+}
+void mou_asm_list_min_float(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_float(mou_list_min_float(list));
+}
+void mou_asm_list_max_int(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_int(mou_list_max_int(list));
+}
+void mou_asm_list_max_float(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_float(mou_list_max_float(list));
+}
+void mou_asm_map_bump(MouVal *out, MouVal *m, MouVal *key,
+                      MouVal *by) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  int64_t d = by->i;
+  *out = mou_box_map(mou_map_bump(map, k, d));
+}
+void mou_asm_map_values(MouVal *out, MouVal *m) {
+  MouMap map = *(MouMap *)m->ptr;
+  *out = mou_box_list(mou_map_values(map));
+}
+void mou_asm_map_remove(MouVal *out, MouVal *m, MouVal *key) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  *out = mou_box_map(mou_map_remove(map, k));
+}
+void mou_asm_map_keys_by_value(MouVal *out, MouVal *m) {
+  MouMap map = *(MouMap *)m->ptr;
+  *out = mou_box_list(mou_map_keys_by_value(map));
+}
+void mou_asm_json_stringify_pretty(MouVal *out, MouVal *j,
+                                   MouVal *indent) {
+  MouJson v = *j;
+  int64_t d = indent->i;
+  *out = mou_box_str(mou_json_stringify_pretty(v, d));
+}
+void mou_asm_json_items(MouVal *out, MouVal *j) {
+  MouJson v = *j;
+  *out = mou_box_list(mou_json_items(v));
+}
+void mou_asm_json_get_int(MouVal *out, MouVal *j, MouVal *key) {
+  MouJson v = *j;
+  MouStr k = key->s;
+  *out = mou_box_result(mou_json_get_int(v, k));
+}
+void mou_asm_json_get_str(MouVal *out, MouVal *j, MouVal *key) {
+  MouJson v = *j;
+  MouStr k = key->s;
+  *out = mou_box_result(mou_json_get_str(v, k));
+}
+void mou_asm_json_get_float(MouVal *out, MouVal *j, MouVal *key) {
+  MouJson v = *j;
+  MouStr k = key->s;
+  *out = mou_box_result(mou_json_get_float(v, k));
+}
+void mou_asm_json_get_bool(MouVal *out, MouVal *j, MouVal *key) {
+  MouJson v = *j;
+  MouStr k = key->s;
+  *out = mou_box_result(mou_json_get_bool(v, k));
+}
+void mou_asm_csv_parse(MouVal *out, MouVal *body) {
+  MouStr x = body->s;
+  *out = mou_box_result(mou_csv_parse(x));
+}
+void mou_asm_csv_format_row(MouVal *out, MouVal *fields) {
+  MouList list = *(MouList *)fields->ptr;
+  *out = mou_box_str(mou_csv_format_row(list));
+}
+void mou_asm_html_unescape(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_html_unescape(x));
+}
+void mou_asm_html_strip_tags(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_html_strip_tags(x));
+}
+void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat) {
+  MouStr x = text->s, p = pat->s;
+  *out = mou_box_result(mou_re_captures(x, p));
+}
+void mou_asm_re_find_captures(MouVal *out, MouVal *text,
+                              MouVal *pat) {
+  MouStr x = text->s, p = pat->s;
+  *out = mou_box_result(mou_re_find_captures(x, p));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

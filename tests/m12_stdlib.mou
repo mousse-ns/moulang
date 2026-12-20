@@ -1,0 +1,169 @@
+// Round-3 stdlib self-check: csv/html modules, Counter helpers,
+// json pretty/items/get_*, pad/repeat/format, math, list
+// aggregates, regex capture extraction. Prints failures list;
+// empty means pass. Run on both backends (make test).
+program m12_stdlib {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps { stdout: io.write("/dev/stdout") }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  mut f = ""
+  // csv.parse: quoted comma, doubled quote, embedded newline,
+  // empty field, CRLF, blank line, trailing newline
+  let rows = csv.parse("a,b,c\r\n\"x,y\",\"q\"\"z\",\"line1\nline2\"\r\n,,\n\nlast,row,here\n")?
+  f = check(f, rows.len == 5, "csv-rows")
+  f = check(f, rows[0] == ["a", "b", "c"], "csv-header")
+  f = check(f, rows[1] == ["x,y", "q\"z", "line1\nline2"],
+    "csv-quoted")
+  f = check(f, rows[2] == ["", "", ""], "csv-empty-fields")
+  f = check(f, rows[3].len == 0, "csv-blank-line")
+  f = check(f, rows[4] == ["last", "row", "here"], "csv-last")
+  f = check(f, csv.parse("")?.len == 0, "csv-empty-input")
+  f = check(f, csv.parse("\n")?[0].len == 0, "csv-one-blank")
+  f = check(f, csv.parse("a")? == [["a"]], "csv-no-newline")
+  f = check(f, csv.parse("a\"b,c")? == [["a\"b", "c"]],
+    "csv-quote-mid-field")
+  let bad = csv.parse("\"unterminated")
+  f = check(f, option.or(result.error(bad), err.make("", "")).code ==
+    "E_CSV_001", "csv-unterminated")
+  // csv.format_row round-trip
+  f = check(f, csv.format_row(["a", "b,c", "q\"z", ""]) ==
+    "a,\"b,c\",\"q\"\"z\",", "csv-format")
+  f = check(f, csv.format_row([""]) == "\"\"", "csv-format-single")
+  f = check(f, csv.format_row([]) == "", "csv-format-empty")
+  let rt = csv.parse(csv.format_row(["x,y", "line\nbreak", "z"]))?
+  f = check(f, rt == [["x,y", "line\nbreak", "z"]], "csv-roundtrip")
+  // html.unescape / strip_tags
+  f = check(f, html.unescape("Fish &amp; Chips &lt;3 &quot;q&quot;") ==
+    "Fish & Chips <3 \"q\"", "html-basic")
+  f = check(f, html.unescape("&#65;&#x42;&#x1F600;") ==
+    "AB😀", "html-numeric")
+  f = check(f, html.unescape("&copy; &hellip; &unknown; &amp") ==
+    "© … &unknown; &", "html-named-legacy")
+  f = check(f, html.unescape("&#0;&#xD800;") ==
+    "��", "html-invalid-cp")
+  f = check(f, html.unescape("&#150;") == "–",
+    "html-c1-map")
+  f = check(f, html.strip_tags("<p>Hello <b>wor<i>l</i>d</b></p>") ==
+    "Hello world", "html-strip")
+  f = check(f, html.strip_tags("a < b and c > d") ==
+    "a < b and c > d", "html-strip-literal-lt")
+  f = check(f, html.strip_tags("<a href=\"x>y\">link</a><!-- c -->!") ==
+    "link!", "html-strip-quoted-attr-comment")
+  f = check(f, html.strip_tags("keep <unterminated") ==
+    "keep <unterminated", "html-strip-unterminated")
+  // Counter helpers
+  mut counts: Map<Str, Int> = map.empty()
+  counts = map.bump(counts, "b", 1)
+  counts = map.bump(counts, "a", 2)
+  counts = map.bump(counts, "b", 3)
+  counts = map.bump(counts, "c", 4)
+  f = check(f, option.or(counts.get("b"), 0) == 4, "map-bump")
+  f = check(f, map.keys_by_value(counts) == ["b", "c", "a"],
+    "map-keys-by-value")
+  f = check(f, map.values(counts) == [2, 4, 4], "map-values")
+  let removed = map.remove(counts, "b")
+  f = check(f, removed.len == 2 && counts.len == 3, "map-remove")
+  f = check(f, map.remove(counts, "zzz").len == 3,
+    "map-remove-absent")
+  // list aggregates
+  f = check(f, list.unique(["b", "a", "b", "c", "a"]) ==
+    ["b", "a", "c"], "list-unique")
+  f = check(f, list.sum([1, 2, 3]) == 6, "list-sum-int")
+  f = check(f, list.sum([1.5, 2.25]) == 3.75, "list-sum-float")
+  mut no_ints: List<Int> = []
+  mut no_floats: List<Float> = []
+  f = check(f, list.sum(no_ints) == 0, "list-sum-empty-int")
+  f = check(f, list.sum(no_floats) == 0.0, "list-sum-empty-float")
+  f = check(f, list.min([3, 1, 2]) == 1, "list-min-int")
+  f = check(f, list.max([3.5, 1.5]) == 3.5, "list-max-float")
+  // json pretty / items / get_*
+  let doc = json.parse(
+    "{\"b\": [1, 2], \"a\": {\"x\": true}, \"s\": \"hi\"}")?
+  f = check(f, json.stringify_pretty(doc, 2) ==
+    "{\n  \"b\": [\n    1,\n    2\n  ],\n  \"a\": {\n" +
+    "    \"x\": true\n  },\n  \"s\": \"hi\"\n}",
+    "json-pretty-insertion-order")
+  f = check(f, json.stringify_pretty(json.parse("[]")?, 2) == "[]",
+    "json-pretty-empty-array")
+  f = check(f, json.stringify_pretty(json.parse("{}")?, 2) == "{}",
+    "json-pretty-empty-object")
+  f = check(f, json.items(json.parse("[10, 20]")?).len == 2,
+    "json-items-array")
+  f = check(f, json.as_int(json.items(json.parse("[10, 20]")?)[1])? ==
+    20, "json-items-elem")
+  f = check(f, json.items(doc).len == 3, "json-items-object")
+  f = check(f, json.get_str(doc, "s")? == "hi", "json-get-str")
+  f = check(f, json.get_bool(json.get(doc, "a")?, "x")?,
+    "json-get-bool")
+  f = check(f, !result.is_ok(json.get_int(doc, "s")),
+    "json-get-int-type-err")
+  f = check(f, !result.is_ok(json.get_str(doc, "missing")),
+    "json-get-missing")
+  // str pad/repeat/format
+  f = check(f, str.pad_left("42", 5, "0") == "00042", "pad-left")
+  f = check(f, str.pad_right("ab", 5, "xy") == "abxyx", "pad-right")
+  f = check(f, str.pad_left("toolong", 3, " ") == "toolong",
+    "pad-noop")
+  f = check(f, str.repeat("ab", 3) == "ababab", "repeat")
+  f = check(f, str.repeat("ab", 0) == "", "repeat-zero")
+  f = check(f, str.format("{}={} {{ok}}", ["a", "1"]) == "a=1 {ok}",
+    "str-format")
+  f = check(f, str.format("no placeholders", []) ==
+    "no placeholders", "str-format-none")
+  // math
+  f = check(f, int.abs(0 - 5) == 5, "int-abs")
+  f = check(f, int.min(3, 7) == 3 && int.max(3, 7) == 7, "int-minmax")
+  f = check(f, float.abs(0.0 - 1.5) == 1.5, "float-abs")
+  f = check(f, float.floor(1.9) == 1.0 && float.ceil(1.1) == 2.0,
+    "float-floor-ceil")
+  f = check(f, float.sqrt(9.0) == 3.0, "float-sqrt")
+  f = check(f, float.round(2.5, 0) == 3.0, "float-round-half-away")
+  f = check(f, float.round(0.0 - 2.5, 0) == 0.0 - 3.0,
+    "float-round-negative")
+  f = check(f, float.round(1.23456, 2) == 1.23, "float-round-2dp")
+  f = check(f, float.format_signed(1.25, 1) == "+1.2" ||
+    float.format_signed(1.25, 1) == "+1.3", "format-signed-pos")
+  f = check(f, float.format_signed(0.0 - 1.25, 1) == "-1.2" ||
+    float.format_signed(0.0 - 1.25, 1) == "-1.3", "format-signed-neg")
+  f = check(f, float.format_signed(0.0, 1) == "+0.0",
+    "format-signed-zero")
+  // regex captures
+  let caps1 = re.captures("2026-01-01T10:00:00 ERROR svc failed",
+    "^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):\\d{2}:\\d{2} " +
+    "(INFO|WARN|ERROR) (\\S+) (.*)$")?
+  f = check(f, caps1.len == 8, "re-captures-count")
+  f = check(f, caps1[1] == "2026" && caps1[4] == "10" &&
+    caps1[5] == "ERROR" && caps1[6] == "svc" &&
+    caps1[7] == "failed", "re-captures-values")
+  f = check(f, re.captures("nothing here", "(\\d+)")?.len == 0,
+    "re-captures-nomatch")
+  let todos = re.find_captures(
+    "TODO: [P1] fix bug\nnote\nTODO: [P0] ship it",
+    "TODO:[ \t]*\\[(P[0-9])\\][ \t]*([^\\n]*)")?
+  f = check(f, todos.len == 2, "re-find-captures-count")
+  f = check(f, todos[0][1] == "P1" && todos[0][2] == "fix bug" &&
+    todos[1][1] == "P0" && todos[1][2] == "ship it",
+    "re-find-captures-values")
+  let opt = re.captures("ac", "a(b)?c")?
+  f = check(f, opt[1] == "", "re-capture-nonparticipating")
+  let rep = re.captures("ababab", "(ab)+")?
+  f = check(f, rep[0] == "ababab" && rep[1] == "ab",
+    "re-capture-repeat-last")
+  let alt = re.captures("foobar", "(foo|foobar)")?
+  f = check(f, alt[0] == "foobar" && alt[1] == "foobar",
+    "re-capture-longest-whole")
+  let nested = re.captures("a1b2", "(([a-z])([0-9]))+")?
+  f = check(f, nested[1] == "b2" && nested[2] == "b" &&
+    nested[3] == "2", "re-capture-nested-repeat")
+  caps.stdout.write("m12 failures=[" + f + "]\n")?
+  return ok(unit)
+}

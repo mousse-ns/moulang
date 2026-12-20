@@ -1006,7 +1006,7 @@ static void undefined_name(Node *n, const char *name) {
   for (int i = 0; i < nfns && np < 240; i++) pool[np++] = fns[i].name;
   static const char *bi[] = {"ok","err","some","none","unit","json","map",
                              "str","list","err","option","result","int",
-                             "float","time","re",NULL};
+                             "float","time","re","csv","html",NULL};
   for (int i = 0; bi[i] && np < 256; i++) pool[np++] = bi[i];
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
   sema_diag("error", "E_SEMA_001", n, "defined name",
@@ -1018,7 +1018,8 @@ static void undefined_name(Node *n, const char *name) {
    like json.int; a local variable with the same name shadows it */
 static int is_module_name(const char *name) {
   static const char *mods[] = {"json","map","str","list","err","option",
-                               "result","int","float","time","re",NULL};
+                               "result","int","float","time","re","csv",
+                               "html",NULL};
   for (int i = 0; mods[i]; i++) if (!strcmp(name, mods[i])) return 1;
   return 0;
 }
@@ -1185,6 +1186,25 @@ static Type *check_call(Node *n) {
           check_args(n, 1, w, 3, what);
           return ty_make(TY_RESULT, "Result", json_ty, err_ty);
         }
+        if (!strcmp(m, "stringify_pretty")) {
+          Type *w[2] = {json_ty, &ty_int};
+          check_args(n, 1, w, 2, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "items")) {
+          Type *w[1] = {json_ty};
+          check_args(n, 1, w, 1, what);
+          return ty_make(TY_LIST, "List", json_ty, NULL);
+        }
+        if (!strcmp(m, "get_int") || !strcmp(m, "get_str") ||
+            !strcmp(m, "get_float") || !strcmp(m, "get_bool")) {
+          Type *w[2] = {json_ty, &ty_str};
+          check_args(n, 1, w, 2, what);
+          Type *inner = !strcmp(m, "get_int") ? &ty_int :
+                        !strcmp(m, "get_str") ? &ty_str :
+                        !strcmp(m, "get_float") ? &ty_float : &ty_bool;
+          return ty_make(TY_RESULT, "Result", inner, err_ty);
+        }
       }
       if (!strcmp(mod, "str")) {
         if (!strcmp(m, "find")) {
@@ -1260,11 +1280,39 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 1, what);
           return ty_make(TY_LIST, "List", &ty_str, NULL);
         }
+        if (!strcmp(m, "pad_left") || !strcmp(m, "pad_right")) {
+          Type *want[3] = {&ty_str, &ty_int, &ty_str};
+          check_args(n, 1, want, 3, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "repeat")) {
+          Type *want[2] = {&ty_str, &ty_int};
+          check_args(n, 1, want, 2, what);
+          return &ty_str;
+        }
+        if (!strcmp(m, "format")) {
+          Type *list_str = ty_make(TY_LIST, "List", &ty_str, NULL);
+          Type *want[2] = {&ty_str, list_str};
+          check_args(n, 1, want, 2, what);
+          return &ty_str;
+        }
       }
-      if (!strcmp(mod, "int") && !strcmp(m, "to_float")) {
-        Type *want[1] = {&ty_int};
-        check_args(n, 1, want, 1, what);
-        return &ty_float;
+      if (!strcmp(mod, "int")) {
+        if (!strcmp(m, "to_float")) {
+          Type *want[1] = {&ty_int};
+          check_args(n, 1, want, 1, what);
+          return &ty_float;
+        }
+        if (!strcmp(m, "abs")) {
+          Type *want[1] = {&ty_int};
+          check_args(n, 1, want, 1, what);
+          return &ty_int;
+        }
+        if (!strcmp(m, "min") || !strcmp(m, "max")) {
+          Type *want[2] = {&ty_int, &ty_int};
+          check_args(n, 1, want, 2, what);
+          return &ty_int;
+        }
       }
       if (!strcmp(mod, "float")) {
         if (!strcmp(m, "to_int")) {
@@ -1272,21 +1320,42 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 1, what);
           return &ty_int;
         }
-        if (!strcmp(m, "format_fixed")) {
+        if (!strcmp(m, "format_fixed") ||
+            !strcmp(m, "format_signed")) {
           Type *want[2] = {&ty_float, &ty_int};
           check_args(n, 1, want, 2, what);
           return &ty_str;
+        }
+        if (!strcmp(m, "abs") || !strcmp(m, "floor") ||
+            !strcmp(m, "ceil") || !strcmp(m, "sqrt")) {
+          Type *want[1] = {&ty_float};
+          check_args(n, 1, want, 1, what);
+          return &ty_float;
+        }
+        if (!strcmp(m, "min") || !strcmp(m, "max")) {
+          Type *want[2] = {&ty_float, &ty_float};
+          check_args(n, 1, want, 2, what);
+          return &ty_float;
+        }
+        if (!strcmp(m, "round")) {
+          Type *want[2] = {&ty_float, &ty_int};
+          check_args(n, 1, want, 2, what);
+          return &ty_float;
         }
       }
       if (!strcmp(mod, "list") &&
           (!strcmp(m, "push") || !strcmp(m, "sort") ||
            !strcmp(m, "sort_by") || !strcmp(m, "slice") ||
            !strcmp(m, "reverse") || !strcmp(m, "remove") ||
-           !strcmp(m, "contains") || !strcmp(m, "index_of"))) {
+           !strcmp(m, "contains") || !strcmp(m, "index_of") ||
+           !strcmp(m, "unique") || !strcmp(m, "sum") ||
+           !strcmp(m, "min") || !strcmp(m, "max"))) {
         if (n->nkids < 2) {
           check_args(n, 1, NULL,
                      !strcmp(m, "slice") ? 3 :
-                     (!strcmp(m, "sort") || !strcmp(m, "reverse")) ? 1 : 2,
+                     (!strcmp(m, "sort") || !strcmp(m, "reverse") ||
+                      !strcmp(m, "unique") || !strcmp(m, "sum") ||
+                      !strcmp(m, "min") || !strcmp(m, "max")) ? 1 : 2,
                      what);
           return &ty_unknown;
         }
@@ -1297,9 +1366,13 @@ static Type *check_call(Node *n) {
             NULL, NULL, "%s: expected List, found non-List", what);
         if (!strcmp(m, "slice") || !strcmp(m, "reverse") ||
             !strcmp(m, "remove") || !strcmp(m, "contains") ||
-            !strcmp(m, "index_of")) {
+            !strcmp(m, "index_of") || !strcmp(m, "unique") ||
+            !strcmp(m, "sum") || !strcmp(m, "min") ||
+            !strcmp(m, "max")) {
           int nargs = !strcmp(m, "slice") ? 3 :
-                      !strcmp(m, "reverse") ? 1 : 2;
+                      (!strcmp(m, "reverse") ||
+                       !strcmp(m, "unique") || !strcmp(m, "sum") ||
+                       !strcmp(m, "min") || !strcmp(m, "max")) ? 1 : 2;
           if (n->nkids != nargs + 1) {
             const char *exp = nargs == 3 ? "three arguments" :
                               nargs == 1 ? "one argument" :
@@ -1315,6 +1388,12 @@ static Type *check_call(Node *n) {
               !strcmp(m, "index_of")
                 ? "list.index_of(xs, value) returns the first "
                   "index or -1" :
+              !strcmp(m, "unique")
+                ? "list.unique(xs) keeps first occurrences" :
+              (!strcmp(m, "sum") || !strcmp(m, "min") ||
+               !strcmp(m, "max"))
+                ? "list.sum/min/max(xs) aggregate a List<Int> or "
+                  "List<Float>" :
                   "list.contains(xs, value) tests deep equality";
             sema_diag("error", "E_SEMA_003", n, exp, hint, NULL, NULL,
               "%s takes %d argument(s), found %d", what, nargs,
@@ -1339,6 +1418,20 @@ static Type *check_call(Node *n) {
           for (int i = nargs + 1; i < n->nkids; i++) check_expr(n->kids[i]);
           if (!strcmp(m, "contains")) return &ty_bool;
           if (!strcmp(m, "index_of")) return &ty_int;
+          if (!strcmp(m, "sum") || !strcmp(m, "min") ||
+              !strcmp(m, "max")) {
+            if (lt->kind == TY_LIST && lt->a->kind != TY_INT &&
+                lt->a->kind != TY_FLOAT && lt->a->kind != TY_UNKNOWN) {
+              char es[160]; type_str(lt->a, es, sizeof es);
+              sema_diag("error", "E_SEMA_002", n->kids[1],
+                "List<Int> or List<Float>",
+                "list.sum/min/max aggregate numbers only",
+                NULL, NULL, "%s does not aggregate List<%s>", what, es);
+              return &ty_unknown;
+            }
+            return lt->kind == TY_LIST && lt->a->kind == TY_FLOAT
+                     ? &ty_float : &ty_int;
+          }
           return lt->kind == TY_LIST ? lt
             : ty_make(TY_LIST, "List", &ty_unknown, NULL);
         }
@@ -1441,6 +1534,65 @@ static Type *check_call(Node *n) {
         for (int i = 2; i < n->nkids; i++) check_expr(n->kids[i]);
         return ty_make(TY_LIST, "List", &ty_str, NULL);
       }
+      if (!strcmp(mod, "map") &&
+          (!strcmp(m, "values") || !strcmp(m, "keys_by_value") ||
+           !strcmp(m, "remove") || !strcmp(m, "bump"))) {
+        int nargs = (!strcmp(m, "values") ||
+                     !strcmp(m, "keys_by_value")) ? 1 :
+                    !strcmp(m, "remove") ? 2 : 3;
+        if (n->nkids < 2) {
+          check_args(n, 1, NULL, nargs, what);
+          return &ty_unknown;
+        }
+        Type *mt = check_expr(n->kids[1]);
+        if (mt->kind != TY_MAP && mt->kind != TY_UNKNOWN)
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Map",
+            "map functions take a Map as first argument",
+            NULL, NULL, "%s: expected Map, found non-Map", what);
+        if ((!strcmp(m, "bump") || !strcmp(m, "keys_by_value")) &&
+            mt->kind == TY_MAP && mt->b->kind != TY_INT &&
+            mt->b->kind != TY_UNKNOWN) {
+          char es[160]; type_str(mt->b, es, sizeof es);
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Map<Str, Int>",
+            "map.bump/keys_by_value count Int values (Counter)",
+            NULL, NULL, "%s: expected Map<Str, Int>, found Map<Str, %s>",
+            what, es);
+        }
+        if (n->nkids != nargs + 1) {
+          const char *exp = nargs == 1 ? "one argument" :
+                            nargs == 2 ? "two arguments" :
+                                         "three arguments";
+          const char *hint =
+            !strcmp(m, "values")
+              ? "map.values(m) returns values in ascending key order" :
+            !strcmp(m, "keys_by_value")
+              ? "map.keys_by_value(m) orders keys by Int value "
+                "descending, ties by key" :
+            !strcmp(m, "remove")
+              ? "map.remove(m, key) returns a new map without the key" :
+                "map.bump(m, key, by) adds by to the Int count";
+          sema_diag("error", "E_SEMA_003", n, exp, hint, NULL, NULL,
+            "%s takes %d argument(s), found %d", what, nargs,
+            n->nkids - 1);
+        }
+        if (n->nkids > 2) {
+          char label[96];
+          snprintf(label, sizeof label, "%s key", what);
+          expect_type(n->kids[2], &ty_str, check_expr(n->kids[2]),
+                      label);
+        }
+        if (n->nkids > 3)
+          expect_type(n->kids[3], &ty_int, check_expr(n->kids[3]),
+                      "map.bump by");
+        for (int i = nargs + 1; i < n->nkids; i++) check_expr(n->kids[i]);
+        if (!strcmp(m, "values"))
+          return ty_make(TY_LIST, "List",
+                         mt->kind == TY_MAP ? mt->b : &ty_unknown, NULL);
+        if (!strcmp(m, "keys_by_value"))
+          return ty_make(TY_LIST, "List", &ty_str, NULL);
+        return mt->kind == TY_MAP ? mt
+          : ty_make(TY_MAP, "Map", &ty_str, &ty_unknown);
+      }
       if (!strcmp(mod, "err") && !strcmp(m, "make")) {
         Type *want[2] = {&ty_str, &ty_str};
         check_args(n, 1, want, 2, what);
@@ -1534,6 +1686,44 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 3, what);
           return ty_make(TY_RESULT, "Result", &ty_str, err_ty);
         }
+        if (!strcmp(m, "captures")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return ty_make(TY_RESULT, "Result",
+                         ty_make(TY_LIST, "List", &ty_str, NULL), err_ty);
+        }
+        if (!strcmp(m, "find_captures")) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+          return ty_make(TY_RESULT, "Result",
+                         ty_make(TY_LIST, "List",
+                                 ty_make(TY_LIST, "List", &ty_str, NULL),
+                                 NULL),
+                         err_ty);
+        }
+      }
+      if (!strcmp(mod, "csv")) {
+        if (!strcmp(m, "parse")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return ty_make(TY_RESULT, "Result",
+                         ty_make(TY_LIST, "List",
+                                 ty_make(TY_LIST, "List", &ty_str, NULL),
+                                 NULL),
+                         err_ty);
+        }
+        if (!strcmp(m, "format_row")) {
+          Type *want[1] = {ty_make(TY_LIST, "List", &ty_str, NULL)};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
+      }
+      if (!strcmp(mod, "html")) {
+        if (!strcmp(m, "unescape") || !strcmp(m, "strip_tags")) {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+          return &ty_str;
+        }
       }
       static const char *pool[] = {"int","str","float","bool","empty","put",
         "keys","find","slice","byte_at","intern","to_int","push","sort",
@@ -1543,21 +1733,31 @@ static Type *check_call(Node *n) {
         "ends_with","split_whitespace","reverse","remove","index_of",
         "stringify","type_of","is_null","from_str","from_int",
         "from_float","from_bool","null","object","array","error",
-        "is_some","is_none","format","find_all","is_match"};
+        "is_some","is_none","format","find_all","is_match",
+        "stringify_pretty","items","get_int","get_str","get_float",
+        "get_bool","pad_left","pad_right","repeat","abs","min","max",
+        "floor","ceil","sqrt","round","format_signed","unique","sum",
+        "bump","values","keys_by_value","captures","find_captures",
+        "unescape","strip_tags","format_row"};
       char cand[512];
       candidates_json(m, pool, (int)(sizeof pool / sizeof pool[0]),
                       cand, sizeof cand);
       sema_diag("error", "E_SEMA_006", callee, "known module function",
         "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/"
-        "as_float/as_bool/stringify/type_of/is_null/from_str/from_int/"
-        "from_float/from_bool/null/object/array/put; str: find/slice/"
+        "as_float/as_bool/stringify/stringify_pretty/type_of/is_null/"
+        "from_str/from_int/from_float/from_bool/null/object/array/put/"
+        "items/get_int/get_str/get_float/get_bool; str: find/slice/"
         "byte_at/intern/to_int/to_float/split/trim/contains/join/"
-        "replace/lower/upper/starts_with/ends_with/split_whitespace; "
+        "replace/lower/upper/starts_with/ends_with/split_whitespace/"
+        "pad_left/pad_right/repeat/format; "
         "list: push/sort/sort_by/slice/reverse/remove/contains/"
-        "index_of; map: empty/put/keys; err: make; option: "
-        "or/is_some/is_none; result: is_ok/error; int: to_float; "
-        "float: to_int/format_fixed; time: format/parse; re: "
-        "find_all/is_match/replace",
+        "index_of/unique/sum/min/max; map: empty/put/keys/values/"
+        "remove/bump/keys_by_value; err: make; option: "
+        "or/is_some/is_none; result: is_ok/error; int: to_float/abs/"
+        "min/max; float: to_int/format_fixed/format_signed/abs/min/"
+        "max/floor/ceil/round/sqrt; time: format/parse; re: "
+        "find_all/is_match/replace/captures/find_captures; csv: "
+        "parse/format_row; html: unescape/strip_tags",
         cand, NULL, "unknown function '%s.%s'", mod, m);
       for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]);
       return &ty_unknown;
@@ -2875,8 +3075,15 @@ static void gen_call_inner(Node *n) {
         return;
       }
       /* str/list/map/err: runtime name is mou_<mod>_<fn>, except
-         list.push/sort and map.put/keys take a boxed element/value */
-      fprintf(out, "mou_%s_%s(", mod, m);
+         list.push/sort and map.put/keys take a boxed element/value;
+         list.sum/min/max pick _int/_float by element type */
+      if (!strcmp(mod, "list") &&
+          (!strcmp(m, "sum") || !strcmp(m, "min") ||
+           !strcmp(m, "max")))
+        fprintf(out, "mou_list_%s_%s(", m,
+                n->ty && n->ty->kind == TY_FLOAT ? "float" : "int");
+      else
+        fprintf(out, "mou_%s_%s(", mod, m);
       for (int i = 1; i < n->nkids; i++) {
         if (i > 1) fputs(", ", out);
         int boxed = (!strcmp(mod, "list") && i == 2 &&
@@ -3832,7 +4039,13 @@ static void asm_gen_call(Node *n, int dest) {
       asm_lea_slot("%rdi", dest);
       for (int i = 0; i < nargs && i < 3; i++)
         asm_lea_slot(regs[i], asm_temp_off(t + i));
-      asm_emit("    call mou_asm_%s_%s\n", base->text, m);
+      if (!strcmp(base->text, "list") &&
+          (!strcmp(m, "sum") || !strcmp(m, "min") ||
+           !strcmp(m, "max")))
+        asm_emit("    call mou_asm_list_%s_%s\n", m,
+                 n->ty && n->ty->kind == TY_FLOAT ? "float" : "int");
+      else
+        asm_emit("    call mou_asm_%s_%s\n", base->text, m);
       asm_temp_release(nargs);
       return;
     }
@@ -5002,6 +5215,7 @@ static void build_program(Node *root, const char *srcpath, const char *outpath,
     char *argv[] = {(char *)cc, "-std=gnu11", "-Wall", "-Wextra", "-O2",
                     "-ffunction-sections", "-fdata-sections",
                     rt_inc, genpath, rt_o, "-Wl,--gc-sections", "-s",
+                    "-lm",
                     "-o", (char *)outpath, NULL};
     if (run_tool(argv) != 0)
       diag("E_BUILD_002", 0, 0, "cc success",
@@ -5070,7 +5284,8 @@ static void build_program(Node *root, const char *srcpath, const char *outpath,
     char *argv[] = {(char *)ld, "-no-pie", "--gc-sections", "-s",
                     "-o", (char *)outpath,
                     "--dynamic-linker", dynlinker,
-                    crt1, crti, objpath, rt_o, "-lc", crtn, NULL};
+                    crt1, crti, objpath, rt_o, "-lc", "-lm", crtn,
+                    NULL};
     if (run_tool(argv) != 0)
       diag("E_BUILD_003", 0, 0, "ld success",
            "inspect the generated assembly file named in the message",

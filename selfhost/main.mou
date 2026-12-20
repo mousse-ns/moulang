@@ -346,7 +346,7 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
     let run = caps.cc.run(["-std=gnu11", "-Wall", "-Wextra", "-O2",
       "-ffunction-sections", "-fdata-sections",
       "-I" + rt_dir, genpath, rt_dir + "/mou_rt.o",
-      "-Wl,--gc-sections", "-s", "-o", outpath])
+      "-Wl,--gc-sections", "-s", "-lm", "-o", outpath])
     if !result.is_ok(run) {
       dg_fatal(caps, "E_BUILD_002", cur_file, 0, 0, "cc success",
                "inspect the generated C file named in the message",
@@ -429,7 +429,7 @@ fn mn_build(caps: Caps, ctx: Ctx, srcpath: Str, outpath: Str,
   let run_ld = caps.ld.run(["-no-pie", "--gc-sections", "-s",
     "-o", outpath,
     "--dynamic-linker", dynlinker, crt1, crti, objpath,
-    rt_dir + "/mou_rt.o", "-lc", crtn])
+    rt_dir + "/mou_rt.o", "-lc", "-lm", crtn])
   if !result.is_ok(run_ld) {
     dg_fatal(caps, "E_BUILD_003", cur_file, 0, 0, "ld success",
              "inspect the generated assembly file named in the message",
