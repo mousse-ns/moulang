@@ -4,6 +4,32 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
+## 未发布 — 通用性打磨第 5 轮（2026-12-20）
+
+修第 4 轮 dogfood 暴露的最大缺口：net 在 fake-IP DNS + 代理
+出口沙箱里整段不可用。新增显式代理能力（默认直连不变）：
+`net.allow_via_proxy(host, proxy-url)`（字面量代理，args/env
+改不了）与 `net.allow_via_env_proxy(host)`（源码显式委托环境
+运营方，只读固定变量名）；逐跳 scope/scheme/userinfo 硬化与
+TLS 按目标 hostname 校验不变，env 代理缺失/非法 fail-closed
+绝不回退直连，NO_PROXY 不能绕行，curl 子进程 env 清除代理/
+CA 覆盖变量，代理凭据永不进诊断，narrow 保留出口形态；
+唯一跳过本地 DNS 私网检查（代理侧解析，信任边界见 SPEC）。
+live 实测第 4 轮抓取任务改一行 cap 后在代理沙箱抓取成功、
+数值与快照一致。小件：`time.format_offset/parse_offset`
+（固定偏移、进位精确）、`str.char_len/char_slice`（码点视图，
+字节语义保留）。回归 m13 net proxy fixture + m13 stdlib，
+双后端（SCENARIOS.md 第 5 轮）。
+
+## 未发布 — 通用性打磨第 4 轮（2026-12-20）
+
+dogfood 两个真实胶水工作流（程序与数据不进仓库，通解结论
+见 SCENARIOS.md 第 4 轮）：离线解析/报告/日志汇总已可日常
+替代（输出逐字一致、快 20–30×、行数 1.77–2.45×）；最大
+发现是 net 在 fake-IP/代理出口沙箱整段不可用（第 5 轮修），
+另记 time 只有 UTC、Unicode 字节语义两个小缺口。本轮只
+记录不补能力。
+
 ## 未发布 — 通用性打磨第 3 轮（2026-12-20）
 
 先测后修（测试矩阵与证据见 SCENARIOS.md 第 3 轮）：权限面

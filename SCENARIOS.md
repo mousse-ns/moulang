@@ -478,3 +478,72 @@ Python 双胞胎同输入同输出实测：(A) 定时抓取公开价格表页面
 环境支持是下一轮 net 工作的第一优先级，排在任何新语法
 之前；其余剩余缺口（Unicode 码点、时区、插值、内存回收）
 维持第 3 轮排序。
+
+# 第 5 轮（2026-12-20）：修 dogfood 暴露的最大缺口
+
+第 4 轮结论：离线胶水已可 dogfood，网络胶水阻塞在出口形态。
+本轮修该最大缺口 + 两个小件，均为加法：
+
+## net 显式代理出口
+
+设计：出口形态进 caps 声明，默认直连不变。
+`net.allow_via_proxy("host", "http://proxy:3128")` 代理是源码
+字面量，args/env 改不了；`net.allow_via_env_proxy("host")` 是
+源码显式把代理选择委托给环境运营方，只读固定变量名
+（https_proxy/HTTPS_PROXY/all_proxy/ALL_PROXY，http 目标不读
+大写 HTTP_PROXY）。安全边界（全文 SPEC 运行时行为）：
+
+- 逐跳（含重定向）不变：scheme http/https、目标 userinfo 拒绝、
+  host 在声明 scope 内、请求头校验、net_bytes/@limit 计量；
+  TLS 经 CONNECT 按目标 hostname 校验（SNI/证书名是源站的）。
+- fail-closed：env 代理未设置/形式非法（socks、带路径等）
+  `E_NET_001`、字面量代理非法 `E_CAP_001`，绝不回退直连；
+  `NO_PROXY` 不能绕开声明代理；curl 子进程 env 清除代理与
+  CA 覆盖变量，环境不能在声明能力背后弱化 TLS。
+- 唯一跳过本地 DNS 私网检查与 `--resolve` 固定：代理模式下
+  目标由代理解析，fake-IP 本地答案证明不了代理连到哪里。
+  信任转移给代理运营方（解析/路由、明文 http 可见、https
+  CONNECT 元数据可见；无系统信任 CA 伪造不了源站 TLS），
+  声明 via-proxy 即在 program 块声明这份信任。
+- 代理 URL 永不进诊断（scope 展示只有 host）；narrow 只收窄
+  host、原样保留出口形态，收窄值改不了代理。
+
+回归 `tests/run_m13_net_proxy.sh`（本地 origin + 带认证代理
+A + 代理 B + 自签 TLS origin；目标 host 本地不可解析，只有
+声明代理能到达）：POST/请求头、scope 内重定向跟随、scope 外
+与 file:// 重定向拒绝（代理日志证明越界跳从未发出）、
+userinfo/scheme 拒绝、字面量代理忽略 env（env 指 B、请求
+落 A）、env 缺失/非法 fail-closed 且无请求发出、NO_PROXY
+不绕行、直连 cap 不受代理 env 影响、narrow 保留出口、
+CONNECT 到 scope host 且自签证书 TLS 校验失败、诊断不含
+代理凭据。双后端。
+
+live 实测（第 4 轮任务 A 程序本地改一行 cap 为
+allow_via_env_proxy、时间戳改 format_offset CST，特解程序
+不进仓库）：在 fake-IP + 代理出口沙箱里 live 抓取成功，
+数值与离线快照逐项一致（1TB avg 335.13 / 512GB 206.88 /
+256GB 156.50 / wafer512 10.07），报告与历史日志正常落盘。
+第 4 轮「抓取段整段不可用」关闭。
+
+## 小件
+
+- `time.format_offset/parse_offset(epoch/s, fmt, offset_minutes)`：
+  固定偏移（480=CST），日/月/年/闰日进位精确，clamp ±24h，
+  无时区库/夏令时。报告时间戳不再只能标 UTC。
+- `str.char_len/char_slice`：Unicode 码点计数/切片（中文日志
+  字数、不切碎字符的截断）；字节语义保留为主语义并文档化
+  区别（.len/slice/find/pad 仍字节）；非法 UTF-8 逐字节一单位；
+  无 grapheme 合并。
+
+回归 `tests/m13_stdlib.mou` 双后端（进位双向、闰日、子小时
+偏移、epoch 前、clamp、parse 往返 -720..+840、CJK/emoji/
+组合记号/非法字节）。
+
+## 剩余缺口
+
+代理只支持 http/https（无 socks/PAC/代理链）、认证只靠 URL
+userinfo、无 mTLS；time 无时区库/DST；Unicode 无 grapheme
+与非 ASCII 大小写折叠。其余维持第 3 轮排序：内存回收
+（长批处理累计分配）、字符串插值、record update、glob/
+递归 helper、哈希/编码、sleep/单调时钟、proc 超时可调/
+并行、err.make 无位置。

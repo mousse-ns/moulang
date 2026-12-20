@@ -78,7 +78,11 @@ program price_watch {
   每字段至多写一次（重复/溢出报 E_SEMA_013）。**未声明的字段不强制（无上限）**，
   声明为 0 表示零额度。强制语义见「预算强制」节。
 - `caps` 声明能力，值只能是能力构造器且作用域是字符串字面量：
-  `net.allow("host")`→`Net`、`io.write("path")`→`IoWrite`、`io.read("path")`→`IoRead`、
+  `net.allow("host")`→`Net`（直连）、
+  `net.allow_via_proxy("host", "http://proxy:3128")`→`Net`（经字面量代理出口，
+  第 5 轮）、`net.allow_via_env_proxy("host")`→`Net`（经环境代理出口，
+  第 5 轮；三者语义与安全边界见运行时行为）、
+  `io.write("path")`→`IoWrite`、`io.read("path")`→`IoRead`、
   `io.write_dir("dir")`→`IoWriteDir`、`io.read_dir("dir")`→`IoReadDir`（M5 目录作用域，见下）、
   `clock.system()`→`Clock`、`rand.system()`→`Rand`、`proc.allow("cmd")`→`Proc`、
   `args.system()`→`Args`、`sys.system()`→`Sys`（M6：进程/宿主交互，见下）。
@@ -258,6 +262,15 @@ total = total + 1  // 只有 mut 可赋值
     （`{}` 顺序替换、`{{`/`}}` 字面花括号；占位与参数数不匹配
     或孤花括号 panic `E_STR_002`；无插值语法，数字先 `.str`/
     format_fixed 再传入）。
+    码点视图（第 5 轮）：`str.char_len(s)`→`Int`、
+    `str.char_slice(s, start, end)`→`Str` 按 Unicode 码点计数/切片
+    （中文「字数」、不切碎字符的截断用它；clamp 语义同 `str.slice`，
+    永不 panic）。**字节语义仍是主语义**：`.len`、`str.slice/find/
+    byte_at`、pad 宽度都是字节（`"价格".len` = 6、
+    `str.char_len("价格")` = 2）。合法 UTF-8 序列算一个码点；
+    非法字节（坏首字节、坏/截断续字节、overlong、代理区、
+    >U+10FFFF）逐字节各算一个单位，计数全定义、合法串切片结果
+    仍合法。组合记号是独立码点，不做 grapheme 合并。
   - `int.to_float(i)`→`Float`、`float.to_int(f)`→`Int`（M8）：显式转换；
     float.to_int 向零截断、饱和到 Int 范围、NaN 得 0，无 UB。
   - `float.format_fixed(x, digits)`→`Str`（M8）：定点格式化，digits
@@ -315,7 +328,13 @@ total = total + 1  // 只有 mut 可赋值
     `Result<Int, Err>`（第 2 轮）：UTC、公历，token 只有
     `%Y %m %d %H %M %S %%`（零填充）；parse 校验范围含闰年、
     失败 `E_TIME_001`；不查时区库，结果跨机器确定。`clock.now()`
-    给 epoch 秒，格式化靠它。
+    给 epoch 秒，格式化靠它。固定偏移（第 5 轮）：
+    `time.format_offset(epoch, fmt, offset_minutes)`→`Str` /
+    `time.parse_offset(s, fmt, offset_minutes)`→`Result<Int, Err>`
+    ——offset 为 UTC 以东分钟数（480 = UTC+8、345 = UTC+5:45），
+    clamp 到 ±24 小时；偏移后走同一民用历法换算，日/月/年/闰日
+    进位精确，parse_offset 是其逆。无时区库/夏令时：偏移由调用方
+    给（如报告时间戳标 CST 就传 480 并在 fmt 里写明）。
   - `re.find_all(text, pattern)`→`Result<List<Str>, Err>`、
     `re.is_match(text, pattern)`→`Result<Bool, Err>`（搜索非全匹配，
     全匹配写 `^...$`）、`re.replace(text, pattern, repl)`→
@@ -496,9 +515,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_BUILD_001 | build 失败：无 main / main 签名非法 / 运行时（.c 或预编译 .o）缺失 / 系统 crt 对象缺失 |
 | E_BUILD_002 | 生成 C 后 cc 编译失败（诊断含生成文件路径） |
 | E_BUILD_003 | asm 后端 as 组装或 ld 链接失败（诊断含生成 .s 路径） |
-| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符；message 带尝试值+scope，`expected` 为声明 scope 原文，fix_hint 非空） |
+| E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符 / 字面量代理形式非法；message 带尝试值+scope，`expected` 为声明 scope 原文（代理能力为 host 部分，永不含代理凭据），fix_hint 非空） |
 | E_IO_002 | 运行时文件打开/写入失败 |
-| E_NET_001 | 运行时网络失败（curl 缺失或请求失败） |
+| E_NET_001 | 运行时网络失败（curl 缺失或请求失败；含 env 代理未设置/形式非法时 fail-closed 拒绝，绝不回退直连） |
 | E_JSON_001 | json.* 键不存在 / json.parse 语法错误 |
 | E_JSON_002 | json.* 值类型不符 / json.parse 嵌套超过 512 层 |
 | E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3；`expected` 为上限描述，如 `mem_mb <= 64`） |
@@ -540,14 +559,48 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   操作仍对收窄作用域逐次复查。通用工具形态：声明
   `io.read_dir(".")`/`net.allow("*.example.com")` 为上限，
   启动时 `narrow(args[0])` 锁到本次目标。
-  DNS rebinding 防护（M8）：scope 是 IP 字面量（含私网/回环）视为显式声明，
-  允许直连（本地测试用 `127.0.0.1`）；scope 是 hostname 时运行时先解析，
-  任一解析地址落入私网/回环/link-local/CGNAT/保留/多播/文档段
-  （含 IPv4-mapped 私网）即 Err E_CAP_001（message 带 host 与解析 IP），
-  校验后以 curl `--resolve` 固定到第一个已校验地址（curl 不再重解析，
-  无 TOCTOU），并 `--noproxy "*"` 防代理环境变量绕过。剩余边界：只固定
-  第一个已校验地址、无多地址回退；TLS 仍按 hostname 校验证书/SNI。
-  URL 拒绝 userinfo 与非法 port；支持 IPv6 字面量 `[::1]:port`。
+  DNS rebinding 防护（M8，直连模式）：scope 是 IP 字面量（含私网/回环）
+  视为显式声明，允许直连（本地测试用 `127.0.0.1`）；scope 是 hostname
+  时运行时先解析，任一解析地址落入私网/回环/link-local/CGNAT/保留/
+  多播/文档段（含 IPv4-mapped 私网）即 Err E_CAP_001（message 带 host
+  与解析 IP），校验后以 curl `--resolve` 固定到第一个已校验地址
+  （curl 不再重解析，无 TOCTOU），并 `--noproxy "*"` 防代理环境变量
+  绕过。剩余边界：只固定第一个已校验地址、无多地址回退；TLS 仍按
+  hostname 校验证书/SNI。URL 拒绝 userinfo 与非法 port；支持 IPv6
+  字面量 `[::1]:port`。
+- **代理出口（第 5 轮）**：agent 沙箱常见 fake-IP DNS + 代理出口形态
+  （公共域名本地解析到 198.18.0.0/15 等基准段、只有代理能出网），
+  直连模式在此整段不可用（第 4 轮 dogfood 实测）。出口形态必须在
+  caps 里显式声明，默认直连、代理 env 单独出现不改变任何行为：
+  `net.allow_via_proxy("host", "http://proxy:3128")` 代理 URL 是源码
+  字面量，args/env 改不了；`net.allow_via_env_proxy("host")` 是源码
+  显式把代理选择委托给环境运营方，只读固定变量名（https 目标：
+  `https_proxy`/`HTTPS_PROXY`/`all_proxy`/`ALL_PROXY`；http 目标：
+  `http_proxy`/`all_proxy`/`ALL_PROXY`——大写 `HTTP_PROXY` 按 httpoxy
+  惯例忽略；首个已设置者胜，空值也算已设置）。env 代理未设置或
+  形式非法 → Err `E_NET_001` **fail-closed，绝不回退直连**；字面量
+  代理形式非法 → `E_CAP_001`。代理 URL 形式严格：只许 http/https
+  scheme（无 socks）、可带 userinfo 凭据、`host[:port]`、路径只许
+  `/`、无 query/fragment/空白控制字节。代理 URL 永不出现在诊断里
+  （scope 展示只有 host 部分，凭据不进日志）。
+  逐跳不变的硬化（重定向每一跳同样）：scheme 只许 http/https、
+  目标 userinfo 拒绝、目标 host 必须在声明 scope 内、请求头校验、
+  `net_bytes`/`@limit` 计量；TLS 经 CONNECT 隧道由 curl 按**目标
+  hostname** 校验证书与 SNI（代理的 CONNECT 响应头被
+  `--suppress-connect-headers` 挡在 `Response.headers` 之外）。
+  `NO_PROXY` 在代理模式被忽略（`--noproxy ""`），环境不能把声明
+  代理的请求绕开代理；curl 子进程 env 清除代理变量与 CA 覆盖变量
+  （`CURL_CA_BUNDLE`/`CURL_CA_PATH`/`SSL_CERT_FILE`/`SSL_CERT_DIR`/
+  `CURL_HOME`），显式 argv 是唯一代理配置，环境不能在声明能力背后
+  弱化 TLS 校验。`narrow` 只收窄 host scope、原样保留声明的出口
+  形态，收窄值改不了代理。
+  唯一跳过的是本地 DNS 私网检查与 `--resolve` 固定，理由：代理模式
+  下目标名由**代理**解析，本地答案（fake-IP 沙箱里是合成的）证明
+  不了代理实际连到哪里。信任边界因此转移：代理运营方被信任负责
+  目标解析与路由——恶意/被攻陷的代理可把声明 host 解析到内网地址、
+  看见明文 http 全部内容与 https 的 CONNECT 元数据；但没有系统
+  信任的 CA 就伪造不了源站 TLS。声明 via-proxy 就是在 program 块
+  里声明这份信任，审计可见；scope 仍逐跳限定可请求的 hostname。
 - `io.write` 作用域是文件路径：进程内首次写截断、后续追加；跨运行追加用 `append`（永不截断）。打印到终端用
   `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
 - `io.read_dir("dir")` / `io.write_dir("dir")`（M5）：作用域是目录，每次调用传相对路径。
@@ -615,14 +668,9 @@ asm 后端栈帧仍比 C 后端大（复杂值 48 字节槽），局部变量很
 `err(e)` 的成功类型靠上下文匹配；深相等递归深度随嵌套深度（极深嵌套可能爆栈）；
 cpu/mem 预算不含子进程（curl/proc 由各自超时/输出上限约束）；
 未声明 budget 字段无上限（写程序时应显式声明）；
-**net 不支持代理出口**（通用性第 4 轮 dogfood 实测）：运行时恒
-`--noproxy "*"` 且 hostname 作用域先本地解析、任一地址落私网/
-保留段即 `E_CAP_001`，所以在 fake-IP DNS（公共域名解析到
-198.18.0.0/15 等基准段）或必须经 HTTP 代理出口的环境里，
-hostname 作用域的 net 调用整段不可用——同环境 Python 走代理
-env 可达。绕法 `proc.allow("curl")` 继承代理 env 能跑，但
-参数面放弃 net 作用域复查，不作常态推荐；正解是显式代理
-能力（声明经代理、逐跳仍查 scope、TLS 按 hostname 校验、
-代理侧解析时跳过本地 DNS 私网检查），属能力形状变更，需
-单独安全审计，未排期。time.format 只有 UTC（本地时区报告
-手加偏移、日期进位自负）。
+net 代理出口（第 5 轮已补，见运行时行为）：只支持 http/https
+代理（无 socks/PAC/代理链），代理认证只靠 URL userinfo（Basic/
+curl 默认协商），无客户端证书/mTLS；代理模式下目标解析信任
+代理运营方（边界见上）。time 只有 UTC 与固定偏移，无时区库/
+夏令时。Unicode 是码点层（char_len/char_slice），无 grapheme
+合并、无大小写折叠 beyond ASCII（lower/upper 仍 ASCII）。
