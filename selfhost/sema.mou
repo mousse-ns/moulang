@@ -2211,21 +2211,26 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
             let mod = nodes[nodes[v.kids[0]].kids[0]].text
             let meth = nodes[v.kids[0]].text
             // ctor table: mod, meth, type, effect, kind, nargs
-            let cmods = ["net", "io", "io", "io", "io", "clock",
-                         "rand", "proc", "args", "sys"]
-            let cmeths = ["allow", "write", "read", "write_dir",
-                          "read_dir", "system", "system", "allow",
-                          "system", "system"]
-            let ctypes = ["Net", "IoWrite", "IoRead", "IoWriteDir",
-                          "IoReadDir", "Clock", "Rand", "Proc", "Args",
-                          "Sys"]
-            let ceffs = ["net", "io.write", "io.read", "io.write",
-                         "io.read", "clock", "rand", "proc", "args",
-                         "sys"]
-            let ckinds = ["net", "io.write", "io.read", "io.write_dir",
+            // round 5: net.allow_via_proxy(host, proxy-url) and
+            // net.allow_via_env_proxy(host) declare proxy egress;
+            // the literal proxy packs into scope as "host\nproxy"
+            let cmods = ["net", "net", "net", "io", "io", "io", "io",
+                         "clock", "rand", "proc", "args", "sys"]
+            let cmeths = ["allow", "allow_via_proxy",
+                          "allow_via_env_proxy", "write", "read",
+                          "write_dir", "read_dir", "system", "system",
+                          "allow", "system", "system"]
+            let ctypes = ["Net", "Net", "Net", "IoWrite", "IoRead",
+                          "IoWriteDir", "IoReadDir", "Clock", "Rand",
+                          "Proc", "Args", "Sys"]
+            let ceffs = ["net", "net", "net", "io.write", "io.read",
+                         "io.write", "io.read", "clock", "rand",
+                         "proc", "args", "sys"]
+            let ckinds = ["net", "net.proxy", "net.proxy_env",
+                          "io.write", "io.read", "io.write_dir",
                           "io.read_dir", "clock", "rand", "proc",
                           "args", "sys"]
-            let cnargs = [1, 1, 1, 1, 1, 0, 0, 1, 0, 0]
+            let cnargs = [1, 2, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0]
             mut k = 0
             while k < cmods.len {
               if mod == cmods[k] && meth == cmeths[k] {
@@ -2242,8 +2247,15 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
                     "[]", "", 0, mod + "." + meth + " takes " +
                       cnargs[k].str + " argument(s)")
                 } else {
-                  if cnargs[k] == 1 &&
-                     nodes[v.kids[1]].kind != 19 {
+                  mut bad_lit = false
+                  mut ai = 1
+                  while ai <= cnargs[k] {
+                    if nodes[v.kids[ai]].kind != 19 {
+                      bad_lit = true
+                    }
+                    ai = ai + 1
+                  }
+                  if bad_lit {
                     cur = sm_diag(caps, nodes, cur, "error",
                       "E_SEMA_013", f.kids[0], "string literal scope",
                       "capability scope is a string literal so it can be audited",
@@ -2258,7 +2270,7 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
           if !ok {
             cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_013",
               sec.kids[j],
-              "net.allow / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system / sys.system",
+              "net.allow / net.allow_via_proxy / net.allow_via_env_proxy / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system / sys.system",
               "capabilities are created only by these constructors with a literal scope",
               "[]", "", 0,
               "invalid capability constructor for '" + f.text + "'")
@@ -2266,6 +2278,10 @@ fn sm_register_program(caps: Caps, nodes: List<Node>, ss: SS,
           mut scope = ""
           if ok && v.kids.len > 1 && nodes[v.kids[1]].kind == 19 {
             scope = nodes[v.kids[1]].text
+          }
+          if ok && kind == "net.proxy" && scope.len > 0 &&
+             v.kids.len > 2 && nodes[v.kids[2]].kind == 19 {
+            scope = scope + "\n" + nodes[v.kids[2]].text
           }
           cur = sm_with_capstab(cur, list.push(cur.capstab,
             CapI { name: f.text, ty: ty, effect: eff, kind: kind,

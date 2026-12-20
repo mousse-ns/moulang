@@ -211,6 +211,15 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url);
    the runtime (args/env-fed values can only shrink a scope). */
 MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
                               MouStr body, MouList headers);
+/* generality round 5: explicit proxy egress. Capability kinds
+   "net" (direct, proxy env ignored), "net.proxy" (scope packs
+   "host\nproxy-url", both source literals) and "net.proxy_env"
+   (source delegates the proxy choice to fixed env var names;
+   missing/malformed proxy fails closed, never direct). Per-hop
+   scope/scheme/userinfo checks and TLS verification against the
+   target hostname are unchanged; only the local DNS private-range
+   check/pin is skipped in proxy mode because the proxy resolves
+   the target. See mou_rt.c for the trust-boundary note. */
 MouResult mou_cap_narrow(MouCap cap, MouStr value);
 MouStr mou_str_from_cstr(const char *s);
 MouResult mou_cap_io_write(MouCap cap, MouStr text);

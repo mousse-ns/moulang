@@ -1224,14 +1224,28 @@ static int cap_kind_ok(MouCap cap, const char *kind) {
 }
 /* M8: capability diagnostics name the attempted value and the
    declared scope, not just the scope (BENCH.md diag输项) */
+/* round 5: a net.proxy capability packs "host\nproxy-url" into
+   scope; diagnostics must only ever show the host part (the proxy
+   URL may carry credentials) */
+static void cap_display_scope(MouCap cap, char *buf, size_t cap_buf) {
+  const char *scope = cap.scope ? cap.scope : "";
+  size_t len = strlen(scope);
+  if (cap.kind && !strcmp(cap.kind, "net.proxy")) {
+    const char *nl = strchr(scope, '\n');
+    if (nl) len = (size_t)(nl - scope);
+  }
+  if (len >= cap_buf) len = cap_buf - 1;
+  memcpy(buf, scope, len);
+  buf[len] = 0;
+}
 static MouResult cap_kind_err(MouCap cap, const char *want) {
-  char msg[512];
+  char msg[1024], scope[512];
+  cap_display_scope(cap, scope, sizeof scope);
   snprintf(msg, sizeof msg,
            "capability kind mismatch: attempted %s operation on a "
            "'%s' capability (scope '%s')",
-           want, cap.kind ? cap.kind : "?", cap.scope ? cap.scope : "?");
-  return mou_err_result_expected("E_CAP_001", msg,
-                                 cap.scope ? cap.scope : "");
+           want, cap.kind ? cap.kind : "?", scope);
+  return mou_err_result_expected("E_CAP_001", msg, scope);
 }
 static MouResult cap_path_escape_err(const char *kind, const char *scope,
                                      MouStr path) {
@@ -1899,6 +1913,228 @@ static MouResult net_validate_request(MouStr method, MouList headers) {
   }
   return mou_result_ok(mou_box_unit(0));
 }
+/* generality round 5: explicit proxy egress. Agent sandboxes
+   commonly force traffic through an HTTP proxy with fake-IP DNS
+   (public names resolve locally to a benchmarking range), where
+   the direct-mode DNS guard correctly refuses every hostname
+   scope and --noproxy "*" ignores the only working exit. The fix
+   is a declared capability variant, never ambient behavior:
+     net.allow("host")                      direct (unchanged)
+     net.allow_via_proxy("host", "http://proxy:3128")
+       proxy URL is a source literal; args/env cannot change it
+     net.allow_via_env_proxy("host")
+       source explicitly delegates the proxy choice to the
+       environment operator; only fixed variable names are read
+       (https: https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY;
+        http: http_proxy, all_proxy, ALL_PROXY -- uppercase
+        HTTP_PROXY is ignored, the httpoxy CGI convention)
+   Default is direct: proxy env vars alone change nothing, and an
+   env-proxy capability with no proxy set fails closed
+   (E_NET_001) instead of connecting directly. NO_PROXY is
+   ignored in proxy mode (--noproxy "") so the environment cannot
+   reroute a declared-proxy request around the proxy.
+   What does not change per hop (redirects included): scheme is
+   http/https only, target userinfo is rejected, the target host
+   must be inside the declared scope, headers are validated,
+   net_bytes/@limit charge as before, and TLS is verified by
+   curl against the target hostname (CONNECT tunnel, SNI and
+   certificate name are the origin's; --suppress-connect-headers
+   keeps the proxy's CONNECT response out of Response.headers).
+   What changes, and why it is sound: the local DNS private-range
+   check and --resolve pin are skipped in proxy mode because the
+   proxy -- not this host -- resolves the target name; the local
+   answer in a fake-IP sandbox is synthetic and checking it
+   proves nothing about where the proxy connects. The trust
+   boundary therefore moves: the proxy operator is trusted for
+   target resolution and routing (a hostile or compromised proxy
+   could resolve a declared host to an internal address, see
+   plain-http traffic in full, and see https CONNECT metadata;
+   it cannot forge origin TLS without a CA the system trusts).
+   Declaring via-proxy is declaring that trust, in the program
+   block, where an auditor can see it. Scope still bounds which
+   hostnames may be asked for, on every hop.
+   Proxy URL form is strict: http/https scheme only (no socks),
+   optional userinfo (proxy credentials), host[:port], no path
+   beyond "/", no query/fragment, no whitespace/control bytes.
+   The proxy URL never appears in diagnostics (credentials).
+   The curl child environment is scrubbed of proxy variables
+   (the explicit --proxy/--noproxy arguments are the only proxy
+   configuration) and of CA-override variables
+   (CURL_CA_BUNDLE/CURL_CA_PATH/SSL_CERT_FILE/SSL_CERT_DIR/
+   CURL_HOME), so the environment cannot weaken TLS verification
+   behind a declared capability. */
+enum { NET_DIRECT, NET_PROXY_LITERAL, NET_PROXY_ENV };
+typedef struct {
+  char host_scope[512];
+  int mode;
+  char proxy[1024]; /* literal proxy URL, NET_PROXY_LITERAL only */
+} NetCap;
+static int net_cap_parse(MouCap cap, NetCap *out) {
+  if (!cap.kind || !cap.scope) return 0;
+  out->proxy[0] = 0;
+  const char *scope = cap.scope;
+  size_t host_len;
+  if (!strcmp(cap.kind, "net")) {
+    out->mode = NET_DIRECT;
+    host_len = strlen(scope);
+  } else if (!strcmp(cap.kind, "net.proxy_env")) {
+    out->mode = NET_PROXY_ENV;
+    host_len = strlen(scope);
+  } else if (!strcmp(cap.kind, "net.proxy")) {
+    out->mode = NET_PROXY_LITERAL;
+    const char *nl = strchr(scope, '\n');
+    if (!nl) return 0;
+    host_len = (size_t)(nl - scope);
+    size_t proxy_len = strlen(nl + 1);
+    if (proxy_len == 0 || proxy_len >= sizeof out->proxy) return 0;
+    memcpy(out->proxy, nl + 1, proxy_len + 1);
+  } else {
+    return 0;
+  }
+  if (host_len == 0 || host_len >= sizeof out->host_scope) return 0;
+  memcpy(out->host_scope, scope, host_len);
+  out->host_scope[host_len] = 0;
+  return 1;
+}
+static int net_proxy_url_ok(const char *url) {
+  size_t len = strlen(url);
+  if (len == 0 || len >= 1024) return 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)url[i];
+    if (c <= ' ' || c == 0x7f || c == '"' || c == '\\' || c == '?' ||
+        c == '#')
+      return 0;
+  }
+  const char *auth;
+  if (!strncmp(url, "http://", 7)) auth = url + 7;
+  else if (!strncmp(url, "https://", 8)) auth = url + 8;
+  else return 0;
+  const char *slash = strchr(auth, '/');
+  const char *auth_end = slash ? slash : url + len;
+  if (slash && slash[1] != 0) return 0; /* path beyond "/" */
+  if (auth_end == auth) return 0;
+  /* optional userinfo: exactly one '@', RFC 3986 userinfo charset */
+  const char *hostport = auth;
+  const char *at = NULL;
+  for (const char *p = auth; p < auth_end; p++)
+    if (*p == '@') {
+      if (at) return 0;
+      at = p;
+    }
+  if (at) {
+    if (at == auth) return 0;
+    for (const char *p = auth; p < at; p++) {
+      unsigned char c = (unsigned char)*p;
+      if (!isalnum(c) && !strchr("-._~!$&'()*+,;=:%", c)) return 0;
+    }
+    hostport = at + 1;
+    if (hostport >= auth_end) return 0;
+  }
+  const char *port_str = NULL;
+  if (hostport[0] == '[') { /* IPv6 literal proxy */
+    const char *close = strchr(hostport, ']');
+    if (!close || close > auth_end) return 0;
+    char ipbuf[64];
+    size_t il = (size_t)(close - hostport - 1);
+    if (il == 0 || il >= sizeof ipbuf) return 0;
+    memcpy(ipbuf, hostport + 1, il);
+    ipbuf[il] = 0;
+    unsigned char raw[16];
+    if (inet_pton(AF_INET6, ipbuf, raw) != 1) return 0;
+    if (close + 1 < auth_end) {
+      if (close[1] != ':') return 0;
+      port_str = close + 2;
+    }
+  } else {
+    const char *colon = NULL;
+    for (const char *p = hostport; p < auth_end; p++) {
+      if (*p == ':') {
+        if (colon) return 0;
+        colon = p;
+      } else if (!isalnum((unsigned char)*p) && *p != '-' &&
+                 *p != '.' && *p != '_') {
+        return 0;
+      }
+    }
+    const char *host_end = colon ? colon : auth_end;
+    if (host_end == hostport) return 0;
+    if (colon) port_str = colon + 1;
+  }
+  if (port_str) {
+    if (port_str >= auth_end) return 0;
+    long port = 0;
+    for (const char *p = port_str; p < auth_end; p++) {
+      if (!isdigit((unsigned char)*p)) return 0;
+      port = port * 10 + (*p - '0');
+      if (port > 65535) return 0;
+    }
+    if (port < 1) return 0;
+  }
+  return 1;
+}
+/* first set variable wins (even if empty: an operator who blanks
+   https_proxy gets a fail-closed error, not a silent fallback) */
+static const char *net_env_proxy(int is_https, const char **varname) {
+  static const char *https_names[] = {"https_proxy", "HTTPS_PROXY",
+                                      "all_proxy", "ALL_PROXY", NULL};
+  static const char *http_names[] = {"http_proxy", "all_proxy",
+                                     "ALL_PROXY", NULL};
+  const char **names = is_https ? https_names : http_names;
+  for (int i = 0; names[i]; i++) {
+    const char *v = getenv(names[i]);
+    if (v) {
+      *varname = names[i];
+      return v;
+    }
+  }
+  *varname = is_https ? "https_proxy" : "http_proxy";
+  return NULL;
+}
+/* resolve the declared egress for one hop into buf ("" = direct).
+   Fail-closed: a declared proxy that is missing or malformed is
+   an error, never a direct connection. The proxy URL itself is
+   never quoted in a diagnostic. */
+static MouResult net_resolve_proxy(const NetCap *nc, int is_https,
+                                   char *buf, size_t buf_cap) {
+  buf[0] = 0;
+  if (nc->mode == NET_DIRECT)
+    return mou_result_ok(mou_box_unit(0));
+  if (nc->mode == NET_PROXY_LITERAL) {
+    if (!net_proxy_url_ok(nc->proxy)) {
+      char msg[640];
+      snprintf(msg, sizeof msg,
+               "declared proxy for net scope '%s' is not an allowed "
+               "http/https proxy URL (scheme, host, port or path "
+               "invalid); refusing to connect",
+               nc->host_scope);
+      return mou_err_result_expected("E_CAP_001", msg, nc->host_scope);
+    }
+    snprintf(buf, buf_cap, "%s", nc->proxy);
+    return mou_result_ok(mou_box_unit(0));
+  }
+  const char *varname = "";
+  const char *v = net_env_proxy(is_https, &varname);
+  if (!v || !*v) {
+    char msg[640];
+    snprintf(msg, sizeof msg,
+             "net scope '%s' is declared via env proxy but no proxy "
+             "is set in the environment (%s); refusing to connect "
+             "directly",
+             nc->host_scope, varname);
+    return mou_err_result("E_NET_001", msg);
+  }
+  if (!net_proxy_url_ok(v)) {
+    char msg[640];
+    snprintf(msg, sizeof msg,
+             "proxy from environment variable %s is not an allowed "
+             "http/https proxy URL (scheme, host, port or path "
+             "invalid); refusing to connect",
+             varname);
+    return mou_err_result("E_NET_001", msg);
+  }
+  snprintf(buf, buf_cap, "%s", v);
+  return mou_result_ok(mou_box_unit(0));
+}
 /* resolve a redirect Location against the current URL into buf;
    returns 1 on success (http/https absolute result), 0 when the
    Location is unresolvable, -1 when it carries a non-http(s)
@@ -1971,6 +2207,8 @@ static int net_resolve_redirect(const char *cur_url, MouStr loc,
 static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
                               MouStr body, MouList headers,
                               MouResponse *resp) {
+  NetCap nc;
+  if (!net_cap_parse(cap, &nc)) return cap_kind_err(cap, "net");
   MouStr url_str = {url, (int64_t)strlen(url)};
   char host[512];
   int port = 80, is_https = 0;
@@ -1979,23 +2217,29 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
     snprintf(msg, sizeof msg,
              "url '%s' is not an allowed http/https URL for net "
              "scope '%s' (scheme, userinfo, host or port invalid)",
-             url, cap.scope);
-    return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+             url, nc.host_scope);
+    return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
   }
-  if (!net_host_in_scope(cap.scope, host)) {
-    char msg[1024];
+  if (!net_host_in_scope(nc.host_scope, host)) {
+    char msg[2048];
     snprintf(msg, sizeof msg,
              "host '%s' is not in capability scope '%s' "
              "(attempted url '%s')",
-             host, cap.scope, url);
-    return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+             host, nc.host_scope, url);
+    return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
   }
+  char proxy_arg[1024];
+  MouResult proxy_r = net_resolve_proxy(&nc, is_https, proxy_arg,
+                                        sizeof proxy_arg);
+  if (!proxy_r.ok) return proxy_r;
   char resolve_arg[1024];
   resolve_arg[0] = 0;
   unsigned char ipbuf[16];
   int is_ip_literal = inet_pton(AF_INET, host, ipbuf) == 1 ||
                       inet_pton(AF_INET6, host, ipbuf) == 1;
-  if (!is_ip_literal) {
+  /* proxy mode: the proxy resolves the target, so the local DNS
+     check/pin is skipped (see the round-5 trust-boundary note) */
+  if (!is_ip_literal && nc.mode == NET_DIRECT) {
     char portstr[16];
     snprintf(portstr, sizeof portstr, "%d", port);
     struct addrinfo hints, *res = NULL;
@@ -2028,7 +2272,7 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
                  "literal itself in caps to allow a local service)",
                  host, ipstr);
         freeaddrinfo(res);
-        return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+        return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
       }
       if (!pinned[0]) {
         snprintf(pinned, sizeof pinned, "%s", ipstr);
@@ -2068,7 +2312,17 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
     if (devnull >= 0) dup2(devnull, STDERR_FILENO);
     close(out_pipe[0]); close(out_pipe[1]);
     close(in_pipe[0]); close(in_pipe[1]);
-    char *argv[160];
+    /* scrub proxy/CA-override env: the explicit argv below is the
+       only proxy configuration, and the environment must not
+       weaken TLS verification behind a declared capability */
+    unsetenv("http_proxy"); unsetenv("https_proxy");
+    unsetenv("all_proxy"); unsetenv("no_proxy");
+    unsetenv("HTTP_PROXY"); unsetenv("HTTPS_PROXY");
+    unsetenv("ALL_PROXY"); unsetenv("NO_PROXY");
+    unsetenv("CURL_CA_BUNDLE"); unsetenv("CURL_CA_PATH");
+    unsetenv("SSL_CERT_FILE"); unsetenv("SSL_CERT_DIR");
+    unsetenv("CURL_HOME");
+    char *argv[168];
     int ai = 0;
     argv[ai++] = "curl";
     argv[ai++] = "-q";
@@ -2079,8 +2333,16 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
     argv[ai++] = "=http,https";
     argv[ai++] = "--proto-redir";
     argv[ai++] = "=http,https";
-    argv[ai++] = "--noproxy";
-    argv[ai++] = "*";
+    if (proxy_arg[0]) {
+      argv[ai++] = "--proxy";
+      argv[ai++] = proxy_arg;
+      argv[ai++] = "--noproxy";
+      argv[ai++] = ""; /* NO_PROXY must not bypass a declared proxy */
+      argv[ai++] = "--suppress-connect-headers";
+    } else {
+      argv[ai++] = "--noproxy";
+      argv[ai++] = "*";
+    }
     if (!is_head) {
       argv[ai++] = "-D";
       argv[ai++] = "-";
@@ -2277,13 +2539,13 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
                               MouStr body, MouList headers) {
   const char *lim = effect_charge("net");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
-  if (!cap_kind_ok(cap, "net"))
-    return cap_kind_err(cap, "net");
+  NetCap nc;
+  if (!net_cap_parse(cap, &nc)) return cap_kind_err(cap, "net");
   MouResult valid = net_validate_request(method, headers);
   if (!valid.ok) return valid;
   if (url.len >= 2048)
     return mou_err_result_expected(
-        "E_CAP_001", "url too long for net scope", cap.scope);
+        "E_CAP_001", "url too long for net scope", nc.host_scope);
   char cur_url[2048];
   memcpy(cur_url, url.data, (size_t)url.len);
   cur_url[url.len] = 0;
@@ -2316,8 +2578,8 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
                "redirect Location '%.*s' is not an http/https URL; "
                "refusing to follow it out of net scope '%s'",
                (int)(loc.len < 200 ? loc.len : 200), loc.data,
-               cap.scope);
-      return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+               nc.host_scope);
+      return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
     }
     if (!resolved)
       return mou_err_result("E_NET_001",
@@ -2336,11 +2598,11 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
 MouResult mou_cap_net_get(MouCap cap, MouStr url) {
   const char *lim = effect_charge("net");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
-  if (!cap_kind_ok(cap, "net"))
-    return cap_kind_err(cap, "net");
+  NetCap nc;
+  if (!net_cap_parse(cap, &nc)) return cap_kind_err(cap, "net");
   if (url.len >= 2048)
     return mou_err_result_expected(
-        "E_CAP_001", "url too long for net scope", cap.scope);
+        "E_CAP_001", "url too long for net scope", nc.host_scope);
   char urlbuf[2048];
   memcpy(urlbuf, url.data, (size_t)url.len);
   urlbuf[url.len] = 0;
@@ -2365,28 +2627,31 @@ MouResult mou_cap_net_get(MouCap cap, MouStr url) {
    host inside it; single-file io and proc scopes have no
    substructure, so only the identical value narrows. */
 static MouResult narrow_err(MouCap cap, MouStr value) {
-  char msg[1024];
+  char msg[1024], scope[512];
+  cap_display_scope(cap, scope, sizeof scope);
   snprintf(msg, sizeof msg,
            "cannot narrow %s scope '%s' to '%.*s': not inside the "
            "declared scope (narrowing can only shrink a capability)",
-           cap.kind, cap.scope,
+           cap.kind, scope,
            (int)(value.len < 200 ? value.len : 200), value.data);
-  return mou_err_result_expected("E_CAP_001", msg, cap.scope);
+  return mou_err_result_expected("E_CAP_001", msg, scope);
 }
 MouResult mou_cap_narrow(MouCap cap, MouStr value) {
   const char *effect = NULL;
-  if (!strcmp(cap.kind, "net")) effect = "net";
+  if (!strcmp(cap.kind, "net") || !strcmp(cap.kind, "net.proxy") ||
+      !strcmp(cap.kind, "net.proxy_env"))
+    effect = "net";
   else if (!strcmp(cap.kind, "io.read") ||
            !strcmp(cap.kind, "io.read_dir")) effect = "io.read";
   else if (!strcmp(cap.kind, "io.write") ||
            !strcmp(cap.kind, "io.write_dir")) effect = "io.write";
   else if (!strcmp(cap.kind, "proc")) effect = "proc";
   if (!effect) {
-    char msg[512];
+    char msg[512], scope[512];
+    cap_display_scope(cap, scope, sizeof scope);
     snprintf(msg, sizeof msg,
              "capability kind '%s' has no scope to narrow", cap.kind);
-    return mou_err_result_expected("E_CAP_001", msg,
-                                   cap.scope ? cap.scope : "");
+    return mou_err_result_expected("E_CAP_001", msg, scope);
   }
   const char *lim = effect_charge(effect);
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
@@ -2411,7 +2676,13 @@ MouResult mou_cap_narrow(MouCap cap, MouStr value) {
     MouCap narrowed = {cap.kind, joined};
     return mou_result_ok(mou_box_cap(narrowed));
   }
-  if (!strcmp(cap.kind, "net")) {
+  if (!strcmp(cap.kind, "net") || !strcmp(cap.kind, "net.proxy") ||
+      !strcmp(cap.kind, "net.proxy_env")) {
+    /* narrowing shrinks the host scope only; the declared egress
+       (direct / literal proxy / env proxy) is preserved verbatim
+       and cannot be changed by the narrowing value */
+    NetCap nc;
+    if (!net_cap_parse(cap, &nc)) return narrow_err(cap, value);
     if (value.len == 0 || value.len >= 512) return narrow_err(cap, value);
     char host[512];
     memcpy(host, value.data, (size_t)value.len);
@@ -2422,10 +2693,19 @@ MouResult mou_cap_narrow(MouCap cap, MouStr value) {
           c != '[' && c != ']')
         return narrow_err(cap, value);
     }
-    if (!net_host_in_scope(cap.scope, host))
+    if (!net_host_in_scope(nc.host_scope, host))
       return narrow_err(cap, value);
-    char *copy = mou_alloc((size_t)value.len + 1);
-    memcpy(copy, host, (size_t)value.len + 1);
+    size_t scope_len = (size_t)value.len;
+    if (nc.mode == NET_PROXY_LITERAL)
+      scope_len += 1 + strlen(nc.proxy);
+    char *copy = mou_alloc(scope_len + 1);
+    memcpy(copy, host, (size_t)value.len);
+    if (nc.mode == NET_PROXY_LITERAL) {
+      copy[value.len] = '\n';
+      strcpy(copy + value.len + 1, nc.proxy);
+    } else {
+      copy[value.len] = 0;
+    }
     MouCap narrowed = {cap.kind, copy};
     return mou_result_ok(mou_box_cap(narrowed));
   }

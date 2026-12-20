@@ -1,0 +1,135 @@
+program m13_net_proxy {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 1048576 }
+  caps {
+    envproxy: net.allow_via_env_proxy("*.example.test"),
+    litproxy: net.allow_via_proxy("api.example.test",
+      "http://user:secretpw@127.0.0.1:18773"),
+    badproxy: net.allow_via_proxy("api.example.test",
+      "socks5://127.0.0.1:18773"),
+    direct: net.allow("api.example.test"),
+    args: args.system(),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn err_code(r: Result<Response, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+
+fn err_msg(r: Result<Response, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).message
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, io.write, args]
+  requires true
+{
+  let argv = caps.args.list()
+  mut mode = "main"
+  if argv.len > 0 { mode = argv[0] }
+  mut f = ""
+  if mode == "literal" {
+    // env points at proxy B in this run; the literal proxy (A)
+    // must be used and the environment ignored
+    let r = caps.litproxy.get("http://api.example.test:18772/echo")?
+    f = check(f, r.status == 200, "literal-status")
+    caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+    return ok(unit)
+  }
+  if mode == "env-missing" {
+    // declared env proxy, none set: fail closed, never direct
+    let r = caps.envproxy.get("http://api.example.test:18772/echo")
+    f = check(f, err_code(r) == "E_NET_001", "env-missing-code")
+    f = check(f, str.contains(err_msg(r), "refusing to connect " +
+      "directly"), "env-missing-msg")
+    caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+    return ok(unit)
+  }
+  if mode == "env-bad" {
+    // socks5 env proxy: refused form, no direct fallback
+    let r = caps.envproxy.get("http://api.example.test:18772/echo")
+    f = check(f, err_code(r) == "E_NET_001", "env-bad-code")
+    caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+    return ok(unit)
+  }
+  if mode == "https-tls" {
+    // CONNECT to a self-signed origin: TLS verification against
+    // the target hostname must fail, not be bypassed by proxying
+    let r = caps.envproxy.get("https://api.example.test/echo")
+    f = check(f, err_code(r) == "E_NET_001", "https-tls-verify")
+    caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+    return ok(unit)
+  }
+  if mode == "redact" {
+    // diagnostics name the host scope, never proxy credentials
+    let r1 = caps.envproxy.get("http://evil.example.com:18772/echo")
+    let r2 = caps.litproxy.get("http://evil.example.com:18772/echo")
+    caps.stdout.write("env-msg: " + err_msg(r1) + "\n" +
+      "lit-msg: " + err_msg(r2) + "\n")?
+    f = check(f, err_code(r1) == "E_CAP_001", "redact-env-code")
+    f = check(f, err_code(r2) == "E_CAP_001", "redact-lit-code")
+    caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+    return ok(unit)
+  }
+  // main suite: env proxy = A (with credentials), NO_PROXY names
+  // the target host and must not bypass the declared proxy
+  let echo = caps.envproxy.request("POST",
+    "http://api.example.test:18772/echo", "proxy-body",
+    ["Authorization: Bearer test-token"])?
+  f = check(f, echo.status == 200, "env-post-status")
+  f = check(f, str.contains(echo.body, "method=POST"), "env-post-method")
+  f = check(f, str.contains(echo.body, "proxy-body"), "env-post-body")
+  f = check(f, str.contains(echo.body, "Bearer test-token"),
+    "env-post-auth")
+  f = check(f, str.contains(str.lower(echo.headers), "x-echo: yes"),
+    "env-headers")
+  // in-scope redirect followed through the proxy, per-hop checked
+  let redir = caps.envproxy.request("GET",
+    "http://api.example.test:18772/redir-in", "", [])?
+  f = check(f, redir.status == 200, "redir-in-status")
+  // redirect out of scope: refused, second hop never requested
+  let out = caps.envproxy.request("GET",
+    "http://api.example.test:18772/redir-out", "", [])
+  f = check(f, err_code(out) == "E_CAP_001", "redir-out-code")
+  // redirect to a non-http scheme: refused
+  let file = caps.envproxy.request("GET",
+    "http://api.example.test:18772/redir-file", "", [])
+  f = check(f, err_code(file) == "E_CAP_001", "redir-file-code")
+  // target hardening unchanged: userinfo and scheme
+  let ui = caps.envproxy.get("http://user@api.example.test:18772/echo")
+  f = check(f, err_code(ui) == "E_CAP_001", "userinfo-code")
+  let ftp = caps.envproxy.get("ftp://api.example.test/echo")
+  f = check(f, err_code(ftp) == "E_CAP_001", "scheme-code")
+  // literal proxy works with the same target scope
+  let lit = caps.litproxy.get("http://api.example.test:18772/echo")?
+  f = check(f, lit.status == 200, "literal-status")
+  // malformed declared proxy (socks5): refused, no direct fallback
+  let bad = caps.badproxy.get("http://api.example.test:18772/echo")
+  f = check(f, err_code(bad) == "E_CAP_001", "badproxy-code")
+  // direct capability is unaffected by proxy env vars: the fake
+  // host does not resolve to a public address, so it must fail
+  // (DNS guard or resolution failure) rather than use the proxy
+  let dir = caps.direct.get("http://api.example.test:18772/echo")
+  f = check(f, !result.is_ok(dir), "direct-ignores-env-proxy")
+  // narrow shrinks the host scope, preserves declared egress
+  let narrowed = caps.envproxy.narrow("api.example.test")?
+  let nr = narrowed.get("http://api.example.test:18772/echo")?
+  f = check(f, nr.status == 200, "narrow-envproxy-fetch")
+  f = check(f, !result.is_ok(caps.envproxy.narrow("example.test")),
+    "narrow-bare-suffix")
+  f = check(f, !result.is_ok(caps.envproxy.narrow("evil.com")),
+    "narrow-widen")
+  f = check(f, !result.is_ok(
+    caps.envproxy.narrow("api.example.test@evil.com")),
+    "narrow-charset")
+  let lit_narrowed = caps.litproxy.narrow("api.example.test")?
+  let lnr = lit_narrowed.get("http://api.example.test:18772/echo")?
+  f = check(f, lnr.status == 200, "narrow-litproxy-fetch")
+  caps.stdout.write("m13_net_proxy failures=[" + f + "]\n")?
+  return ok(unit)
+}

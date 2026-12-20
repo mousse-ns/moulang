@@ -2435,6 +2435,8 @@ static void register_program(Node *n) {
           const char *meth = v->kids[0]->text;
           struct { const char *mod, *meth, *type, *eff, *kind; int nargs; } ctors[] = {
             {"net","allow","Net","net","net",1},
+            {"net","allow_via_proxy","Net","net","net.proxy",2},
+            {"net","allow_via_env_proxy","Net","net","net.proxy_env",1},
             {"io","write","IoWrite","io.write","io.write",1},
             {"io","read","IoRead","io.read","io.read",1},
             {"io","write_dir","IoWriteDir","io.write","io.write_dir",1},
@@ -2456,15 +2458,20 @@ static void register_program(Node *n) {
                 sema_diag("error", "E_SEMA_003", v, "matching argument count",
                   "capability constructors take a scope string (or none for clock/rand/args/sys)",
                   NULL, NULL, "%s.%s takes %d argument(s)", mod, meth, ctors[k].nargs);
-              else if (ctors[k].nargs == 1 && v->kids[1]->kind != N_STR)
-                sema_diag("error", "E_SEMA_013", v, "string literal scope",
-                  "capability scope is a string literal so it can be audited",
-                  NULL, NULL, "capability scope must be a string literal");
+              else {
+                int bad_lit = 0;
+                for (int ai = 1; ai <= ctors[k].nargs; ai++)
+                  if (v->kids[ai]->kind != N_STR) bad_lit = 1;
+                if (bad_lit)
+                  sema_diag("error", "E_SEMA_013", v, "string literal scope",
+                    "capability scope is a string literal so it can be audited",
+                    NULL, NULL, "capability scope must be a string literal");
+              }
             }
         }
         if (!ok)
           sema_diag("error", "E_SEMA_013", f,
-            "net.allow / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system / sys.system",
+            "net.allow / net.allow_via_proxy / net.allow_via_env_proxy / io.write / io.read / io.write_dir / io.read_dir / clock.system / rand.system / proc.allow / args.system / sys.system",
             "capabilities are created only by these constructors with a literal scope",
             NULL, NULL, "invalid capability constructor for '%s'", name);
         if (ncaps == capcaps) {
@@ -2474,6 +2481,16 @@ static void register_program(Node *n) {
         }
         const char *scope = (ok && v->nkids > 1 && v->kids[1]->kind == N_STR)
           ? intern(v->kids[1]->text) : "";
+        /* round 5: literal proxy packs into scope as "host\nproxy" */
+        if (ok && kind && !strcmp(kind, "net.proxy") && scope[0] &&
+            v->nkids > 2 && v->kids[2]->kind == N_STR) {
+          size_t need = strlen(scope) + 1 + strlen(v->kids[2]->text) + 1;
+          char *joined = malloc(need);
+          if (!joined) exit(2);
+          snprintf(joined, need, "%s\n%s", scope, v->kids[2]->text);
+          scope = intern(joined);
+          free(joined);
+        }
         caps_tab[ncaps++] = (CapInfo){name, t, eff, kind, scope};
       }
     }
