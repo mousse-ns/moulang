@@ -690,3 +690,36 @@ scenarios/run_scenarios.sh 已接入 make test（stdout 逐字一致
   末节，与 1.1+ 队列（内存回收、record update）并行评估；
   其中 rename/remove/append、result.err、str 小件、
   json.stringify 是小步加法，正则与 net 扩展要单独审计。
+
+## 通用性打磨最终评估（2026-12-20）
+
+五轮打磨后停机标准核对：8 场景全覆盖无「写不出/终态错」
+（行数比 4.21×→2.58×→2.13×，SCENARIOS.md）；dogfood 两个
+真实工作流跑通（含代理出口 live 抓取，第 5 轮关闭）；
+make test 331 PASS、make selfhost 477 PASS A/B 逐字节一致、
+CI 绿。
+
+零上下文 A/B（两个子代理同做日志汇总/CSV→JSON/文件整理，
+Moulang 侧只给 SPEC_FOR_AI.md，Python 侧老办法）：
+- 正确性：两边三件全对、幂等、独立复算一致。
+- 墙钟（自报，含工具往返）：Python 合计约 37.5s；
+  Moulang 约 23s + 读手册约 13s。量级相当，Moulang 不慢。
+- 改错：Python 1 次（重跑覆盖清单，逻辑问题）；Moulang 1 次
+  （map.get 方法/模块形式，JSON 诊断 fix_hint 一轮定位）。
+- 行数：Python 371 行（含数据构造），Moulang 297 行
+  （数据构造用 Python，不计）。口径不同不直接比；
+  场景同口径比为 2.13×。
+- 权限面：Python 全权限靠自律（--root 传错真移动）；
+  Moulang 三件均无 net/proc/clock，文件锁单文件/单目录，
+  net_bytes:0。
+
+愿意替代：本地文件/日志/CSV/JSON 批处理、抓取+报告
+（含代理出口）、定时检查 diff、文件整理——权限一处可审计、
+诊断结构化、运行快 20-30×，代价约 2× 行数，值。
+不愿意替代：长批处理大文件（arena 不回收，1M 行内存
+1024-2048MB、慢 Python 约 3×）、需要丰富生态库的任务
+（图像/ML/浏览器自动化）、交互式探索（无 REPL）、
+并行/长驻服务（proc 无并行、超时不可调）。
+下一步优先级：内存回收/流式 API > 字符串插值 >
+record update > glob/哈希编码。版本：新能力按 minor
+记为未发布 1.1，Release 待决定。

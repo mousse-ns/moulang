@@ -63,6 +63,13 @@ str/list/json/time/re 标准库补齐（正则为 Thompson NFA
 无回溯子集）；for-in + break/continue。
 场景矩阵 4.21× → 2.58×，无终态错误（SCENARIOS.md 第 2 轮）。
 
+## 未发布 1.1（通用性打磨第1-5轮，待 Release 决定）
+
+场景矩阵、标准库大补（re/csv/html/json/time/str/list）、
+io rename/remove/append、net.request+显式代理出口、
+cap.narrow、for-in、proc.run_with。评估见 DESIGN.md
+「通用性打磨最终评估」。
+
 ## v1.0.0 — 2026-12-20（M10 收尾）
 
 M9 复测后按 DESIGN.md「M9 复测结论与 1.0 评估」的四项清单
