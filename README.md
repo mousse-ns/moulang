@@ -87,10 +87,12 @@ SPEC_FOR_AI.md。M9 全量复测：三类场景任务（抓取报告、日志
 自编峰值内存 378MiB、mouc 体积 985KB、日志任务 RSS 高于
 Python。数据与方法见 [BENCH.md](BENCH.md)，版本记录见
 [CHANGELOG.md](CHANGELOG.md)，设计决议见 [DESIGN.md](DESIGN.md)。
-未发布 1.2（第 6 轮）：流式读写（Reader/Writer 句柄、
+未发布 1.2（第 6–7 轮）：流式读写（Reader/Writer 句柄、
 next_lines chunk、借用视图）、原子写（临时文件+rename）、
 flock 文件锁；1M 行日志流式版内存 2130MiB→12–24MiB、
 mem_mb 16 通过（逐行 re.captures 形态仍输，见 BENCH.md）。
+net 会话重试/退避/限速（NetSession）+ 游标/页码分页
+（Pager，预算与环路保护）、clock.now_ms/sleep_ms。
 
 ## 文档
 

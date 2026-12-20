@@ -100,6 +100,17 @@ static const char *mou_fix_hint(const char *code) {
   if (!strcmp(code, "E_NET_001"))
     return "check curl is installed and the host is reachable; the "
            "request itself was inside the declared net scope";
+  if (!strcmp(code, "E_NET_002"))
+    return "fix the session/pager policy arguments to the ranges "
+           "in SPEC_FOR_AI.md (attempts, delays, deadline, pages)";
+  if (!strcmp(code, "E_NET_003"))
+    return "check the pagination protocol: cursor field, items "
+           "field, page status, and that the handle is not closed";
+  if (!strcmp(code, "E_OPTION_001"))
+    return "test option.is_some first, or use option.or with a "
+           "fallback value";
+  if (!strcmp(code, "E_TIME_002"))
+    return "pass sleep_ms a duration in [0, 86400000] milliseconds";
   if (!strcmp(code, "E_PROC_001"))
     return "check the declared proc command exists and stays within "
            "the 120s / 16MiB output limits";
@@ -1172,6 +1183,15 @@ MouErr mou_err_make(MouStr code, MouStr message) {
 MouVal mou_option_or(MouOption o, MouVal fallback) {
   return o.has ? o.val : fallback;
 }
+/* round 7: unwrap for Option<T> whose T has no constructible
+   fallback (Response, Lock, handles): option.or cannot be
+   written for those. Panics E_OPTION_001 on none, like an
+   out-of-range index; guard with option.is_some. */
+MouVal mou_option_unwrap(MouOption o) {
+  if (!o.has)
+    mou_panic("E_OPTION_001", "option.unwrap called on none()");
+  return o.val;
+}
 /* M6: branch on a Result without propagating it (the compiler must
    map io/proc failures to its own diagnostics). Symmetric to
    option.or; the value itself is still taken with ? after the test. */
@@ -1324,7 +1344,9 @@ static void cap_display_scope(MouCap cap, char *buf, size_t cap_buf) {
   if (cap.kind && (!strcmp(cap.kind, "io.reader") ||
                    !strcmp(cap.kind, "io.writer") ||
                    !strcmp(cap.kind, "io.atomic_writer") ||
-                   !strcmp(cap.kind, "io.lock"))) {
+                   !strcmp(cap.kind, "io.lock") ||
+                   !strcmp(cap.kind, "net.session") ||
+                   !strcmp(cap.kind, "net.pager"))) {
     snprintf(buf, cap_buf, "<%s handle>", cap.kind);
     return;
   }
@@ -1811,7 +1833,8 @@ MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path) {
    cleanup: an atomic temp file may be orphaned (hidden
    .<name>.mou-tmp-<pid>-<n> next to the target), but the target
    itself is never partial. */
-enum { MOU_H_READER = 1, MOU_H_WRITER, MOU_H_ATOMIC, MOU_H_LOCK };
+enum { MOU_H_READER = 1, MOU_H_WRITER, MOU_H_ATOMIC, MOU_H_LOCK,
+       MOU_H_NET_SESSION, MOU_H_PAGER };
 typedef struct MouHandle {
   int kind;
   int fd;
@@ -1826,6 +1849,17 @@ typedef struct MouHandle {
   MouVal *chunk_items;                            /* borrowed list array */
   int read_mode; /* 0 unset, 1 line/chunk, 2 lines: do not mix */
   char *wbuf; size_t wcap, wlen;                  /* writer buffer */
+  /* round 7 net session/pager state (fd stays -1; no cleanup) */
+  MouCap net_cap;          /* declared net cap, strings owned */
+  int64_t min_interval_ms, max_attempts, base_delay_ms;
+  int64_t max_delay_ms, deadline_ms;
+  int64_t last_start_ms; int has_last;
+  struct MouHandle *session; /* pager -> its session */
+  int pager_kind;            /* 1 cursor, 2 page */
+  char *url_template; char *field; char *cursor;
+  int64_t page, max_pages, max_bytes, pages_done, bytes_done;
+  int pager_done, pager_failed;
+  char **seen; int64_t seen_len, seen_cap; /* cursors already used */
   struct MouHandle *next;
 } MouHandle;
 static MouHandle *mou_handles;
@@ -2531,6 +2565,39 @@ int64_t mou_cap_clock_now(MouCap cap) {
   if (!cap_kind_ok(cap, "clock")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted clock operation on a different capability kind", cap.scope ? cap.scope : "");
   return (int64_t)time(NULL);
 }
+/* round 7: monotonic milliseconds (differences only) and a real
+   sleep, so retry backoff / rate limiting do not busy-wait and
+   burn the cpu_ms budget. sleep_ms is Result-returning: an
+   out-of-range duration is a structured Err, never a panic, and
+   sleeping consumes wall time, not CPU budget. */
+int64_t mou_cap_clock_now_ms(MouCap cap) {
+  effect_charge_or_panic("clock");
+  if (!cap_kind_ok(cap, "clock")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted clock operation on a different capability kind", cap.scope ? cap.scope : "");
+  return now_ms();
+}
+static void mou_sleep_ms(int64_t ms) {
+  if (ms <= 0) return;
+  struct timespec ts;
+  ts.tv_sec = (time_t)(ms / 1000);
+  ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+MouResult mou_cap_clock_sleep_ms(MouCap cap, int64_t ms) {
+  const char *lim = effect_charge("clock");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "clock"))
+    return cap_kind_err(cap, "clock");
+  if (ms < 0 || ms > 86400000) {
+    char msg[160];
+    snprintf(msg, sizeof msg,
+             "clock.sleep_ms: duration %lld ms is outside "
+             "[0, 86400000]", (long long)ms);
+    return mou_err_result_expected("E_TIME_002", msg,
+                                   "sleep_ms in [0, 86400000]");
+  }
+  mou_sleep_ms(ms);
+  return mou_result_ok(mou_box_unit(0));
+}
 int64_t mou_cap_rand_int(MouCap cap, int64_t max) {
   effect_charge_or_panic("rand");
   if (!cap_kind_ok(cap, "rand")) mou_panic_expected("E_CAP_001", "capability kind mismatch: attempted rand operation on a different capability kind", cap.scope ? cap.scope : "");
@@ -3028,7 +3095,7 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
   if (!url_parse_host(url_str, host, sizeof host, &port, &is_https)) {
     char msg[1024];
     snprintf(msg, sizeof msg,
-             "url '%s' is not an allowed http/https URL for net "
+             "url '%.400s' is not an allowed http/https URL for net "
              "scope '%s' (scheme, userinfo, host or port invalid)",
              url, nc.host_scope);
     return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
@@ -3037,7 +3104,7 @@ static MouResult net_exchange(MouCap cap, MouStr method, const char *url,
     char msg[2048];
     snprintf(msg, sizeof msg,
              "host '%s' is not in capability scope '%s' "
-             "(attempted url '%s')",
+             "(attempted url '%.400s')",
              host, nc.host_scope, url);
     return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
   }
@@ -3348,10 +3415,12 @@ static MouStr net_header_value(const char *headers, const char *name) {
   MouStr empty = {"", 0};
   return empty;
 }
-MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
-                              MouStr body, MouList headers) {
-  const char *lim = effect_charge("net");
-  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+/* one logical request (redirects followed when follow=1), no
+   @limit charge: callers charge -- once per net.get/request call,
+   once per attempt inside a session retry loop */
+static MouResult net_request_inner(MouCap cap, MouStr method, MouStr url,
+                                   MouStr body, MouList headers,
+                                   int follow) {
   NetCap nc;
   if (!net_cap_parse(cap, &nc)) return cap_kind_err(cap, "net");
   MouResult valid = net_validate_request(method, headers);
@@ -3370,9 +3439,10 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
     MouResult r = net_exchange(cap, cur_method, cur_url, cur_body,
                                headers, &resp);
     if (!r.ok) return r;
-    int is_redirect = resp.status == 301 || resp.status == 302 ||
-                      resp.status == 303 || resp.status == 307 ||
-                      resp.status == 308;
+    int is_redirect = follow &&
+                      (resp.status == 301 || resp.status == 302 ||
+                       resp.status == 303 || resp.status == 307 ||
+                       resp.status == 308);
     if (!is_redirect)
       return mou_result_ok(mou_box_response(resp));
     MouStr loc = net_header_value(resp.headers, "location");
@@ -3408,23 +3478,583 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
   }
   return mou_err_result("E_NET_001", "net.request: too many redirects");
 }
+MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
+                              MouStr body, MouList headers) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  return net_request_inner(cap, method, url, body, headers, 1);
+}
 MouResult mou_cap_net_get(MouCap cap, MouStr url) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  return net_request_inner(cap, mou_str_lit("GET", 3), url,
+                           mou_str_lit("", 0), mou_list_new(), 0);
+}
+
+/* ---------- Round 7: net session (retry/backoff/rate limit) and
+   pager (cursor/page iteration) ----------
+   Scenario evidence: a flaky endpoint (500, 500, 200) and a
+   three-page cursor API are standard agent glue, but the language
+   had no sleep and only second-granularity clock.now, so backoff
+   meant busy-waiting against the cpu_ms budget, rate limiting
+   was unenforceable, and every pagination loop hand-rolled its
+   own termination/loop protection (or lacked it). There are no
+   closures, so retry cannot wrap an arbitrary operation; it
+   lives on the net capability as a session handle carrying an
+   explicit policy, mirroring the round-6 io handles (registry-
+   checked, scope re-checked on every attempt, every primitive
+   operation charges @limit).
+
+   Session policy (validated at open, E_NET_002, fail-closed
+   before any request): min_interval_ms spaces request starts
+   (rate limit, across calls and pages), max_attempts bounds
+   retries, base/max_delay_ms bound exponential backoff with
+   equal jitter, deadline_ms (0 = none) bounds the wall time an
+   operation may spend waiting + starting attempts. Every
+   attempt charges @limit and its body counts toward net_bytes,
+   so budgets deduct exactly as for one-shot calls; exceeding
+   deadline/@limit/net_bytes is E_BUDGET and stops immediately
+   (never retried, never silently truncated). Retryable: a
+   transport failure (E_NET_001) or status 408/429/500/502/503/
+   504; Retry-After (integer seconds) raises the delay, capped
+   by max_delay_ms. Attempts exhausted returns the last result
+   (Response or Err) for the caller to inspect. Retrying a
+   non-idempotent request replays it: that choice is the
+   caller's, stated in SPEC. Jitter comes from the runtime PRNG
+   under the net effect (timing is part of the net operation).
+
+   Pager: cursor form substitutes a percent-encoded {cursor}
+   into a URL template and reads the next cursor from a dotted
+   JSON field (missing/null/"" ends); page form substitutes
+   {page} and ends on an empty items array (dotted field, "."
+   = top-level array; the empty page is not returned). Guards:
+   max_pages and per-pager max_bytes are budgets (exceeding is
+   E_BUDGET, the page is withheld -- truncation is never
+   silent), a repeated cursor is E_NET_003, a non-2xx page or
+   a body that does not match the declared shape is E_NET_003.
+   Pages fetch through the session, so rate limit/retry/deadline
+   apply per page; the template host is scope-checked at open
+   and again on every fetch/redirect hop. */
+static MouResult net_policy_err(const char *what, int64_t value,
+                                const char *range) {
+  char msg[256];
+  snprintf(msg, sizeof msg, "%s = %lld is outside %s", what,
+           (long long)value, range);
+  return mou_err_result_expected("E_NET_002", msg, range);
+}
+static int64_t net_jitter_below(int64_t n) { /* [0, n] */
+  if (n <= 0) return 0;
+  static int seeded;
+  if (!seeded) { srand((unsigned)(now_ms() ^ getpid())); seeded = 1; }
+  return rand() % (n + 1);
+}
+MouResult mou_cap_net_open_session(MouCap cap, int64_t min_interval_ms,
+                                   int64_t max_attempts,
+                                   int64_t base_delay_ms,
+                                   int64_t max_delay_ms,
+                                   int64_t deadline_ms) {
   const char *lim = effect_charge("net");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
   NetCap nc;
   if (!net_cap_parse(cap, &nc)) return cap_kind_err(cap, "net");
-  if (url.len >= 2048)
-    return mou_err_result_expected(
-        "E_CAP_001", "url too long for net scope", nc.host_scope);
-  char urlbuf[2048];
-  memcpy(urlbuf, url.data, (size_t)url.len);
-  urlbuf[url.len] = 0;
-  MouResponse resp;
-  memset(&resp, 0, sizeof resp);
-  MouResult r = net_exchange(cap, mou_str_lit("GET", 3), urlbuf,
-                             mou_str_lit("", 0), mou_list_new(), &resp);
-  if (!r.ok) return r;
-  return mou_result_ok(mou_box_response(resp));
+  if (min_interval_ms < 0 || min_interval_ms > 3600000)
+    return net_policy_err("open_session min_interval_ms",
+                          min_interval_ms, "min_interval_ms in [0, 3600000]");
+  if (max_attempts < 1 || max_attempts > 100)
+    return net_policy_err("open_session max_attempts", max_attempts,
+                          "max_attempts in [1, 100]");
+  if (base_delay_ms < 0 || base_delay_ms > 60000)
+    return net_policy_err("open_session base_delay_ms", base_delay_ms,
+                          "base_delay_ms in [0, 60000]");
+  if (max_delay_ms < base_delay_ms || max_delay_ms > 3600000)
+    return net_policy_err("open_session max_delay_ms", max_delay_ms,
+                          "max_delay_ms in [base_delay_ms, 3600000]");
+  if (deadline_ms < 0 || deadline_ms > 86400000)
+    return net_policy_err("open_session deadline_ms", deadline_ms,
+                          "deadline_ms in [0, 86400000]");
+  MouHandle *h = mou_handle_new(MOU_H_NET_SESSION, -1, nc.host_scope,
+                                nc.host_scope);
+  h->net_cap.kind = mou_dup(cap.kind, strlen(cap.kind) + 1);
+  h->net_cap.scope = mou_dup(cap.scope, strlen(cap.scope) + 1);
+  h->min_interval_ms = min_interval_ms;
+  h->max_attempts = max_attempts;
+  h->base_delay_ms = base_delay_ms;
+  h->max_delay_ms = max_delay_ms;
+  h->deadline_ms = deadline_ms;
+  return mou_handle_result(h, "net.session");
+}
+static MouHandle *net_session_of(MouCap cap) {
+  return mou_handle_of(cap, "net.session", MOU_H_NET_SESSION);
+}
+static MouResult net_deadline_err(MouHandle *h, int64_t elapsed,
+                                  int64_t wait) {
+  char msg[256], exp[64];
+  snprintf(msg, sizeof msg,
+           "net session deadline exceeded: deadline_ms %lld, "
+           "elapsed %lld ms, next wait %lld ms would pass it; "
+           "no further request sent",
+           (long long)h->deadline_ms, (long long)elapsed,
+           (long long)wait);
+  snprintf(exp, sizeof exp, "deadline_ms <= %lld",
+           (long long)h->deadline_ms);
+  return mou_err_result_expected("E_BUDGET", msg, exp);
+}
+static int net_status_retryable(int64_t status) {
+  return status == 408 || status == 429 || status == 500 ||
+         status == 502 || status == 503 || status == 504;
+}
+static int64_t net_retry_after_ms(const char *headers) {
+  MouStr v = net_header_value(headers, "retry-after");
+  if (v.len == 0 || v.len > 9) return -1;
+  int64_t secs = 0;
+  for (int64_t i = 0; i < v.len; i++) {
+    if (!isdigit((unsigned char)v.data[i])) return -1;
+    secs = secs * 10 + (v.data[i] - '0');
+  }
+  return secs * 1000;
+}
+/* one session operation: rate spacing + retry loop. Charges
+   @limit per attempt; deadline bounds waits and attempt starts
+   (an attempt may finish past it, bounded by curl's 10s). */
+static MouResult net_session_fetch(MouHandle *h, MouStr method,
+                                   MouStr url, MouStr body,
+                                   MouList headers, int follow,
+                                   int charge_first) {
+  int64_t start = now_ms();
+  MouResult last;
+  memset(&last, 0, sizeof last);
+  for (int64_t attempt = 1; attempt <= h->max_attempts; attempt++) {
+    int64_t wait = 0;
+    if (h->has_last && h->min_interval_ms > 0) {
+      int64_t earliest = h->last_start_ms + h->min_interval_ms;
+      int64_t now = now_ms();
+      if (earliest > now) wait = earliest - now;
+    }
+    if (h->deadline_ms > 0) {
+      int64_t elapsed = now_ms() - start;
+      if (elapsed + wait > h->deadline_ms)
+        return net_deadline_err(h, elapsed, wait);
+    }
+    if (wait > 0) mou_sleep_ms(wait);
+    if (attempt > 1 || charge_first) {
+      const char *lim = effect_charge("net");
+      if (lim)
+        return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+    }
+    h->last_start_ms = now_ms();
+    h->has_last = 1;
+    last = net_request_inner(h->net_cap, method, url, body, headers,
+                             follow);
+    int retryable;
+    int64_t retry_after = -1;
+    if (!last.ok) {
+      MouStr code = last.errv.err.code;
+      retryable = mou_str_eq(code, mou_str_lit("E_NET_001", 9));
+    } else {
+      retryable = net_status_retryable(last.val.resp.status);
+      if (retryable)
+        retry_after = net_retry_after_ms(last.val.resp.headers);
+    }
+    if (!retryable || attempt == h->max_attempts) return last;
+    /* exponential backoff base * 2^(attempt-1), capped, equal
+       jitter: delay in [capped/2, capped]; Retry-After raises
+       it, still capped by max_delay_ms */
+    int64_t capped = h->base_delay_ms;
+    for (int64_t i = 1; i < attempt && capped < h->max_delay_ms; i++)
+      capped = capped > h->max_delay_ms / 2 ? h->max_delay_ms
+                                            : capped * 2;
+    if (capped > h->max_delay_ms) capped = h->max_delay_ms;
+    int64_t delay = capped / 2 + net_jitter_below(capped - capped / 2);
+    if (retry_after > delay) delay = retry_after;
+    if (delay > h->max_delay_ms) delay = h->max_delay_ms;
+    if (h->deadline_ms > 0) {
+      int64_t elapsed = now_ms() - start;
+      if (elapsed + delay > h->deadline_ms)
+        return net_deadline_err(h, elapsed, delay);
+    }
+    if (delay > 0) mou_sleep_ms(delay);
+  }
+  return last; /* unreachable: max_attempts >= 1 */
+}
+static MouResult net_session_op(MouCap cap, MouStr method, MouStr url,
+                                MouStr body, MouList headers,
+                                int follow, const char *op) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = net_session_of(cap);
+  if (!h) return cap_kind_err(cap, "net.session");
+  if (h->closed) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s on a closed NetSession for '%s'",
+             op, h->path);
+    return mou_err_result("E_NET_003", msg);
+  }
+  /* validate once, before any attempt: a malformed request is
+     not a transient failure and must not be retried */
+  MouResult valid = net_validate_request(method, headers);
+  if (!valid.ok) return valid;
+  return net_session_fetch(h, method, url, body, headers, follow, 0);
+}
+MouResult mou_cap_net_session_get(MouCap cap, MouStr url) {
+  return net_session_op(cap, mou_str_lit("GET", 3), url,
+                        mou_str_lit("", 0), mou_list_new(), 0,
+                        "NetSession.get");
+}
+MouResult mou_cap_net_session_request(MouCap cap, MouStr method,
+                                      MouStr url, MouStr body,
+                                      MouList headers) {
+  return net_session_op(cap, method, url, body, headers, 1,
+                        "NetSession.request");
+}
+MouResult mou_cap_net_session_close(MouCap cap) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = net_session_of(cap);
+  if (!h) return cap_kind_err(cap, "net.session");
+  h->closed = 1; /* idempotent; no fd to release */
+  return mou_result_ok(mou_box_unit(0));
+}
+
+/* --- pager --- */
+static int net_field_ok(MouStr field, int allow_dot) {
+  if (field.len == 0 || field.len > 512) return 0;
+  if (allow_dot && field.len == 1 && field.data[0] == '.') return 1;
+  if (field.data[0] == '.' || field.data[field.len - 1] == '.')
+    return 0;
+  for (int64_t i = 0; i < field.len; i++) {
+    unsigned char c = (unsigned char)field.data[i];
+    if (c <= ' ' || c == 0x7f) return 0;
+    if (c == '.' && field.data[i + 1] == '.') return 0;
+  }
+  return 1;
+}
+/* substitute every {placeholder} in template with value
+   (percent-encoded when encode=1); returns malloc'd-by-arena
+   string or NULL when the result would exceed the URL limit */
+static char *net_template_subst(const char *tmpl, const char *ph,
+                                const char *value, int encode) {
+  size_t ph_len = strlen(ph), v_len = strlen(value);
+  size_t out_cap = strlen(tmpl) + 1;
+  for (const char *p = tmpl; (p = strstr(p, ph)) != NULL; p += ph_len)
+    out_cap += v_len * 3;
+  if (out_cap >= 2048) return NULL;
+  char *out = mou_alloc(out_cap);
+  size_t o = 0;
+  const char *p = tmpl;
+  for (;;) {
+    const char *hit = strstr(p, ph);
+    if (!hit) {
+      strcpy(out + o, p);
+      break;
+    }
+    memcpy(out + o, p, (size_t)(hit - p));
+    o += (size_t)(hit - p);
+    if (encode) {
+      static const char hex[] = "0123456789ABCDEF";
+      for (size_t i = 0; i < v_len; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' ||
+            c == '~') {
+          out[o++] = (char)c;
+        } else {
+          out[o++] = '%';
+          out[o++] = hex[c >> 4];
+          out[o++] = hex[c & 15];
+        }
+      }
+    } else {
+      memcpy(out + o, value, v_len);
+      o += v_len;
+    }
+    p = hit + ph_len;
+  }
+  return out;
+}
+static MouResult net_open_pager(MouCap cap, MouStr tmpl, MouStr field,
+                                int64_t max_pages, int64_t max_bytes,
+                                int kind, MouStr initial_cursor,
+                                int64_t start_page) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *sess = net_session_of(cap);
+  if (!sess) return cap_kind_err(cap, "net.session");
+  if (sess->closed)
+    return mou_err_result("E_NET_003",
+                          "open pager on a closed NetSession");
+  const char *ph = kind == 1 ? "{cursor}" : "{page}";
+  char *tmpl_c = mou_dup(tmpl.data, (size_t)tmpl.len + 1);
+  tmpl_c[tmpl.len] = 0;
+  int tmpl_bad = tmpl.len == 0 || tmpl.len >= 2048 ||
+                 !strstr(tmpl_c, ph);
+  for (int64_t i = 0; !tmpl_bad && i < tmpl.len; i++) {
+    unsigned char c = (unsigned char)tmpl.data[i];
+    if (c <= ' ' || c == 0x7f) tmpl_bad = 1;
+  }
+  if (tmpl_bad) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "pager url_template must be an http/https URL "
+             "containing %s (no whitespace, under 2048 bytes)", ph);
+    return mou_err_result_expected("E_NET_002", msg,
+                                   "url_template containing placeholder");
+  }
+  if (!net_field_ok(field, kind == 2)) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "pager %s field '%.*s' is not a dotted JSON field "
+             "path%s", kind == 1 ? "cursor" : "items",
+             (int)(field.len < 100 ? field.len : 100), field.data,
+             kind == 2 ? " (or \".\" for a top-level array)" : "");
+    return mou_err_result_expected("E_NET_002", msg,
+                                   "dotted JSON field path");
+  }
+  if (max_pages < 1 || max_pages > 10000)
+    return net_policy_err("pager max_pages", max_pages,
+                          "max_pages in [1, 10000]");
+  if (max_bytes < 0)
+    return net_policy_err("pager max_bytes", max_bytes,
+                          "max_bytes >= 0 (0 = no per-pager limit)");
+  if (kind == 2 && (start_page < 0 || start_page > 1000000000))
+    return net_policy_err("pager start_page", start_page,
+                          "start_page in [0, 1000000000]");
+  /* scope-check the template host at open (dummy substitution),
+     so a misdeclared pager fails before the first page */
+  char *probe = net_template_subst(tmpl_c, ph, "0", 0);
+  NetCap nc;
+  if (!probe || !net_cap_parse(sess->net_cap, &nc))
+    return mou_err_result("E_NET_002", "pager url_template too long");
+  char host[512];
+  int port = 80, is_https = 0;
+  MouStr probe_str = {probe, (int64_t)strlen(probe)};
+  if (!url_parse_host(probe_str, host, sizeof host, &port, &is_https) ||
+      !net_host_in_scope(nc.host_scope, host)) {
+    char msg[1024];
+    snprintf(msg, sizeof msg,
+             "pager url_template host is not in capability scope "
+             "'%s' (attempted template '%.*s')",
+             nc.host_scope,
+             (int)(tmpl.len < 200 ? tmpl.len : 200), tmpl.data);
+    return mou_err_result_expected("E_CAP_001", msg, nc.host_scope);
+  }
+  MouHandle *h = mou_handle_new(MOU_H_PAGER, -1, nc.host_scope,
+                                nc.host_scope);
+  h->session = sess;
+  h->pager_kind = kind;
+  h->url_template = tmpl_c;
+  h->field = mou_dup(field.data, (size_t)field.len + 1);
+  h->field[field.len] = 0;
+  h->cursor = mou_dup(initial_cursor.data,
+                      (size_t)initial_cursor.len + 1);
+  h->cursor[initial_cursor.len] = 0;
+  h->page = start_page;
+  h->max_pages = max_pages;
+  h->max_bytes = max_bytes;
+  return mou_handle_result(h, "net.pager");
+}
+MouResult mou_cap_net_session_open_cursor_pager(
+    MouCap cap, MouStr tmpl, MouStr initial_cursor, MouStr cursor_field,
+    int64_t max_pages, int64_t max_bytes) {
+  return net_open_pager(cap, tmpl, cursor_field, max_pages, max_bytes,
+                        1, initial_cursor, 0);
+}
+MouResult mou_cap_net_session_open_page_pager(
+    MouCap cap, MouStr tmpl, int64_t start_page, MouStr items_field,
+    int64_t max_pages, int64_t max_bytes) {
+  return net_open_pager(cap, tmpl, items_field, max_pages, max_bytes,
+                        2, mou_str_lit("", 0), start_page);
+}
+/* dotted field traversal; returns 1 and fills *out when present,
+   0 when a segment is missing / not an object */
+static int net_json_field(MouJson j, const char *field, MouJson *out) {
+  if (!strcmp(field, ".")) {
+    *out = j;
+    return 1;
+  }
+  MouJson cur = j;
+  const char *p = field;
+  for (;;) {
+    const char *dot = strchr(p, '.');
+    size_t seg = dot ? (size_t)(dot - p) : strlen(p);
+    MouStr key = {p, (int64_t)seg};
+    MouResult r = mou_json_get(cur, key);
+    if (!r.ok) return 0;
+    cur = r.val;
+    if (!dot) break;
+    p = dot + 1;
+  }
+  *out = cur;
+  return 1;
+}
+static int net_seen_contains(MouHandle *h, const char *cursor) {
+  for (int64_t i = 0; i < h->seen_len; i++)
+    if (!strcmp(h->seen[i], cursor)) return 1;
+  return 0;
+}
+static void net_seen_add(MouHandle *h, const char *cursor) {
+  if (h->seen_len == h->seen_cap) {
+    int64_t ncap = h->seen_cap ? h->seen_cap * 2 : 16;
+    char **ns = mou_alloc(sizeof(char *) * (size_t)ncap);
+    if (h->seen)
+      memcpy(ns, h->seen, sizeof(char *) * (size_t)h->seen_len);
+    h->seen = ns;
+    h->seen_cap = ncap;
+  }
+  h->seen[h->seen_len++] = mou_dup(cursor, strlen(cursor) + 1);
+}
+static MouResult net_pager_fail(MouHandle *h, const char *msg) {
+  h->pager_failed = 1;
+  return mou_err_result("E_NET_003", msg);
+}
+MouResult mou_cap_pager_next_page(MouCap cap) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "net.pager", MOU_H_PAGER);
+  if (!h) return cap_kind_err(cap, "net.pager");
+  if (h->closed)
+    return mou_err_result("E_NET_003", "next_page on a closed Pager");
+  if (h->pager_failed)
+    return mou_err_result("E_NET_003",
+                          "next_page on a Pager that already failed; "
+                          "open a new pager to restart pagination");
+  if (h->pager_done)
+    return mou_result_ok(mou_box_option(mou_none()));
+  if (h->session->closed)
+    return net_pager_fail(h, "pager's NetSession is closed");
+  if (h->pages_done >= h->max_pages) {
+    h->pager_failed = 1;
+    char msg[256], exp[64];
+    snprintf(msg, sizeof msg,
+             "pager max_pages budget exceeded: %lld pages fetched "
+             "and the server indicated more; refusing to truncate "
+             "silently", (long long)h->max_pages);
+    snprintf(exp, sizeof exp, "max_pages <= %lld",
+             (long long)h->max_pages);
+    return mou_err_result_expected("E_BUDGET", msg, exp);
+  }
+  char *url;
+  if (h->pager_kind == 1) {
+    if (net_seen_contains(h, h->cursor)) {
+      char msg[512];
+      snprintf(msg, sizeof msg,
+               "pager cursor loop: cursor '%.*s' was already used; "
+               "refusing to fetch it again",
+               (int)(strlen(h->cursor) < 100 ? strlen(h->cursor) : 100),
+               h->cursor);
+      return net_pager_fail(h, msg);
+    }
+    net_seen_add(h, h->cursor);
+    url = net_template_subst(h->url_template, "{cursor}", h->cursor, 1);
+  } else {
+    char page_buf[32];
+    snprintf(page_buf, sizeof page_buf, "%lld", (long long)h->page);
+    url = net_template_subst(h->url_template, "{page}", page_buf, 0);
+  }
+  if (!url)
+    return net_pager_fail(h, "pager page URL exceeds 2048 bytes");
+  MouStr url_str = {url, (int64_t)strlen(url)};
+  MouResult r = net_session_fetch(h->session, mou_str_lit("GET", 3),
+                                  url_str, mou_str_lit("", 0),
+                                  mou_list_new(), 1, 0);
+  if (!r.ok) {
+    /* transport/budget/scope failure: the pager cannot advance */
+    h->pager_failed = 1;
+    return r;
+  }
+  MouResponse resp = r.val.resp;
+  h->pages_done++;
+  h->bytes_done += resp.body.len;
+  if (h->max_bytes > 0 && h->bytes_done > h->max_bytes) {
+    h->pager_failed = 1;
+    char msg[256], exp[64];
+    snprintf(msg, sizeof msg,
+             "pager max_bytes budget exceeded: limit %lld, fetched "
+             "%lld body bytes; page withheld",
+             (long long)h->max_bytes, (long long)h->bytes_done);
+    snprintf(exp, sizeof exp, "max_bytes <= %lld",
+             (long long)h->max_bytes);
+    return mou_err_result_expected("E_BUDGET", msg, exp);
+  }
+  if (resp.status < 200 || resp.status >= 300) {
+    char msg[256];
+    snprintf(msg, sizeof msg,
+             "pager page %lld returned status %lld (after session "
+             "retries); pagination stopped",
+             (long long)h->pages_done, (long long)resp.status);
+    return net_pager_fail(h, msg);
+  }
+  MouResult parsed = mou_json_parse(resp.body);
+  if (!parsed.ok)
+    return net_pager_fail(h, "pager page body is not valid JSON");
+  MouJson j = parsed.val;
+  if (h->pager_kind == 2) {
+    MouJson items;
+    if (!net_json_field(j, h->field, &items)) {
+      char msg[512];
+      snprintf(msg, sizeof msg,
+               "pager items field '%s' is missing on page %lld",
+               h->field, (long long)h->pages_done);
+      return net_pager_fail(h, msg);
+    }
+    MouStr t = mou_json_type_of(items);
+    if (!mou_str_eq(t, mou_str_lit("array", 5))) {
+      char msg[512];
+      snprintf(msg, sizeof msg,
+               "pager items field '%s' is not an array on page %lld",
+               h->field, (long long)h->pages_done);
+      return net_pager_fail(h, msg);
+    }
+    if (mou_json_len(items) == 0) {
+      h->pager_done = 1;
+      return mou_result_ok(mou_box_option(mou_none()));
+    }
+    h->page++;
+    return mou_result_ok(mou_box_option(mou_some(r.val)));
+  }
+  /* cursor form: missing/null/"" next cursor ends pagination;
+     this page is still returned */
+  MouJson next;
+  if (!net_json_field(j, h->field, &next) || mou_json_is_null(next)) {
+    h->pager_done = 1;
+    return mou_result_ok(mou_box_option(mou_some(r.val)));
+  }
+  MouStr t = mou_json_type_of(next);
+  char next_buf[1024];
+  if (mou_str_eq(t, mou_str_lit("string", 6))) {
+    MouStr cs = next.s;
+    if (cs.len == 0) {
+      h->pager_done = 1;
+      return mou_result_ok(mou_box_option(mou_some(r.val)));
+    }
+    if (cs.len >= (int64_t)sizeof next_buf)
+      return net_pager_fail(h, "pager next cursor is too long");
+    memcpy(next_buf, cs.data, (size_t)cs.len);
+    next_buf[cs.len] = 0;
+  } else if (mou_str_eq(t, mou_str_lit("int", 3))) {
+    snprintf(next_buf, sizeof next_buf, "%lld", (long long)next.i);
+  } else {
+    char msg[512];
+    snprintf(msg, sizeof msg,
+             "pager cursor field '%s' is not a string/int/null on "
+             "page %lld", h->field, (long long)h->pages_done);
+    return net_pager_fail(h, msg);
+  }
+  if (net_seen_contains(h, next_buf)) {
+    /* return this page; the loop is refused on the next call so
+       no fetched data is lost, and the Err cannot be missed by
+       a caller looping until none */
+    h->cursor = mou_dup(next_buf, strlen(next_buf) + 1);
+    return mou_result_ok(mou_box_option(mou_some(r.val)));
+  }
+  h->cursor = mou_dup(next_buf, strlen(next_buf) + 1);
+  return mou_result_ok(mou_box_option(mou_some(r.val)));
+}
+MouResult mou_cap_pager_close(MouCap cap) {
+  const char *lim = effect_charge("net");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "net.pager", MOU_H_PAGER);
+  if (!h) return cap_kind_err(cap, "net.pager");
+  h->closed = 1; /* idempotent */
+  return mou_result_ok(mou_box_unit(0));
 }
 
 /* generality round 2: capability narrowing. A declared scope is
@@ -6667,6 +7297,10 @@ void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message) {
   MouStr c = code->s, msg = message->s;
   *out = mou_box_err(mou_err_make(c, msg));
 }
+void mou_asm_option_unwrap(MouVal *out, MouVal *o) {
+  MouOption opt = *(MouOption *)o->ptr;
+  *out = mou_option_unwrap(opt);
+}
 void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback) {
   MouOption opt = *(MouOption *)o->ptr;
   MouVal fb = *fallback;
@@ -7013,6 +7647,64 @@ void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value) {
   MouCap c = cap->cap;
   MouStr v = value->s;
   *out = mou_box_result(mou_cap_narrow(c, v));
+}
+/* round 7 asm adapters: session/pager/clock-ms */
+void mou_asm_cap_clock_sleep_ms(MouVal *out, MouVal *cap, MouVal *ms) {
+  MouCap c = cap->cap;
+  int64_t v = ms->i;
+  *out = mou_box_result(mou_cap_clock_sleep_ms(c, v));
+}
+void mou_asm_cap_net_open_session(MouVal *out, MouVal *cap,
+                                  MouVal *interval, MouVal *attempts,
+                                  MouVal *base, MouVal *max_delay,
+                                  MouVal *deadline) {
+  MouCap c = cap->cap;
+  int64_t a = interval->i, b = attempts->i, d = base->i;
+  int64_t e = max_delay->i, f = deadline->i;
+  *out = mou_box_result(mou_cap_net_open_session(c, a, b, d, e, f));
+}
+void mou_asm_cap_net_session_get(MouVal *out, MouVal *cap, MouVal *url) {
+  MouCap c = cap->cap;
+  MouStr u = url->s;
+  *out = mou_box_result(mou_cap_net_session_get(c, u));
+}
+void mou_asm_cap_net_session_request(MouVal *out, MouVal *cap,
+                                     MouVal *method, MouVal *url,
+                                     MouVal *body, MouVal *headers) {
+  MouCap c = cap->cap;
+  MouStr m = method->s, u = url->s, b = body->s;
+  MouList h = *(MouList *)headers->ptr;
+  *out = mou_box_result(mou_cap_net_session_request(c, m, u, b, h));
+}
+void mou_asm_cap_net_session_close(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_net_session_close(c));
+}
+void mou_asm_cap_net_session_open_cursor_pager(
+    MouVal *out, MouVal *cap, MouVal *tmpl, MouVal *initial,
+    MouVal *field, MouVal *max_pages, MouVal *max_bytes) {
+  MouCap c = cap->cap;
+  MouStr t = tmpl->s, i = initial->s, f = field->s;
+  int64_t mp = max_pages->i, mb = max_bytes->i;
+  *out = mou_box_result(
+      mou_cap_net_session_open_cursor_pager(c, t, i, f, mp, mb));
+}
+void mou_asm_cap_net_session_open_page_pager(
+    MouVal *out, MouVal *cap, MouVal *tmpl, MouVal *start_page,
+    MouVal *field, MouVal *max_pages, MouVal *max_bytes) {
+  MouCap c = cap->cap;
+  MouStr t = tmpl->s, f = field->s;
+  int64_t sp = start_page->i, mp = max_pages->i, mb = max_bytes->i;
+  *out = mou_box_result(
+      mou_cap_net_session_open_page_pager(c, t, sp, f, mp, mb));
+}
+void mou_asm_cap_pager_next_page(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_pager_next_page(c));
+}
+void mou_asm_cap_pager_close(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_pager_close(c));
 }
 
 /* generality round 3 asm adapters */

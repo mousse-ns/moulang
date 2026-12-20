@@ -4,7 +4,33 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
-## 未发布 1.2 — 通用性打磨第 6 轮：流式读写 + 原子写/文件锁（2026-12-20）
+## 未发布 1.2 — 通用性打磨第 6–7 轮（2026-12-20）
+
+第 7 轮：net 重试/退避/限速 + 分页迭代。新增句柄类型
+`NetSession/Pager`：`net.open_session(min_interval_ms,
+max_attempts, base_delay_ms, max_delay_ms, deadline_ms)`
+策略在开会话时校验（非法 `E_NET_002` fail-closed）；
+`session.get/request` 限速（请求开始间隔）、指数退避+
+等抖动、Retry-After（整数秒，封顶 max_delay）重试
+（传输失败与 408/429/5xx 子集）；每次 attempt 各扣
+`@limit` 与 `net_bytes`，deadline/@limit/net_bytes 超限
+`E_BUDGET` 立即停止不重试，attempt 用尽返回最后结果。
+`session.open_cursor_pager/open_page_pager` +
+`pager.next_page()`：游标（模板 `{cursor}` 百分号编码、
+点分 JSON 字段、Str/Int 游标）与页码（`{page}`、items
+数组空页结束）两种形态；`max_pages/max_bytes` 预算超限
+`E_BUDGET` 不静默截断，游标环路/非 2xx/页体形状不符
+`E_NET_003`。配套 `clock.now_ms`（单调毫秒）/
+`clock.sleep_ms`（真睡眠不烧 cpu_ms，越界 `E_TIME_002`）
+与 `option.unwrap`（`Option<Response>` 等无 fallback
+类型解包，none 时 panic `E_OPTION_001`）。新错误码
+E_NET_002/E_NET_003/E_TIME_002/E_OPTION_001（加法，
+1.0 兼容承诺内）。场景/回归 `tests/run_m15.sh` 本地
+合成 flaky 服务（500/500/200、断连、Retry-After、
+限速间隔实测）+ 三页游标/页码拼全 + 环路拒绝，双后端；
+asm 后端 helper 调用扩到 5 个值参（第 5 参走栈）。
+
+第 6 轮：流式读写 + 原子写/文件锁。
 
 治最终评估的头号输项（长批处理大文件）。新增句柄类型
 `Reader/Writer/AtomicWriter/Lock`：`open_reader` +

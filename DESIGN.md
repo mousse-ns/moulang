@@ -756,3 +756,28 @@ Python 2.85s/13.0MiB——长批处理从「不愿意替代」移到
 流式。剩余不愿意替代：生态库、交互探索、并行/长驻。
 版本记未发布 1.2（1.1 内容已在 master 未发版，发版决定
 不在本轮）。
+
+## 通用性打磨第 7 轮决议：net 重试/限速 + 分页（2026-12-20）
+
+场景证据先行（探针不进仓库，结论进 SCENARIOS.md 第 7 轮）：
+flaky 端点（500/500/200）与三页游标 API 是 agent 胶水标配，
+但语言无 sleep、clock.now 只有秒粒度，退避只能忙等烧
+cpu_ms 预算，限速无从强制，分页终止/防环每处手滚；
+且 Option<Response> 无可构造 fallback，option.or 写不出
+（try_lock 的 Option<Lock> 同病，旧测试靠已有 lk 兜底）。
+
+决议（通解）：语言无闭包，重试不能包任意操作，策略挂
+net 能力句柄 NetSession（注册表防伪造、每 attempt 复查
+scope、策略开会话时校验 fail-closed E_NET_002）；限速为
+请求开始间隔（跨调用/分页/重试）；退避指数+等抖动
+（[封顶/2,封顶]，保证最小等待、测试可断言），Retry-After
+整数秒抬高但封顶 max_delay；每次 attempt 扣 @limit 与
+net_bytes（与 one-shot 同口径），deadline 为单操作墙钟
+预算，超预算 E_BUDGET 立即停，attempt 用尽返回最后结果。
+Pager 句柄两种形态：游标（模板占位+点分 JSON 字段）与
+页码（items 空数组结束）；max_pages/max_bytes 为预算
+（超限不交付该页、不静默截断），游标重复检测拒绝环路，
+非 2xx/形状不符 E_NET_003 进失败态。配套 clock.now_ms/
+sleep_ms 与 option.unwrap。明确不做：连接复用/并发、
+Link 头游标、Retry-After HTTP-date、非 JSON 分页体。
+版本续记未发布 1.2。

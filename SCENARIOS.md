@@ -574,3 +574,27 @@ run_scenarios.sh。探针证据（合成数据，不进仓库）：
 lock+atomic 计数、跨进程 flock、输入大于 mem 预算的
 流式运行。复测数字见 BENCH.md 第 6 轮节（含仍输的
 逐行 re.captures 形态）。
+
+## 第 7 轮：net 重试/退避/限速 + 分页迭代（2026-12-20）
+
+场景程序 `tests/m15_net_session.mou` + 本地合成服务
+`tests/run_m15.sh`（离线、127.0.0.1，双后端；net 场景
+不进 run_scenarios.sh 的 fixture 对照，沿 m11/m13 的
+本地服务回归形态）。探针证据：`clock.now_ms/sleep_ms`、
+`net.open_session` 编译期 E_SEMA_006；手写重试循环无
+sleep 只能忙等（烧 cpu_ms）或秒粒度轮询，限速不可
+强制；分页手滚无环路/页数保护。附带发现
+`Option<Response>` 无 fallback 可构造、option.or 写不出。
+
+补能力（CHANGELOG 未发布 1.2 第 7 轮）：NetSession
+（限速开始间隔、指数退避+等抖动、Retry-After、deadline；
+attempt 扣 @limit/net_bytes，超预算 E_BUDGET fail-closed）、
+Pager 游标/页码两形态（max_pages/max_bytes 预算、游标
+环路拒绝）、clock.now_ms/sleep_ms、option.unwrap。
+实测（双后端一致）：flaky 500/500/200 成功且退避等待
+约 370ms（下限 225ms）；断连重试成功；Retry-After 1s
+实等约 1020ms；限速 250ms×3 请求总耗时约 510ms；
+三页游标拼全 sum=15（含特殊字符游标百分号编码）、
+页码拼全 sum=60、游标环路 E_NET_003、max_pages/
+max_bytes/deadline/@limit/net_bytes 超限均 E_BUDGET。
+剩余：Link 头游标、连接复用、并发（明确不做）。

@@ -177,6 +177,7 @@ MouMap mou_map_put(MouMap m, MouStr key, MouVal v);
 MouList mou_map_keys(MouMap m); /* sorted ascending: deterministic */
 MouErr mou_err_make(MouStr code, MouStr message);
 MouVal mou_option_or(MouOption o, MouVal fallback);
+MouVal mou_option_unwrap(MouOption o); /* panics E_OPTION_001 on none */
 int mou_result_is_ok(MouResult r);
 /* generality round 2: the Err side is reachable for log-and-continue
    (Option, so the Ok case cannot be mistaken for a real error);
@@ -222,6 +223,32 @@ MouResult mou_cap_net_request(MouCap cap, MouStr method, MouStr url,
    check/pin is skipped in proxy mode because the proxy resolves
    the target. See mou_rt.c for the trust-boundary note. */
 MouResult mou_cap_narrow(MouCap cap, MouStr value);
+/* round 7: NetSession/Pager handles (retry with exponential
+   backoff + equal jitter + Retry-After, start-to-start rate
+   spacing, per-operation deadline; cursor/page pagination with
+   max_pages/max_bytes budgets and cursor-loop refusal). Every
+   attempt charges @limit and net_bytes like a one-shot call;
+   budget overruns are E_BUDGET and stop immediately. Policy
+   arguments are validated at open (E_NET_002); pagination
+   protocol failures are E_NET_003. See mou_rt.c. */
+MouResult mou_cap_net_open_session(MouCap cap, int64_t min_interval_ms,
+                                   int64_t max_attempts,
+                                   int64_t base_delay_ms,
+                                   int64_t max_delay_ms,
+                                   int64_t deadline_ms);
+MouResult mou_cap_net_session_get(MouCap cap, MouStr url);
+MouResult mou_cap_net_session_request(MouCap cap, MouStr method,
+                                      MouStr url, MouStr body,
+                                      MouList headers);
+MouResult mou_cap_net_session_close(MouCap cap);
+MouResult mou_cap_net_session_open_cursor_pager(
+    MouCap cap, MouStr tmpl, MouStr initial_cursor, MouStr cursor_field,
+    int64_t max_pages, int64_t max_bytes);
+MouResult mou_cap_net_session_open_page_pager(
+    MouCap cap, MouStr tmpl, int64_t start_page, MouStr items_field,
+    int64_t max_pages, int64_t max_bytes);
+MouResult mou_cap_pager_next_page(MouCap cap);
+MouResult mou_cap_pager_close(MouCap cap);
 MouStr mou_str_from_cstr(const char *s);
 MouResult mou_cap_io_write(MouCap cap, MouStr text);
 MouResult mou_cap_io_read(MouCap cap);
@@ -292,6 +319,10 @@ MouResult mou_cap_sys_cwd(MouCap cap);
 MouResult mou_cap_sys_exe_dir(MouCap cap);
 MouStr mou_cap_sys_prog(MouCap cap); /* argv[0], for usage messages */
 int64_t mou_cap_clock_now(MouCap cap);
+/* round 7: monotonic ms (differences only) + real sleep for
+   backoff/rate limiting without burning cpu_ms */
+int64_t mou_cap_clock_now_ms(MouCap cap);
+MouResult mou_cap_clock_sleep_ms(MouCap cap, int64_t ms);
 int64_t mou_cap_rand_int(MouCap cap, int64_t max);
 MouList mou_cap_args_list(MouCap cap);
 MouResult mou_cap_proc_run(MouCap cap, MouList args);
@@ -476,6 +507,7 @@ void mou_asm_map_put(MouVal *out, MouVal *m, MouVal *key, MouVal *v);
 void mou_asm_map_keys(MouVal *out, MouVal *m);
 void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message);
 void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback);
+void mou_asm_option_unwrap(MouVal *out, MouVal *o);
 void mou_asm_result_is_ok(MouVal *out, MouVal *r);
 void mou_asm_cap_io_read_dir(MouVal *out, MouVal *cap, MouVal *path);
 void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
@@ -559,6 +591,24 @@ void mou_asm_cap_net_request(MouVal *out, MouVal *cap, MouVal *method,
                              MouVal *url, MouVal *body,
                              MouVal *headers);
 void mou_asm_cap_narrow(MouVal *out, MouVal *cap, MouVal *value);
+void mou_asm_cap_clock_sleep_ms(MouVal *out, MouVal *cap, MouVal *ms);
+void mou_asm_cap_net_open_session(MouVal *out, MouVal *cap,
+                                  MouVal *interval, MouVal *attempts,
+                                  MouVal *base, MouVal *max_delay,
+                                  MouVal *deadline);
+void mou_asm_cap_net_session_get(MouVal *out, MouVal *cap, MouVal *url);
+void mou_asm_cap_net_session_request(MouVal *out, MouVal *cap,
+                                     MouVal *method, MouVal *url,
+                                     MouVal *body, MouVal *headers);
+void mou_asm_cap_net_session_close(MouVal *out, MouVal *cap);
+void mou_asm_cap_net_session_open_cursor_pager(
+    MouVal *out, MouVal *cap, MouVal *tmpl, MouVal *initial,
+    MouVal *field, MouVal *max_pages, MouVal *max_bytes);
+void mou_asm_cap_net_session_open_page_pager(
+    MouVal *out, MouVal *cap, MouVal *tmpl, MouVal *start_page,
+    MouVal *field, MouVal *max_pages, MouVal *max_bytes);
+void mou_asm_cap_pager_next_page(MouVal *out, MouVal *cap);
+void mou_asm_cap_pager_close(MouVal *out, MouVal *cap);
 void mou_asm_int_abs(MouVal *out, MouVal *v);
 void mou_asm_int_min(MouVal *out, MouVal *a, MouVal *b);
 void mou_asm_int_max(MouVal *out, MouVal *a, MouVal *b);

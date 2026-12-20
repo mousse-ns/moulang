@@ -57,7 +57,8 @@ fn cg_ctype(ctx: Ctx, ty: Int) -> Str {
        t.name == "Clock" || t.name == "Rand" || t.name == "Proc" ||
        t.name == "Args" || t.name == "Sys" || t.name == "Reader" ||
        t.name == "Writer" || t.name == "AtomicWriter" ||
-       t.name == "Lock" {
+       t.name == "Lock" || t.name == "NetSession" ||
+       t.name == "Pager" {
       return "MouCap"
     }
     return "Mou_" + t.name
@@ -337,6 +338,15 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if mod == "map" && m == "empty" {
         return cg_emit(cs, "mou_map_new()")
       }
+      if mod == "option" && m == "unwrap" {
+        let tr = cg_tmp(cs)
+        mut cur = cg_emit(tr.cs, "({ MouVal _or" + tr.id.str +
+                          " = mou_option_unwrap(")
+        cur = cg_expr(ctx, cur, n.kids[1])
+        cur = cg_emit(cur, "); ")
+        cur = cg_unbox_var(ctx, cur, "_or" + tr.id.str, ctx.ty_of[node])
+        return cg_emit(cur, "; })")
+      }
       if mod == "option" && m == "or" {
         let tr = cg_tmp(cs)
         mut cur = cg_emit(tr.cs, "({ MouVal _or" + tr.id.str +
@@ -382,8 +392,23 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if m == "request" {
         helper = "mou_cap_net_request" helper_args = 4
       } else {
-        helper = "mou_cap_net_get" helper_args = 1
+        if m == "open_session" {
+          helper = "mou_cap_net_open_session" helper_args = 5
+        } else {
+          helper = "mou_cap_net_get" helper_args = 1
+        }
       }
+    }
+    if bkind == 11 && bname == "NetSession" {
+      helper = "mou_cap_net_session_" + m
+      if m == "get" { helper_args = 1 }
+      if m == "request" { helper_args = 4 }
+      if m == "open_cursor_pager" || m == "open_page_pager" {
+        helper_args = 5
+      }
+    }
+    if bkind == 11 && bname == "Pager" {
+      helper = "mou_cap_pager_" + m helper_args = 0
     }
     if bkind == 11 && bname == "IoWrite" {
       if m == "append" {
@@ -496,7 +521,8 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if m == "exit" || m == "env" { helper_args = 1 }
     }
     if bkind == 11 && bname == "Clock" {
-      helper = "mou_cap_clock_now" helper_args = 0
+      helper = "mou_cap_clock_" + m
+      if m == "sleep_ms" { helper_args = 1 }
     }
     if bkind == 11 && bname == "Rand" {
       helper = "mou_cap_rand_int" helper_args = 1

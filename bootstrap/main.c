@@ -978,7 +978,8 @@ static Type *resolve_type(Node *n) {
                                 "IoReadDir", "IoWriteDir", "Clock",
                                 "Rand", "Proc", "Args", "Caps", "Response",
                                 "ProcResult", "Sys", "Json", "Reader",
-                                "Writer", "AtomicWriter", "Lock", NULL};
+                                "Writer", "AtomicWriter", "Lock",
+                                "NetSession", "Pager", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
     if (!strcmp(name, "Caps") && !has_caps_decl)
       sema_diag("error", "E_SEMA_006", n, "caps { ... } in program block",
@@ -992,7 +993,7 @@ static Type *resolve_type(Node *n) {
     "Map","Option","Result","Err","Net","IoRead","IoWrite","IoReadDir",
     "IoWriteDir","Clock","Rand",
     "Proc","Args","Caps","Response","ProcResult","Sys","Json","Reader",
-    "Writer","AtomicWriter","Lock", NULL};
+    "Writer","AtomicWriter","Lock","NetSession","Pager", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
@@ -1690,7 +1691,8 @@ static Type *check_call(Node *n) {
         return err_ty;
       }
       if (!strcmp(mod, "option") && (!strcmp(m, "or") ||
-          !strcmp(m, "is_some") || !strcmp(m, "is_none"))) {
+          !strcmp(m, "is_some") || !strcmp(m, "is_none") ||
+          !strcmp(m, "unwrap"))) {
         if (n->nkids < 2) {
           check_args(n, 1, NULL, !strcmp(m, "or") ? 2 : 1, what);
           return &ty_unknown;
@@ -1703,10 +1705,16 @@ static Type *check_call(Node *n) {
         if (strcmp(m, "or")) {
           if (n->nkids != 2)
             sema_diag("error", "E_SEMA_003", n, "one argument",
-              "option.is_some(opt) / option.is_none(opt) test an Option",
+              !strcmp(m, "unwrap")
+                ? "option.unwrap(opt) yields the value, panicking "
+                  "on none"
+                : "option.is_some(opt) / option.is_none(opt) test "
+                  "an Option",
               NULL, NULL, "%s takes 1 argument, found %d", what,
               n->nkids - 1);
           for (int i = 2; i < n->nkids; i++) check_expr(n->kids[i]);
+          if (!strcmp(m, "unwrap"))
+            return ot->kind == TY_OPTION ? ot->a : &ty_unknown;
           return &ty_bool;
         }
         if (n->nkids != 3)
@@ -1841,7 +1849,7 @@ static Type *check_call(Node *n) {
         "bump","values","keys_by_value","captures","find_captures",
         "unescape","strip_tags","format_row","char_len","char_slice",
         "format_offset","parse_offset","copy","put_in_place",
-        "bump_in_place"};
+        "bump_in_place", "unwrap"};
       char cand[512];
       candidates_json(m, pool, (int)(sizeof pool / sizeof pool[0]),
                       cand, sizeof cand);
@@ -1857,7 +1865,7 @@ static Type *check_call(Node *n) {
         "index_of/unique/sum/min/max; map: empty/put/put_in_place/"
         "keys/values/remove/bump/bump_in_place/keys_by_value; "
         "err: make; option: "
-        "or/is_some/is_none; result: is_ok/error; int: to_float/abs/"
+        "or/is_some/is_none/unwrap; result: is_ok/error; int: to_float/abs/"
         "min/max; float: to_int/format_fixed/format_signed/abs/min/"
         "max/floor/ceil/round/sqrt; time: "
         "format/parse/format_offset/parse_offset; re: "
@@ -1884,6 +1892,65 @@ static Type *check_call(Node *n) {
       require_effect("net", n, "Net.request");
       return ty_make(TY_RESULT, "Result",
                      ty_make(TY_NAMED, intern("Response"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Net") &&
+        !strcmp(m, "open_session")) {
+      Type *want[5] = {&ty_int, &ty_int, &ty_int, &ty_int, &ty_int};
+      check_args(n, 1, want, 5, "Net.open_session");
+      require_effect("net", n, "Net.open_session");
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED, intern("NetSession"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "NetSession") &&
+        (!strcmp(m, "get") || !strcmp(m, "request") ||
+         !strcmp(m, "close") || !strcmp(m, "open_cursor_pager") ||
+         !strcmp(m, "open_page_pager"))) {
+      char what[64];
+      snprintf(what, sizeof what, "NetSession.%s", m ? m : "");
+      if (!strcmp(m, "get")) {
+        Type *want[1] = {&ty_str};
+        check_args(n, 1, want, 1, what);
+      } else if (!strcmp(m, "request")) {
+        Type *want[4] = {&ty_str, &ty_str, &ty_str,
+                         ty_make(TY_LIST, "List", &ty_str, NULL)};
+        check_args(n, 1, want, 4, what);
+      } else if (!strcmp(m, "close")) {
+        check_args(n, 1, NULL, 0, what);
+      } else if (!strcmp(m, "open_cursor_pager")) {
+        Type *want[5] = {&ty_str, &ty_str, &ty_str, &ty_int, &ty_int};
+        check_args(n, 1, want, 5, what);
+      } else {
+        Type *want[5] = {&ty_str, &ty_int, &ty_str, &ty_int, &ty_int};
+        check_args(n, 1, want, 5, what);
+      }
+      require_effect("net", n, what);
+      if (!strcmp(m, "close"))
+        return ty_make(TY_RESULT, "Result", &ty_unit,
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      if (!strcmp(m, "open_cursor_pager") ||
+          !strcmp(m, "open_page_pager"))
+        return ty_make(TY_RESULT, "Result",
+                       ty_make(TY_NAMED, intern("Pager"), NULL, NULL),
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED, intern("Response"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Pager") &&
+        (!strcmp(m, "next_page") || !strcmp(m, "close"))) {
+      char what[64];
+      snprintf(what, sizeof what, "Pager.%s", m ? m : "");
+      check_args(n, 1, NULL, 0, what);
+      require_effect("net", n, what);
+      if (!strcmp(m, "close"))
+        return ty_make(TY_RESULT, "Result", &ty_unit,
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_OPTION, "Option",
+                             ty_make(TY_NAMED, intern("Response"),
+                                     NULL, NULL), NULL),
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(m, "narrow") &&
@@ -2116,10 +2183,21 @@ static Type *check_call(Node *n) {
                        ty_make(TY_NAMED, intern("Err"), NULL, NULL));
       }
     }
-    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") && !strcmp(m, "now")) {
-      check_args(n, 1, NULL, 0, "Clock.now");
-      require_effect("clock", n, "Clock.now");
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") &&
+        (!strcmp(m, "now") || !strcmp(m, "now_ms"))) {
+      char what[64];
+      snprintf(what, sizeof what, "Clock.%s", m ? m : "");
+      check_args(n, 1, NULL, 0, what);
+      require_effect("clock", n, what);
       return &ty_int;
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") &&
+        !strcmp(m, "sleep_ms")) {
+      Type *want[1] = {&ty_int};
+      check_args(n, 1, want, 1, "Clock.sleep_ms");
+      require_effect("clock", n, "Clock.sleep_ms");
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
     if (bt->kind == TY_NAMED && !strcmp(bt->name, "Rand") && !strcmp(m, "int")) {
       Type *want[1] = {&ty_int};
@@ -3090,7 +3168,9 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
                !strcmp(t->name, "Args") || !strcmp(t->name, "Sys") ||
                !strcmp(t->name, "Reader") || !strcmp(t->name, "Writer") ||
                !strcmp(t->name, "AtomicWriter") ||
-               !strcmp(t->name, "Lock"))
+               !strcmp(t->name, "Lock") ||
+               !strcmp(t->name, "NetSession") ||
+               !strcmp(t->name, "Pager"))
         snprintf(buf, cap, "MouCap");
       else snprintf(buf, cap, "Mou_%s", t->name);
       return;
@@ -3309,6 +3389,16 @@ static void gen_call_inner(Node *n) {
         fputs("mou_map_new()", out);
         return;
       }
+      if (!strcmp(mod, "option") && !strcmp(m, "unwrap")) {
+        int id = tmp_counter++;
+        fprintf(out, "({ MouVal _or%d = mou_option_unwrap(", id);
+        gen_expr(n->kids[1]);
+        fprintf(out, "); ");
+        char var[64]; snprintf(var, sizeof var, "_or%d", id);
+        gen_unbox_var(var, n->ty);
+        fputs("; })", out);
+        return;
+      }
       if (!strcmp(mod, "option") && !strcmp(m, "or")) { /* option.or */
         int id = tmp_counter++;
         fprintf(out, "({ MouVal _or%d = mou_option_or(", id);
@@ -3356,15 +3446,29 @@ static void gen_call_inner(Node *n) {
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net")) {
-      if (!strcmp(m, "request")) {
-        fputs("mou_cap_net_request(", out); gen_expr(base);
-        for (int i = 1; i <= 4; i++) {
+      if (!strcmp(m, "request") || !strcmp(m, "open_session")) {
+        fprintf(out, "mou_cap_net_%s(", m); gen_expr(base);
+        int na = !strcmp(m, "request") ? 4 : 5;
+        for (int i = 1; i <= na; i++) {
           fputs(", ", out); gen_expr(n->kids[i]);
         }
         fputc(')', out); return;
       }
       fputs("mou_cap_net_get(", out); gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "NetSession")) {
+      fprintf(out, "mou_cap_net_session_%s(", m); gen_expr(base);
+      int na = !strcmp(m, "get") ? 1 : !strcmp(m, "request") ? 4 :
+               !strcmp(m, "close") ? 0 : 5;
+      for (int i = 1; i <= na; i++) {
+        fputs(", ", out); gen_expr(n->kids[i]);
+      }
+      fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Pager")) {
+      fprintf(out, "mou_cap_pager_%s(", m); gen_expr(base);
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite")) {
       if (!strcmp(m, "remove") || !strcmp(m, "open_writer") ||
@@ -3445,7 +3549,11 @@ static void gen_call_inner(Node *n) {
       fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Clock")) {
-      fputs("mou_cap_clock_now(", out); gen_expr(base); fputc(')', out); return;
+      fprintf(out, "mou_cap_clock_%s(", m); gen_expr(base);
+      if (!strcmp(m, "sleep_ms")) {
+        fputs(", ", out); gen_expr(n->kids[1]);
+      }
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Rand")) {
       fputs("mou_cap_rand_int(", out); gen_expr(base); fputs(", ", out);
@@ -4351,8 +4459,27 @@ static void asm_gen_call(Node *n, int dest) {
       { helper = "mou_asm_cap_narrow"; helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Net"))
       { helper = !strcmp(m, "request") ? "mou_asm_cap_net_request"
-                                       : "mou_asm_cap_net_get";
-        helper_args = !strcmp(m, "request") ? 4 : 1; }
+                 : !strcmp(m, "open_session")
+                     ? "mou_asm_cap_net_open_session"
+                     : "mou_asm_cap_net_get";
+        helper_args = !strcmp(m, "request") ? 4
+                      : !strcmp(m, "open_session") ? 5 : 1; }
+    else if (bt && bt->kind == TY_NAMED &&
+             !strcmp(bt->name, "NetSession"))
+      { static char hbuf[128];
+        snprintf(hbuf, sizeof hbuf, "mou_asm_cap_net_session_%s", m);
+        helper = hbuf;
+        helper_args = !strcmp(m, "get") ? 1
+                      : !strcmp(m, "request") ? 4
+                      : !strcmp(m, "close") ? 0 : 5; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Pager"))
+      { static char hbuf[128];
+        snprintf(hbuf, sizeof hbuf, "mou_asm_cap_pager_%s", m);
+        helper = hbuf;
+        helper_args = 0; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Clock") &&
+             !strcmp(m, "sleep_ms"))
+      { helper = "mou_asm_cap_clock_sleep_ms"; helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite"))
       { static char hbuf[128];
         snprintf(hbuf, sizeof hbuf, "mou_asm_cap_io_%s", m);
@@ -4439,7 +4566,13 @@ static void asm_gen_call(Node *n, int dest) {
       if (helper_args > 1) asm_lea_slot("%rcx", asm_temp_off(t + 2));
       if (helper_args > 2) asm_lea_slot("%r8", asm_temp_off(t + 3));
       if (helper_args > 3) asm_lea_slot("%r9", asm_temp_off(t + 4));
+      if (helper_args > 4) {
+        asm_emit("    pushq $0\n");
+        asm_lea_slot("%rax", asm_temp_off(t + 5));
+        asm_emit("    pushq %rax\n");
+      }
       asm_call(helper);
+      if (helper_args > 4) asm_emit("    addq $16, %rsp\n");
       asm_temp_release(1 + helper_args);
       return;
     }
@@ -4468,7 +4601,9 @@ static void asm_gen_call(Node *n, int dest) {
       if (is_rand)
         asm_emit("    movq %d(%%rbp), %%rdx\n",
                  asm_disp(asm_temp_off(t + 1), ASM_F_I));
-      asm_call(is_rand ? "mou_cap_rand_int" : "mou_cap_clock_now");
+      asm_call(is_rand ? "mou_cap_rand_int"
+               : !strcmp(m, "now_ms") ? "mou_cap_clock_now_ms"
+                                      : "mou_cap_clock_now");
       asm_emit("    movq %%rax, %%r10\n");
       asm_store_int(dest, ASM_TAG_INT);
       asm_temp_release(1 + is_rand);

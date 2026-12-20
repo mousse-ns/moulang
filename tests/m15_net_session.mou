@@ -1,0 +1,241 @@
+program m15_net_session {
+  budget { cpu_ms: 30000, mem_mb: 64, net_bytes: 1048576 }
+  caps {
+    net: net.allow("127.0.0.1"),
+    clock: clock.system(),
+    args: args.system(),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn err_code(r: Result<Response, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+
+// @limit charges per attempt: limit 2 stops the third attempt
+fn limited_get(s: NetSession, url: Str) -> Result<Response, Err>
+  effects [net @limit=2]
+  requires true
+{
+  return s.get(url)
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, clock, args, io.write]
+  requires true
+{
+  mut f = ""
+  let run = caps.args.list()[0]
+  let base = "http://127.0.0.1:18772"
+
+  // clock: monotonic ms + real sleep (no busy-wait)
+  let t0 = caps.clock.now_ms()
+  caps.clock.sleep_ms(120)?
+  let slept = caps.clock.now_ms() - t0
+  f = check(f, slept >= 110 && slept < 5000, "sleep-ms")
+  let bad_sleep = caps.clock.sleep_ms(-1)
+  f = check(f, option.or(result.error(bad_sleep),
+    err.make("", "")).code == "E_TIME_002", "sleep-negative")
+
+  // policy validation fails closed before any request
+  let bad1 = caps.net.open_session(0, 0, 100, 1000, 0)
+  f = check(f, option.or(result.error(bad1),
+    err.make("", "")).code == "E_NET_002", "policy-attempts")
+  let bad2 = caps.net.open_session(0, 3, 1000, 100, 0)
+  f = check(f, option.or(result.error(bad2),
+    err.make("", "")).code == "E_NET_002", "policy-max-lt-base")
+
+  // flaky: 500, 500, 200 with backoff; elapsed proves waiting
+  let s = caps.net.open_session(0, 3, 150, 1000, 10000)?
+  let ft0 = caps.clock.now_ms()
+  let flaky = s.get(base + "/flaky?run=" + run)?
+  let flaky_ms = caps.clock.now_ms() - ft0
+  f = check(f, flaky.status == 200, "flaky-status")
+  f = check(f, str.contains(flaky.body, "\"ok\":true"), "flaky-body")
+  // delays: capped 150 -> [75,150], capped 300 -> [150,300]
+  f = check(f, flaky_ms >= 200, "flaky-backoff-waited")
+
+  // transport failure (connection dropped) retries too
+  let drop = s.get(base + "/drop?run=" + run)?
+  f = check(f, drop.status == 200, "drop-retry")
+
+  // POST replay keeps method+body (caller opted in)
+  let post = s.request("POST", base + "/flaky-post?run=" + run,
+    "payload", ["Content-Type: text/plain"])?
+  f = check(f, post.status == 200 &&
+    str.contains(post.body, "payload"), "post-retry-body")
+
+  // Retry-After honored: 429 + Retry-After: 1, then 200
+  let rt0 = caps.clock.now_ms()
+  let ra = s.get(base + "/retry-after?run=" + run)?
+  let ra_ms = caps.clock.now_ms() - rt0
+  f = check(f, ra.status == 200, "retry-after-status")
+  f = check(f, ra_ms >= 900, "retry-after-waited")
+
+  // attempts exhausted returns the last Response, not an Err
+  let s2 = caps.net.open_session(0, 2, 10, 50, 0)?
+  let exhausted = s2.get(base + "/always500?run=" + run)?
+  f = check(f, exhausted.status == 500, "exhausted-last-response")
+
+  // non-retryable status: exactly one request reaches the server
+  let nf = s.get(base + "/count404?run=" + run)?
+  f = check(f, nf.status == 404, "404-status")
+  let cnt = caps.net.get(base + "/count?key=count404-" + run)?
+  f = check(f, cnt.body == "1", "404-not-retried")
+
+  // deadline: backoff would pass it -> E_BUDGET, no second request
+  let s3 = caps.net.open_session(0, 5, 1000, 1000, 300)?
+  let dl = s3.get(base + "/always500?run=" + run)
+  f = check(f, err_code(dl) == "E_BUDGET", "deadline-budget")
+
+  // @limit charges per attempt
+  let s4 = caps.net.open_session(0, 5, 10, 50, 0)?
+  let lim = limited_get(s4, base + "/always500?run=" + run)
+  f = check(f, err_code(lim) == "E_BUDGET", "limit-per-attempt")
+
+  // rate limit: start-to-start spacing across calls
+  let s5 = caps.net.open_session(250, 1, 0, 0, 0)?
+  let kt0 = caps.clock.now_ms()
+  let k1 = s5.get(base + "/tick?run=" + run)?
+  let k2 = s5.get(base + "/tick?run=" + run)?
+  let k3 = s5.get(base + "/tick?run=" + run)?
+  let tick_ms = caps.clock.now_ms() - kt0
+  f = check(f, k1.body == "1" && k2.body == "2" && k3.body == "3",
+    "tick-counts")
+  f = check(f, tick_ms >= 480, "rate-limit-spacing")
+
+  // cursor pagination: three pages assembled, percent-encoded cursor
+  let pager = s.open_cursor_pager(
+    base + "/items?cursor={cursor}&run=" + run, "", "next_cursor",
+    10, 0)?
+  mut total = 0
+  mut pages = 0
+  mut done = false
+  while !done {
+    let page = pager.next_page()?
+    if option.is_none(page) {
+      done = true
+    } else {
+      let resp = option.unwrap(page)
+      pages = pages + 1
+      let j = json.parse(resp.body)?
+      let items = json.get(j, "items")?
+      mut i = 0
+      while i < json.len(items) {
+        total = total + json.as_int(json.get(items, i.str)?)?
+        i = i + 1
+      }
+    }
+  }
+  f = check(f, pages == 3 && total == 15, "cursor-pages-sum")
+  let again = pager.next_page()?
+  f = check(f, option.is_none(again), "pager-done-repeatable")
+  pager.close()?
+  let closed_page = pager.next_page()
+  f = check(f, option.or(result.error(closed_page),
+    err.make("", "")).code == "E_NET_003", "pager-closed")
+
+  // int cursor + nested cursor field
+  let ipager = s.open_cursor_pager(
+    base + "/intcursor?cursor={cursor}&run=" + run, "0",
+    "meta.next", 10, 0)?
+  mut ipages = 0
+  mut idone = false
+  while !idone {
+    let page = ipager.next_page()?
+    if option.is_none(page) { idone = true }
+    else { ipages = ipages + 1 }
+  }
+  f = check(f, ipages == 2, "int-nested-cursor")
+
+  // cursor loop refused (page data returned, then E_NET_003)
+  let lpager = s.open_cursor_pager(
+    base + "/loop?cursor={cursor}&run=" + run, "", "next_cursor",
+    10, 0)?
+  let lp1 = lpager.next_page()?
+  let lp2 = lpager.next_page()?
+  f = check(f, option.is_some(lp1) && option.is_some(lp2),
+    "loop-pages-returned")
+  let lp3 = lpager.next_page()
+  f = check(f, option.or(result.error(lp3),
+    err.make("", "")).code == "E_NET_003", "cursor-loop-refused")
+
+  // page-number pagination: empty items page ends, not returned
+  let ppager = s.open_page_pager(
+    base + "/pages?page={page}&run=" + run, 1, "items", 10, 0)?
+  mut ptotal = 0
+  mut ppages = 0
+  mut pdone = false
+  while !pdone {
+    let page = ppager.next_page()?
+    if option.is_none(page) {
+      pdone = true
+    } else {
+      let resp = option.unwrap(page)
+      ppages = ppages + 1
+      let j = json.parse(resp.body)?
+      let items = json.get(j, "items")?
+      mut i = 0
+      while i < json.len(items) {
+        ptotal = ptotal + json.as_int(json.get(items, i.str)?)?
+        i = i + 1
+      }
+    }
+  }
+  f = check(f, ppages == 2 && ptotal == 60, "page-pages-sum")
+
+  // top-level array items field "."
+  let tpager = s.open_page_pager(
+    base + "/top?page={page}&run=" + run, 1, ".", 10, 0)?
+  let tp1 = tpager.next_page()?
+  let tp2 = tpager.next_page()?
+  f = check(f, option.is_some(tp1) && option.is_none(tp2),
+    "top-level-items")
+
+  // max_pages budget: endless pages -> E_BUDGET, no silent truncate
+  let mpager = s.open_page_pager(
+    base + "/pages-loop?page={page}&run=" + run, 1, "items", 2, 0)?
+  let mp1 = mpager.next_page()?
+  let mp2 = mpager.next_page()?
+  f = check(f, option.is_some(mp1) && option.is_some(mp2),
+    "max-pages-fetched")
+  let mp3 = mpager.next_page()
+  f = check(f, option.or(result.error(mp3),
+    err.make("", "")).code == "E_BUDGET", "max-pages-budget")
+
+  // per-pager max_bytes budget withholds the page
+  let bpager = s.open_cursor_pager(
+    base + "/items?cursor={cursor}&run=" + run, "", "next_cursor",
+    10, 10)?
+  let bp1 = bpager.next_page()
+  f = check(f, option.or(result.error(bpager.next_page()),
+    err.make("", "")).code != "", "max-bytes-then-failed")
+  f = check(f, option.or(result.error(bp1),
+    err.make("", "")).code == "E_BUDGET", "max-bytes-budget")
+
+  // pager template validation + scope check at open
+  let bad_tmpl = s.open_cursor_pager(base + "/items", "",
+    "next_cursor", 10, 0)
+  f = check(f, option.or(result.error(bad_tmpl),
+    err.make("", "")).code == "E_NET_002", "pager-template")
+  let bad_host = s.open_cursor_pager(
+    "http://localhost:18772/items?cursor={cursor}", "",
+    "next_cursor", 10, 0)
+  f = check(f, option.or(result.error(bad_host),
+    err.make("", "")).code == "E_CAP_001", "pager-host-scope")
+
+  // session close: later ops are structured Err
+  s5.close()?
+  let after_close = s5.get(base + "/tick?run=" + run)
+  f = check(f, err_code(after_close) == "E_NET_003", "session-closed")
+
+  caps.stdout.write("m15_net_session failures=[" + f + "] " +
+    "flaky_ms=" + flaky_ms.str + " retry_after_ms=" + ra_ms.str +
+    " tick_ms=" + tick_ms.str + "\n")?
+  return ok(unit)
+}

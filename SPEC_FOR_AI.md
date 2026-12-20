@@ -117,6 +117,9 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   `open_writer/open_appender/open_atomic/write_atomic/lock/try_lock` 与
   `Writer/AtomicWriter/Lock.*` 需 `io.write`；每句柄操作各扣一次 `@limit`
   （`next_line` 逐行扣、`next_lines` 逐 chunk 扣，写长批处理时留意）。
+  第 7 轮：`Net.open_session/NetSession.*/Pager.*` 需 `net`
+  （重试的每次 attempt 各扣一次 `@limit`，见运行时行为），
+  `Clock.now_ms/sleep_ms` 需 `clock`。
   违反报 E_SEMA_004 并给出传播链。
 - **`@limit=N` 语义**：该函数**每次调用（激活）期间**，该效应的原始操作
   （能力方法调用，含被调用函数里发生的）至多 N 次；每次新调用重新计数，
@@ -153,7 +156,8 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`、`Json`（M8：json.parse 的树值，见内置模块）。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
 `Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Clock/Rand/Proc/Args/Sys`、
 流式/原子/锁句柄类型 `Reader/Writer/AtomicWriter/Lock`（第 6 轮，只能由能力方法
-打开、不可伪造，见运行时行为）、
+打开、不可伪造，见运行时行为）、net 会话/分页句柄 `NetSession/Pager`
+（第 7 轮，同为能力方法打开、不可伪造）、
 `Caps`（caps 集合，须先在 program 块声明 caps）、`Err`（`.code: Str`、`.message: Str`）、
 `Response`（`.body: Str`、`.status: Int`、`.headers: Str` 原始响应头块）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
@@ -326,7 +330,10 @@ total = total + 1  // 只有 mut 可赋值
   - `err.make(code, message)`→`Err`：构造错误值（`return err(err.make("E_X_001", "..."))`）；
     读字段 `.code`/`.message`。错误码命名自负其责，别冒充内置码。
   - `option.or(opt, fallback)`→`T`：Some 取值、None 取 fallback（fallback 总是求值）。
-    这是取 Option 值的唯一入口（无 match/if-let）；`map.get`/`list.get` 的值靠它取出。
+    取 Option 值靠它（无 match/if-let）；`map.get`/`list.get` 的值靠它取出。
+    `option.unwrap(opt)`→`T`（第 7 轮）：Some 取值、None 结构化 panic
+    `E_OPTION_001`（退出 3，同索引越界类）——给 `Option<Response>`/
+    `Option<Lock>` 这类无可构造 fallback 的类型用，先 `is_some` 再 unwrap。
     存在性测试（第 2 轮文档化）：`option.is_some(opt)`/`option.is_none(opt)`→`Bool`
     （`opt != none()` 亦可，但优先用命名入口）。
   - `result.is_ok(r)`→`Bool`（M6）：不传播地检查 Result 是否 Ok，值仍靠 `?` 取
@@ -393,6 +400,20 @@ total = total + 1  // 只有 mut 可赋值
   `Result<Response, Err>`（第 2 轮：任意 method/body、请求头
   `"Name: value"` 列表、跟随至多 5 次重定向、响应头在
   `resp.headers`；语义与硬化见运行时行为）；
+  net 会话（第 7 轮，重试/退避/限速）：
+  `net.open_session(min_interval_ms, max_attempts, base_delay_ms,
+  max_delay_ms, deadline_ms: Int)`→`Result<NetSession, Err>`；
+  `session.get(url)` / `session.request(method, url, body, headers)`
+  →`Result<Response, Err>`（语义同 `net.get`/`net.request`，外加
+  策略）；`session.close()`→`Result<Unit, Err>`（幂等，关后操作
+  Err `E_NET_003`）。分页（第 7 轮）：
+  `session.open_cursor_pager(url_template, initial_cursor,
+  cursor_field: Str, max_pages, max_bytes: Int)`→`Result<Pager, Err>`、
+  `session.open_page_pager(url_template: Str, start_page: Int,
+  items_field: Str, max_pages, max_bytes: Int)`→同；
+  `pager.next_page()`→`Result<Option<Response>, Err>`（`none()` =
+  分页结束，可重复调用）、`pager.close()`→`Result<Unit, Err>`。
+  策略与防环语义见运行时行为。
   能力收窄（第 2 轮）：`cap.narrow(value: Str)`→`Result<同能力, Err>`
   （Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Proc；只能收窄不能
   放宽，见运行时行为）；
@@ -424,7 +445,11 @@ total = total + 1  // 只有 mut 可赋值
   `sys.env(name: Str)`→`Option<Str>`、`sys.cwd()`→`Result<Str, Err>`、
   `sys.exe_dir()`→`Result<Str, Err>`（可执行文件所在目录，定位随附
   runtime/ 靠它）、`sys.prog()`→`Str`（argv[0]，usage 信息用）；
-  `clock.now()`→`Int`；`rand.int(max: Int)`→`Int`；
+  `clock.now()`→`Int`（epoch 秒）；`clock.now_ms()`→`Int`
+  （第 7 轮：单调毫秒，只有差值有意义，测耗时/限速用）；
+  `clock.sleep_ms(ms: Int)`→`Result<Unit, Err>`（第 7 轮：真睡眠，
+  不烧 `cpu_ms` 预算；ms 不在 [0, 86400000] 为 Err `E_TIME_002`；
+  退避/限速靠它，别忙等）；`rand.int(max: Int)`→`Int`；
   `args.list()`→`List<Str>`（argv 不含程序名，即 argv[1..]；无参数时空列表；
   效应 `args`，一种入口，没有 get）；
   `p.run(argv: List<Str>)`→`Result<ProcResult, Err>`（效应
@@ -533,6 +558,10 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_CAP_001 | 运行时能力作用域拦截（host 不在白名单 / DNS 解析到私网 / 路径逃出目录作用域 / proc 命令形式非法 / 能力种类不符 / 字面量代理形式非法；message 带尝试值+scope，`expected` 为声明 scope 原文（代理能力为 host 部分，永不含代理凭据），fix_hint 非空） |
 | E_IO_002 | 运行时文件打开/写入失败 |
 | E_NET_001 | 运行时网络失败（curl 缺失或请求失败；含 env 代理未设置/形式非法时 fail-closed 拒绝，绝不回退直连） |
+| E_NET_002 | net 会话/分页策略参数非法（open_session/open_*_pager 时校验，fail-closed 不发请求；`expected` 为合法范围，第 7 轮） |
+| E_NET_003 | net 会话/分页协议失败（游标环路、分页非 2xx、页体形状不符、句柄已关/已失败；第 7 轮） |
+| E_TIME_002 | clock.sleep_ms 时长不在 [0, 86400000]（第 7 轮） |
+| E_OPTION_001 | option.unwrap 在 none() 上（结构化 panic，退出码 3；第 7 轮） |
 | E_JSON_001 | json.* 键不存在 / json.parse 语法错误 |
 | E_JSON_002 | json.* 值类型不符 / json.parse 嵌套超过 512 层 |
 | E_BUDGET | 预算超限（cpu/mem/net_bytes/@limit；Result 路径为 Err 退出 1，panic 路径退出 3；`expected` 为上限描述，如 `mem_mb <= 64`） |
@@ -616,6 +645,53 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   看见明文 http 全部内容与 https 的 CONNECT 元数据；但没有系统
   信任的 CA 就伪造不了源站 TLS。声明 via-proxy 就是在 program 块
   里声明这份信任，审计可见；scope 仍逐跳限定可请求的 hostname。
+- **net 会话：重试/退避/限速（第 7 轮）**：语言无闭包，重试不能包任意
+  操作，故策略挂在 net 能力句柄上。`open_session(min_interval_ms,
+  max_attempts, base_delay_ms, max_delay_ms, deadline_ms)` 参数在开
+  会话时校验（`min_interval_ms` [0,3600000]、`max_attempts` [1,100]、
+  `base_delay_ms` [0,60000]、`max_delay_ms` [base,3600000]、
+  `deadline_ms` [0,86400000]，0 = 无 deadline），非法 Err `E_NET_002`
+  且不发请求。`session.get/request` 与 one-shot 版同语义（scope/DNS/
+  代理/重定向逐跳复查不变），外加：①**限速**——相邻请求**开始**时刻
+  至少间隔 `min_interval_ms`（跨调用、跨分页页、含重试 attempt）；
+  ②**重试**——传输失败（`E_NET_001`）或状态 408/429/500/502/503/504
+  时重试，至多 `max_attempts` 次总 attempt；退避 `base*2^(attempt-1)`
+  封顶 `max_delay_ms`，等抖动（实际延迟在 [封顶/2, 封顶] 均匀取，
+  抖动源是运行时 PRNG、归 `net` 效应）；`Retry-After`（整数秒形式）
+  抬高延迟但仍封顶 `max_delay_ms`（HTTP-date 形式忽略）；请求头/
+  method 非法在首次 attempt 前拒绝、不重试；`E_CAP_001` 不重试。
+  ③**预算扣减**——每次 attempt 各扣一次 `net @limit`、响应 body 计
+  `net_bytes`，与 one-shot 完全同口径；`deadline_ms` 是单次操作
+  （一次 get/request、分页的一页）的墙钟预算，约束等待与 attempt
+  开始时刻（attempt 可在 deadline 后结束，受 curl 10 秒超时约束；
+  睡眠不计 `cpu_ms`）。超 `deadline/@limit/net_bytes` 任一即
+  Err `E_BUDGET`（`expected` 为上限描述）并立即停止，**不重试、
+  不静默截断**；attempt 用尽则返回最后一次结果（Response 或 Err）
+  供调用方检查。重试会重放请求：非幂等 method 是否可重放由调用方
+  负责（`session.request` 不替你判断）。会话不持有连接（每次
+  attempt 仍是独立 curl 子进程），`close` 只是状态关闭。
+- **分页迭代 Pager（第 7 轮）**：从 session 打开，逐页经 session
+  抓取（限速/重试/deadline 按页适用），模板 host 在 open 时先按
+  scope 校验（越界 `E_CAP_001`）、每页每跳再复查。
+  **游标形态**：`url_template` 须含 `{cursor}`（全部替换，游标值
+  百分号编码），首游标 `initial_cursor`；每页 body 须是 JSON，
+  `cursor_field` 是点分字段路径（如 `"next_cursor"`、`"meta.next"`），
+  值 Str 或 Int 为下一游标，缺失/null/`""` 表示结束（该页仍返回，
+  下一次 `next_page` 得 `none()`）。
+  **页码形态**：模板须含 `{page}`，从 `start_page` 递增；
+  `items_field` 点分路径指向 items 数组（`"."` = body 本身是数组），
+  空数组表示结束且**该空页不返回**（直接 `none()`）；字段缺失/
+  非数组为 Err `E_NET_003`（不把配置错误读成结束）。
+  两形态共同的防无限循环：`max_pages` [1,10000] 与 `max_bytes`
+  （每 pager body 字节预算，0 = 只受程序 `net_bytes` 约束）是预算——
+  服务器表示还有更多页却超 `max_pages`、或累计 body 超 `max_bytes`
+  时 Err `E_BUDGET` 且该页不交付（截断永不静默）；下一游标与已用
+  游标重复为环路，当前页先交付、下一次 `next_page` Err
+  `E_NET_003` 拒绝再抓；页状态非 2xx（重试后）或 body 非 JSON 为
+  Err `E_NET_003` 且 pager 进入失败态（后续 `next_page` 同样 Err，
+  重开 pager 才能重来）。`next_page` 每次调用扣一次 `net @limit`
+  （重试的额外 attempt 再各扣一次）。取页用
+  `option.is_none(page)` 判结束、`option.unwrap(page)` 取 Response。
 - `io.write` 作用域是文件路径：进程内首次写截断、后续追加；跨运行追加用 `append`（永不截断）。打印到终端用
   `io.write("/dev/stdout")` 能力（见 examples/hello.mou）。`io.read` 读整个文件。
 - `io.read_dir("dir")` / `io.write_dir("dir")`（M5）：作用域是目录，每次调用传相对路径。
@@ -735,6 +811,9 @@ next_line 逐行装箱分配仍在（长批处理用 next_lines）；re.captures
 net 代理出口（第 5 轮已补，见运行时行为）：只支持 http/https
 代理（无 socks/PAC/代理链），代理认证只靠 URL userinfo（Basic/
 curl 默认协商），无客户端证书/mTLS；代理模式下目标解析信任
-代理运营方（边界见上）。time 只有 UTC 与固定偏移，无时区库/
+代理运营方（边界见上）。net 会话无连接复用（每 attempt 独立
+curl 子进程）、无并发请求；分页只认 JSON body 的游标/items
+字段（Link 头形态未做，游标在响应头里的 API 需手写循环 +
+session.get）；Retry-After 只认整数秒。time 只有 UTC 与固定偏移，无时区库/
 夏令时。Unicode 是码点层（char_len/char_slice），无 grapheme
 合并、无大小写折叠 beyond ASCII（lower/upper 仍 ASCII）。

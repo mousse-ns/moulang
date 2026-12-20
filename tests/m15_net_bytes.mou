@@ -1,0 +1,21 @@
+program m15_net_bytes {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 150 }
+  caps {
+    net: net.allow("127.0.0.1"),
+    args: args.system(),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [net, args, io.write]
+  requires true
+{
+  // each 500 body is 100 bytes: attempt 1 fits the 150-byte
+  // budget, attempt 2 crosses it -> E_BUDGET, no third attempt
+  let run = caps.args.list()[0]
+  let s = caps.net.open_session(0, 5, 10, 50, 0)?
+  let r = s.get("http://127.0.0.1:18772/big500?run=" + run)
+  let code = option.or(result.error(r), err.make("", "")).code
+  caps.stdout.write("m15_net_bytes code=" + code + "\n")?
+  return ok(unit)
+}
