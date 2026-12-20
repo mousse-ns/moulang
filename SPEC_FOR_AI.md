@@ -217,6 +217,14 @@ total = total + 1  // 只有 mut 可赋值
     `json.array(xs: List<Json>)`、`json.put(j, key, v)`→
     `Result<Json, Err>`（返回新 object 不改原树、重键后者胜、
     非 object 为 E_JSON_002）。
+    第 3 轮：`json.stringify_pretty(j, indent)`→`Str`（indent
+    clamp [0,16]；**保留插入序**，同 Python `dumps(indent=N)`，
+    分隔符 `, `/`: `、空容器 `{}`/`[]`；与 stringify 的键升序
+    canonical 形并存，报告用 pretty、确定性比较用 stringify）、
+    `json.items(j)`→`List<Json>`（array 元素序；object 值按
+    键升序与 keys 配对；标量空表）、
+    `json.get_int/get_str/get_float/get_bool(j, key)`→
+    `Result<T, Err>`（get+as_* 一步，错误码同 as_*）。
   - `str.find(haystack, needle, start)`→`Int`：从字节偏移 `start` 起首次出现位置，
     无则 -1；空 needle 在 clamp 后的 start 处命中。`start` 是重复扫描（HTML 表格、lexer）
     的唯一入口，不用切片再找。
@@ -243,10 +251,25 @@ total = total + 1  // 只有 mut 可赋值
     字节原样通过。`str.starts_with(s, prefix)`/
     `str.ends_with(s, suffix)`→`Bool`。`str.split_whitespace(s)`→
     `List<Str>`：space/tab/CR/LF 连续段切分，无空字段、首尾空白忽略。
+    第 3 轮：`str.pad_left(s, width, fill)`/`str.pad_right`→`Str`
+    （字节宽，fill 重复截断到宽，空 fill 不 pad，已达宽原样）、
+    `str.repeat(s, n)`→`Str`（n≤0 得 `""`，超大 panic
+    `E_STR_002`）、`str.format(template, args: List<Str>)`→`Str`
+    （`{}` 顺序替换、`{{`/`}}` 字面花括号；占位与参数数不匹配
+    或孤花括号 panic `E_STR_002`；无插值语法，数字先 `.str`/
+    format_fixed 再传入）。
   - `int.to_float(i)`→`Float`、`float.to_int(f)`→`Int`（M8）：显式转换；
     float.to_int 向零截断、饱和到 Int 范围、NaN 得 0，无 UB。
   - `float.format_fixed(x, digits)`→`Str`（M8）：定点格式化，digits
     clamp 到 [0, 17]，printf 舍入（如 `float.format_fixed(2.5, 0)` 得 `"2"`）。
+    第 3 轮数学：`int.abs/min/max`（abs(INT64_MIN) 回绕）、
+    `float.abs/min/max`（NaN 被忽略，同 fmin/fmax）、
+    `float.floor/ceil/sqrt`（负数 sqrt 为 NaN）、
+    `float.round(x, digits)`（half away from zero，非 Python
+    banker's；digits clamp [-15,15]）、
+    `float.format_signed(x, digits)`（恒带符号的 format_fixed，
+    报告 `+x.x%` 形；负数/-inf/nan 保持原形）。NaN/inf 的
+    `.str` 与 format_fixed 规范为 `nan`/`inf`/`-inf`。
   - `list.push(xs, v)`→`List<T>`：返回追加后的新表头，**必须赋值回去**
     （`xs = list.push(xs, v)`，xs 须 `mut`）。底层数组容量够时复用（摊销 O(1) 建表），
     旧表头长度不变、看不到追加。没有 append 别名。
@@ -260,11 +283,21 @@ total = total + 1  // 只有 mut 可赋值
     `list.remove(xs, i)`→`List<T>`（新表不改原表；越界 panic
     `E_INDEX_001` 同索引）、`list.contains(xs, v)`→`Bool`、
     `list.index_of(xs, v)`→`Int`（深相等、首个下标、无则 -1）。
+    第 3 轮：`list.unique(xs)`→`List<T>`（首现序、深相等、
+    O(n²)）、`list.sum/min/max(xs)`（仅 `List<Int>`/
+    `List<Float>`，返回元素类型；空 sum 为 0/0.0，空 min/max
+    panic `E_INDEX_001`）。
   - `map.empty()`→`Map<Str, T>`（由标注推断）；`map.put(m, k, v)`→`Map<Str, T>`：
     同 push，返回新表头须赋值回去。M8 起底层是持久化 treap（键哈希
     优先级）：put 只路径拷贝 O(log n) 节点、不整表拷贝，旧表头看不到
     更新、分支独立，值语义不变。
   - `map.keys(m)`→`List<Str>`：键升序——唯一的确定性迭代序（Map 本身无迭代语法）。
+    第 3 轮 Counter helper：`map.bump(m, key, by)`→
+    `Map<Str, Int>`（计数加 by，缺键从 0 起，须赋值回去）、
+    `map.values(m)`→`List<T>`（键升序，与 keys 配对）、
+    `map.remove(m, key)`→新 Map（缺键不变、原表不变）、
+    `map.keys_by_value(m: Map<Str, Int>)`→`List<Str>`（值降序、
+    平局键升序，即 Counter.most_common 序）。
   - `err.make(code, message)`→`Err`：构造错误值（`return err(err.make("E_X_001", "..."))`）；
     读字段 `.code`/`.message`。错误码命名自负其责，别冒充内置码。
   - `option.or(opt, fallback)`→`T`：Some 取值、None 取 fallback（fallback 总是求值）。
@@ -295,9 +328,33 @@ total = total + 1  // 只有 mut 可赋值
     `\d\w\s\D\W\S`、`\n\t\r`、转义标点、`^ $`（文本首/尾，
     `$` 亦匹配尾随换行前，同 Python）、`\b \B`、`(...)`、
     `(?:...)`、`|`、`* + ? {m} {m,} {m,n}`（m,n ≤ 1000）。
-    不支持反向引用/环视/命名组/标志/捕获组提取（find_all 只回
-    整体匹配）；非法 pattern 或展开超过 8192 状态为 `E_RE_001`；
-    长扫描有 cpu 预算检查点。
+    不支持反向引用/环视/命名组/标志；非法 pattern 或展开超过
+    8192 状态为 `E_RE_001`；长扫描有 cpu 预算检查点。pattern
+    编译有 16 项缓存，per-line 调用不必手 hoist。
+    捕获提取（第 3 轮）：`re.captures(text, pattern)`→
+    `Result<List<Str>, Err>`（首匹配 `[whole, g1, ...]`，无
+    匹配空表）、`re.find_captures`→`Result<List<List<Str>>, Err>`。
+    整匹配与 find_all 的 leftmost-longest 完全一致；组跨度按
+    pattern 序/贪婪优先在该跨度内提取（非 POSIX
+    longest-submatch、非 Python leftmost-first）；未参与或空组
+    为 `""`，重复组取最后一次迭代；组数上限 32。`.` 不匹配
+    `\n` 且无 DOTALL 标志，跨行懒惰捕获不可用。
+  - `csv.parse(body)`→`Result<List<List<Str>>, Err>`（第 3 轮）：
+    RFC 4180/Python excel 语义——引号仅字段首有效、双写引号、
+    引号内嵌逗号/换行、CRLF/LF/CR 行尾、空行得 `[]`、尾随
+    行尾无额外行、空输入得 `[]`；未闭合引号 Err `E_CSV_001`
+    （Python strict=True 行为，默认 csv 模块会静默接受）。
+    `csv.format_row(fields: List<Str>)`→`Str`：含 `,"` CR LF
+    才加引号、双写引号、无尾随换行；单空字段得 `""` 以区别
+    空行；与 parse 往返一致。
+  - `html.unescape(s)`→`Str`（第 3 轮）：HTML4 命名实体 +
+    apos、数字引用（十进制/十六进制，分号可选）、legacy 集
+    （amp/lt/gt/quot/copy/reg/nbsp/not）可无分号最长前缀、C1
+    0x80–0x9F 经 windows-1252 表映射、无效码点得 U+FFFD、
+    未知实体字面通过。`html.strip_tags(s)`→`Str`：去 `<...>`
+    （标签内引号感知、注释去除）；非标签起始的 `<` 与未闭合
+    标签字面保留；script/style 文本保留、不解实体（与
+    unescape 组合）；非 HTML parser。
   - 相等是深的：`[1,2]==[1,2]`、`some(p)==some(p)`、Map 与插入序无关地相等、
     结构体按字段递归相等（M5 前容器相等是表头字节比较，恒假，属 bug 已修）。
 - 能力方法：`net.get(url: Str)`→`Result<Response, Err>`（不跟随重定向）；
@@ -339,9 +396,18 @@ total = total + 1  // 只有 mut 可赋值
   `clock.now()`→`Int`；`rand.int(max: Int)`→`Int`；
   `args.list()`→`List<Str>`（argv 不含程序名，即 argv[1..]；无参数时空列表；
   效应 `args`，一种入口，没有 get）；
-  `p.run(argv: List<Str>)`→`Result<ProcResult, Err>`（效应 `proc`，见下）。
+  `p.run(argv: List<Str>)`→`Result<ProcResult, Err>`（效应
+  `proc`，见下）；`p.run_with(argv, stdin: Str, env: List<Str>,
+  cwd: Str)`→同（第 3 轮：stdin 经 pipe 喂入、env 为
+  `"K=V"` 叠加继承环境、cwd `""` 继承否则须为已存在目录；
+  env 拒绝 `PATH` 与 `LD_`/`DYLD_` 键 `E_CAP_001`，见运行时
+  行为）。
 - `caps.<name>` 引用已声明能力；未声明报 E_SEMA_006 并给候选名。
 - 未定义名字报 E_SEMA_001 并给 `candidates` 近似名——优先按候选修正拼写。
+  成员访问/调用的 base 既非变量也非模块（如 `yaml.parse(...)`）
+  时，诊断列出全部模块名。`for x in <非 List>` 报 E_SEMA_002
+  并点名 for（desugar 临时量 `_for_xs_N` 不暴露；`_for_` 前缀
+  为编译器保留）。
 - 函数不是值，不能把函数名当变量用（E_SEMA_010）。
 
 ## 完整示例
@@ -445,6 +511,8 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_STR_001 | str.to_int/str.to_float 解析失败（格式非法/溢出） |
 | E_RE_001 | re.* pattern 非法 / 不支持构造 / 展开超过 8192 状态 |
 | E_TIME_001 | time.parse 格式不符 / 字段越界（含闰年校验） |
+| E_CSV_001 | csv.parse 未闭合引号（第 3 轮） |
+| E_STR_002 | str.format 占位/参数不匹配或孤花括号、str.repeat 超大（结构化 panic，退出码 3；第 3 轮） |
 
 ## 运行时行为（M5，M8 更新）
 
@@ -456,7 +524,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   `net.request` 跟随至多 5 次（301/302/303 改 GET 弃 body、HEAD 除外，
   307/308 保 method/body；相对 Location 按当前 URL 解析），**每一跳都
   重新复查** scheme/userinfo/host 作用域与 DNS 私网防护，跳出作用域的
-  重定向 Err E_CAP_001 不跟随。请求头逐条校验（`Name: value`、无
+  重定向 Err E_CAP_001 不跟随；非 http(s) scheme 的 Location（如
+  `file://`）同样 E_CAP_001（不拼成相对路径），超过 5 跳
+  E_NET_001（第 3 轮探针修复）。请求头逐条校验（`Name: value`、无
   CR/LF/NUL 注入、至多 64 条；`Host`/`Content-Length`/
   `Transfer-Encoding` 由运行时管理、禁止设置，违例 E_NET_001）；
   body 经 stdin 喂 curl（字节透明）。`net_bytes` 计每一跳 body，
@@ -499,6 +569,17 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   正常退出（含非零码）返回 Ok(ProcResult)，非零码不是 Err，由调用方查
   `exit_code`；无法 exec、被信号杀、120 秒超时、stdout/stderr 任一超过
   16 MiB 返回 Err E_PROC_001（输出不截断，整次失败）。
+  stdin（第 3 轮）：`run` 的子进程 stdin 是 /dev/null，**不继承**
+  父进程 stdin（环境权威不外泄、批处理不挂起）；喂数据用
+  `run_with(argv, stdin, env, cwd)` 显式 pipe（与 stdout/stderr
+  交织读写防死锁，子进程早退 EPIPE 不杀父进程）。env 为
+  `"K=V"` 列表叠加继承环境（键须 `[A-Za-z_][A-Za-z0-9_]*`）；
+  **拒绝 `PATH` 与 `LD_`/`DYLD_` 键**（E_CAP_001）——PATH 会
+  重定向裸命令解析、loader 变量会向声明命令注入代码，二者都
+  超出声明作用域；其余键是给声明命令本身的配置。带 env 叠加时
+  裸命令名按**继承的** PATH 显式解析。cwd `""` 继承当前目录，
+  否则须为已存在目录（fork 前检查，E_PROC_001）；cwd 不扩大
+  权威（argv 本可给任意路径）。超时仍 120 秒不可调、无并行。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
 - 内存不回收（块式 arena，M8 起 4MiB 块 bump 分配；运行时内部 scratch
   缓冲走 free list 复用，程序值仍不回收）。`mem_mb` 因此按累计分配

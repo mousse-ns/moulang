@@ -1,7 +1,9 @@
 // Scenario: fetch a table page (offline snapshot fixture standing in
 // for net.get) and write a Markdown report sorted by current value,
 // with change percent and threshold alerts. Generic rows: no label
-// is hard-coded. Run from repo root via scenarios/run_scenarios.sh.
+// is hard-coded. Row extraction splits on tags: re has no DOTALL
+// flag, so a lazy <tr>(.*?)</tr> capture across newlines is not
+// available (leftmost-longest would swallow the whole table).
 program fetch_report_scenario {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
   caps {
@@ -11,65 +13,46 @@ program fetch_report_scenario {
   }
 }
 
-fn unescape_html(s: Str) -> Str {
-  mut out = str.replace(s, "&quot;", "\"")
-  out = str.replace(out, "&lt;", "<")
-  out = str.replace(out, "&gt;", ">")
-  out = str.replace(out, "&#39;", "'")
-  return str.replace(out, "&amp;", "&")
-}
-
-fn pct_text(pct: Float) -> Str {
-  if pct >= 0.0 { return "+" + float.format_fixed(pct, 1) + "%" }
-  return float.format_fixed(pct, 1) + "%"
-}
+struct Row { name: Str, cur: Float, prev: Float }
 
 fn main(caps: Caps) -> Result<Unit, Err>
   effects [io.read, io.write]
   requires true
 {
   let body = caps.inp.read("table.html")?
-  mut names: List<Str> = []
-  mut curs: List<Float> = []
-  mut prevs: List<Float> = []
+  mut rows: List<Row> = []
   for chunk in list.slice(str.split(body, "<tr>"), 1, 9999) {
     let row = str.slice(chunk, 0, str.find(chunk, "</tr>", 0))
     mut cells: List<Str> = []
     for c in list.slice(str.split(row, "<td>"), 1, 9999) {
       let cell = str.slice(c, 0, str.find(c, "</td>", 0))
-      let text = re.replace(cell, "<[^>]+>", "")?
-      cells = list.push(cells, str.trim(unescape_html(text)))
+      cells = list.push(cells,
+        str.trim(html.unescape(html.strip_tags(cell))))
     }
     if cells.len == 3 {
-      names = list.push(names, cells[0])
-      curs = list.push(curs,
-        str.to_float(str.replace(cells[1], ",", ""))?)
-      prevs = list.push(prevs,
-        str.to_float(str.replace(cells[2], ",", ""))?)
+      rows = list.push(rows, Row {
+        name: cells[0],
+        cur: str.to_float(str.replace(cells[1], ",", ""))?,
+        prev: str.to_float(str.replace(cells[2], ",", ""))? })
     }
   }
   mut keys: List<Int> = []
-  for cur in curs {
-    keys = list.push(keys, 0 - float.to_int(cur * 100.0))
+  for r in rows {
+    keys = list.push(keys, 0 - float.to_int(r.cur * 100.0))
   }
-  names = list.sort_by(names, keys)
-  curs = list.sort_by(curs, keys)
-  prevs = list.sort_by(prevs, keys)
-  mut report = "# Table report\n\nrows: " + names.len.str + "\n\n"
-  report = report + "| Item | Current | Previous | Change |\n"
-  report = report + "|---|---|---|---|\n"
+  rows = list.sort_by(rows, keys)
+  mut report = "# Table report\n\nrows: " + rows.len.str + "\n\n" +
+    "| Item | Current | Previous | Change |\n|---|---|---|---|\n"
   mut alerts = ""
-  mut i = 0
-  while i < names.len {
-    let pct = (curs[i] - prevs[i]) / prevs[i] * 100.0
-    report = report + "| " + names[i] + " | " +
-      float.format_fixed(curs[i], 2) + " | " +
-      float.format_fixed(prevs[i], 2) + " | " + pct_text(pct) +
-      " |\n"
-    if pct >= 10.0 || pct <= 0.0 - 10.0 {
-      alerts = alerts + "- " + names[i] + ": " + pct_text(pct) + "\n"
+  for r in rows {
+    let pct = (r.cur - r.prev) / r.prev * 100.0
+    let pct_text = float.format_signed(pct, 1) + "%"
+    report = report + str.format("| {} | {} | {} | {} |\n",
+      [r.name, float.format_fixed(r.cur, 2),
+       float.format_fixed(r.prev, 2), pct_text])
+    if float.abs(pct) >= 10.0 {
+      alerts = alerts + "- " + r.name + ": " + pct_text + "\n"
     }
-    i = i + 1
   }
   if alerts.len == 0 { alerts = "- none\n" }
   report = report + "\n## Alerts (|change| >= 10%)\n\n" + alerts

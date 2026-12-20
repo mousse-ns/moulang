@@ -10,16 +10,9 @@ program log_batch_scenario {
   }
 }
 
-fn bump(m: Map<Str, Int>, key: Str) -> Map<Str, Int> {
-  return map.put(m, key, option.or(m.get(key), 0) + 1)
-}
-
 fn counter_section(title: Str, m: Map<Str, Int>) -> Str {
-  let keys = map.keys(m)
-  mut neg: List<Int> = []
-  for k in keys { neg = list.push(neg, 0 - option.or(m.get(k), 0)) }
   mut out = "## " + title + "\n\n"
-  for k in list.sort_by(keys, neg) {
+  for k in map.keys_by_value(m) {
     out = out + "- " + k + ": " + option.or(m.get(k), 0).str + "\n"
   }
   return out + "\n"
@@ -37,8 +30,8 @@ fn main(caps: Caps) -> Result<Unit, Err>
   mut services: Map<Str, Int> = map.empty()
   mut hours: Map<Str, Int> = map.empty()
   mut errors: Map<Str, Int> = map.empty()
-  let line_re = "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2} " +
-    "(INFO|WARN|ERROR) \\S+ .+$"
+  let line_re = "^(\\d{4}-\\d{2}-\\d{2})T(\\d{2}):\\d{2}:\\d{2} " +
+    "(INFO|WARN|ERROR) (\\S+) (.*)$"
   for name in caps.inp.list_dir(".")? {
     if !str.ends_with(name, ".log") { continue }
     files = files + 1
@@ -50,31 +43,29 @@ fn main(caps: Caps) -> Result<Unit, Err>
       let line = str.trim(raw)
       if line.len == 0 { continue }
       total = total + 1
-      if !re.is_match(line, line_re)? {
+      let caps_found = re.captures(line, line_re)?
+      if caps_found.len == 0 {
         malformed = malformed + 1
         continue
       }
-      let parts = str.split_whitespace(line)
-      let level = parts[1]
-      levels = bump(levels, level)
-      services = bump(services, parts[2])
-      hours = bump(hours, str.slice(parts[0], 11, 13))
+      let level = caps_found[3]
+      levels = map.bump(levels, level, 1)
+      services = map.bump(services, caps_found[4], 1)
+      hours = map.bump(hours, caps_found[2], 1)
       if level == "ERROR" {
-        let msg = str.join(list.slice(parts, 3, parts.len), " ")
-        errors = bump(errors, re.replace(msg, "\\d+", "#")?)
+        errors = map.bump(errors,
+          re.replace(caps_found[5], "\\d+", "#")?, 1)
       }
     }
   }
   let parsed = total - malformed
   let rate = int.to_float(option.or(levels.get("ERROR"), 0)) /
     int.to_float(parsed) * 100.0
-  mut report = "# Log batch report\n\n"
-  report = report + "files: " + files.str + "\n"
-  report = report + "lines: " + total.str + "\n"
-  report = report + "malformed: " + malformed.str + "\n"
-  report = report + "continuation: " + continuation.str + "\n"
-  report = report + "error_rate: " + float.format_fixed(rate, 1) +
-    "%\n\n"
+  mut report = str.format(
+    "# Log batch report\n\nfiles: {}\nlines: {}\nmalformed: {}\n" +
+    "continuation: {}\nerror_rate: {}%\n\n",
+    [files.str, total.str, malformed.str, continuation.str,
+     float.format_fixed(rate, 1)])
   report = report + counter_section("By level", levels)
   report = report + counter_section("By service", services)
   report = report + counter_section("By hour", hours)

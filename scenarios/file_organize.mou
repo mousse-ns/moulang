@@ -39,8 +39,8 @@ fn main(caps: Caps) -> Result<Unit, Err>
     mut target = base
     if ext.len > 0 { target = base + "." + ext }
     let key = cat + "/" + target
-    let n = option.or(seen.get(key), 0) + 1
-    seen = map.put(seen, key, n)
+    seen = map.bump(seen, key, 1)
+    let n = option.or(seen.get(key), 0)
     if n > 1 {
       target = base + "-" + n.str
       if ext.len > 0 { target = target + "." + ext }
@@ -49,7 +49,8 @@ fn main(caps: Caps) -> Result<Unit, Err>
     caps.out_dir.mkdir("organized_mou/" + cat)?
     caps.out_dir.rename("inbox_mou/" + name,
       "organized_mou/" + cat + "/" + target)?
-    report = report + "- " + name + " -> " + cat + "/" + target + "\n"
+    report = report + str.format("- {} -> {}/{}\n",
+      [name, cat, target])
     moved = moved + 1
   }
   report = report + "\nfiles: " + moved.str + "\n"

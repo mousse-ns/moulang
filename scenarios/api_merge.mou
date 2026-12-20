@@ -1,6 +1,7 @@
 // Scenario: assemble nested API payloads (users + orders with item
 // arrays, optional/null fields), join and aggregate by region, emit
-// a JSON summary document.
+// a JSON summary document. The summary tree is built in report
+// order and printed with json.stringify_pretty (insertion order).
 program api_merge_scenario {
   budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
   caps {
@@ -8,10 +9,6 @@ program api_merge_scenario {
     out_dir: io.write_dir("scenarios/work"),
     stdout: io.write("/dev/stdout")
   }
-}
-
-fn bump(m: Map<Str, Int>, key: Str, by: Int) -> Map<Str, Int> {
-  return map.put(m, key, option.or(m.get(key), 0) + by)
 }
 
 fn main(caps: Caps) -> Result<Unit, Err>
@@ -23,85 +20,69 @@ fn main(caps: Caps) -> Result<Unit, Err>
   mut names: Map<Str, Str> = map.empty()
   mut regions: Map<Str, Str> = map.empty()
   mut without_email = 0
-  mut i = 0
-  while i < json.len(users) {
-    let u = json.get(users, i.str)?
-    let id = json.as_int(json.get(u, "id")?)?.str
-    names = map.put(names, id, json.as_str(json.get(u, "name")?)?)
-    regions = map.put(regions, id,
-      json.as_str(json.get(u, "region")?)?)
-    let email = json.get(u, "email")
-    mut no_email = !result.is_ok(email)
-    if !no_email && json.is_null(email?) { no_email = true }
-    if !no_email && json.as_str(email?)? == "" { no_email = true }
-    if no_email { without_email = without_email + 1 }
-    i = i + 1
+  for u in json.items(users) {
+    let id = json.get_int(u, "id")?.str
+    names = map.put(names, id, json.get_str(u, "name")?)
+    regions = map.put(regions, id, json.get_str(u, "region")?)
+    let email = json.get_str(u, "email")
+    if !result.is_ok(email) || email? == "" {
+      without_email = without_email + 1
+    }
   }
   mut totals: Map<Str, Int> = map.empty()
   mut region_totals: Map<Str, Int> = map.empty()
   mut paid = 0
   mut paid_cents = 0
-  i = 0
-  while i < json.len(orders) {
-    let order = json.get(orders, i.str)?
-    i = i + 1
-    if json.as_str(json.get(order, "status")?)? != "paid" {
-      continue
-    }
-    let items = json.get(order, "items")?
+  for order in json.items(orders) {
+    if json.get_str(order, "status")? != "paid" { continue }
     mut cents = 0
-    mut j = 0
-    while j < json.len(items) {
-      let item = json.get(items, j.str)?
-      cents = cents + json.as_int(json.get(item, "qty")?)? *
-        json.as_int(json.get(item, "price_cents")?)?
-      j = j + 1
+    for item in json.items(json.get(order, "items")?) {
+      cents = cents + json.get_int(item, "qty")? *
+        json.get_int(item, "price_cents")?
     }
-    let uid = json.as_int(json.get(order, "user_id")?)?.str
+    let uid = json.get_int(order, "user_id")?.str
     paid = paid + 1
     paid_cents = paid_cents + cents
-    totals = bump(totals, uid, cents)
-    region_totals = bump(region_totals,
+    totals = map.bump(totals, uid, cents)
+    region_totals = map.bump(region_totals,
       option.or(regions.get(uid), ""), cents)
   }
-  // top user by cents, ties broken by name
+  // top user by cents, ties broken by name (keys_by_value would
+  // break ties by id, so sort by name first, then by -cents)
   mut ids = map.keys(totals)
   mut name_keys: List<Str> = []
-  for id in ids { name_keys = list.push(name_keys,
-    option.or(names.get(id), "")) }
+  for id in ids {
+    name_keys = list.push(name_keys, option.or(names.get(id), ""))
+  }
   ids = list.sort_by(ids, name_keys)
   mut neg: List<Int> = []
-  for id in ids { neg = list.push(neg, 0 - option.or(totals.get(id), 0)) }
+  for id in ids {
+    neg = list.push(neg, 0 - option.or(totals.get(id), 0))
+  }
   let top_id = list.sort_by(ids, neg)[0]
-  let avg = int.to_float(float.to_int(
-    int.to_float(paid_cents) / int.to_float(paid) * 100.0 + 0.5)) / 100.0
-  // region totals by cents desc, then region name
-  let region_keys = map.keys(region_totals)
-  mut region_neg: List<Int> = []
-  for r in region_keys {
-    region_neg = list.push(region_neg,
-      0 - option.or(region_totals.get(r), 0))
+  mut region_cents = json.object()
+  for r in map.keys_by_value(region_totals) {
+    region_cents = json.put(region_cents, r,
+      json.from_int(option.or(region_totals.get(r), 0)))?
   }
-  mut region_lines: List<Str> = []
-  for r in list.sort_by(region_keys, region_neg) {
-    region_lines = list.push(region_lines, "    " +
-      json.stringify(json.from_str(r)) + ": " +
-      option.or(region_totals.get(r), 0).str)
-  }
-  mut out = "{\n"
-  out = out + "  \"users\": " + json.len(users).str + ",\n"
-  out = out + "  \"users_without_email\": " + without_email.str + ",\n"
-  out = out + "  \"orders\": " + json.len(orders).str + ",\n"
-  out = out + "  \"paid_orders\": " + paid.str + ",\n"
-  out = out + "  \"paid_cents\": " + paid_cents.str + ",\n"
-  out = out + "  \"avg_paid_cents\": " +
-    json.stringify(json.from_float(avg)) + ",\n"
-  out = out + "  \"top_user\": " + json.stringify(json.from_str(
-    option.or(names.get(top_id), ""))) + ",\n"
-  out = out + "  \"top_user_cents\": " +
-    option.or(totals.get(top_id), 0).str + ",\n"
-  out = out + "  \"region_cents\": {\n" +
-    str.join(region_lines, ",\n") + "\n  }\n}\n"
+  mut summary = json.object()
+  summary = json.put(summary, "users",
+    json.from_int(json.len(users)))?
+  summary = json.put(summary, "users_without_email",
+    json.from_int(without_email))?
+  summary = json.put(summary, "orders",
+    json.from_int(json.len(orders)))?
+  summary = json.put(summary, "paid_orders", json.from_int(paid))?
+  summary = json.put(summary, "paid_cents",
+    json.from_int(paid_cents))?
+  summary = json.put(summary, "avg_paid_cents", json.from_float(
+    float.round(int.to_float(paid_cents) / int.to_float(paid), 2)))?
+  summary = json.put(summary, "top_user", json.from_str(
+    option.or(names.get(top_id), "")))?
+  summary = json.put(summary, "top_user_cents",
+    json.from_int(option.or(totals.get(top_id), 0)))?
+  summary = json.put(summary, "region_cents", region_cents)?
+  let out = json.stringify_pretty(summary, 2) + "\n"
   caps.out_dir.write("api_merge.json", out)?
   caps.stdout.write(out)?
   return ok(unit)

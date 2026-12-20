@@ -17,14 +17,9 @@ fn values(body: Str) -> Result<Map<Str, Int>, Err> {
   let doc = json.parse(body)?
   mut out: Map<Str, Int> = map.empty()
   for key in json.keys(doc) {
-    out = map.put(out, key, json.as_int(json.get(doc, key)?)?)
+    out = map.put(out, key, json.get_int(doc, key)?)
   }
   return ok(out)
-}
-
-fn pct_text(pct: Float) -> Str {
-  if pct >= 0.0 { return "+" + float.format_fixed(pct, 1) + "%" }
-  return float.format_fixed(pct, 1) + "%"
 }
 
 fn main(caps: Caps) -> Result<Unit, Err>
@@ -34,22 +29,21 @@ fn main(caps: Caps) -> Result<Unit, Err>
   let old_map = values(caps.inp.read("old.json")?)?
   let new_body = caps.inp.read("new.json")?
   let new_map = values(new_body)?
-  mut union: Map<Str, Int> = map.empty()
-  for key in map.keys(old_map) { union = map.put(union, key, 1) }
-  for key in map.keys(new_map) { union = map.put(union, key, 1) }
+  mut all_keys = map.keys(old_map)
+  for key in map.keys(new_map) { all_keys = list.push(all_keys, key) }
   mut report = "# Watch diff\n\n"
   mut alerts = 0
-  for key in map.keys(union) {
+  for key in list.sort(list.unique(all_keys)) {
     let in_old = option.is_some(old_map.get(key))
     let in_new = option.is_some(new_map.get(key))
     if in_old && !in_new {
-      report = report + "- removed " + key + ": " +
-        option.or(old_map.get(key), 0).str + "\n"
+      report = report + str.format("- removed {}: {}\n",
+        [key, option.or(old_map.get(key), 0).str])
       alerts = alerts + 1
     }
     if !in_old && in_new {
-      report = report + "- added " + key + ": " +
-        option.or(new_map.get(key), 0).str + "\n"
+      report = report + str.format("- added {}: {}\n",
+        [key, option.or(new_map.get(key), 0).str])
     }
     if in_old && in_new {
       let before = option.or(old_map.get(key), 0)
@@ -58,13 +52,14 @@ fn main(caps: Caps) -> Result<Unit, Err>
         let pct = int.to_float(after - before) /
           int.to_float(before) * 100.0
         mut mark = ""
-        if pct >= 10.0 || pct <= 0.0 - 10.0 {
+        if float.abs(pct) >= 10.0 {
           mark = " ALERT"
           alerts = alerts + 1
         }
-        report = report + "- changed " + key + ": " + before.str +
-          " -> " + after.str + " (" + pct_text(pct) + ")" + mark +
-          "\n"
+        report = report + str.format(
+          "- changed {}: {} -> {} ({}%){}\n",
+          [key, before.str, after.str,
+           float.format_signed(pct, 1), mark])
       }
     }
   }

@@ -4,6 +4,27 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
+## 未发布 — 通用性打磨第 3 轮（2026-12-20）
+
+先测后修（测试矩阵与证据见 SCENARIOS.md 第 3 轮）：权限面
+越界必拒全过；探针抓到并修复 proc.run 每调用约 102 ms 的
+poll 空等（SIGCHLD self-pipe，echo×10 1022→13.3 ms）、
+proc 子进程 stdin 继承父进程（改 /dev/null）、net 重定向
+到非 http(s) scheme 返回 Ok 与重定向循环不报错、json.parse
+语法错误码与 SPEC 不一致（对齐 E_JSON_001）、re 每调用重
+编译（16 项 pattern 缓存）、NaN 格式化 `-nan`。
+加法新能力（新错误码 E_CSV_001/E_STR_002）：csv/html 模块、
+map.bump/values/remove/keys_by_value、list.unique/sum/min/
+max、json.stringify_pretty/items/get_*、str.pad_left/
+pad_right/repeat/format、int/float 数学与 format_signed、
+re.captures/find_captures（整匹配 leftmost-longest 不变）、
+proc.run_with（stdin/env/cwd；env 拒绝 PATH 与 LD_/DYLD_
+键）。诊断：未知模块列出模块表、for 非 List 点名 for。
+行为变更明示：proc.run 子进程 stdin 不再继承（/dev/null）；
+net.request 非 http(s) 重定向与超 5 跳改为报错；json.parse
+语法错误码 E_JSON_002→E_JSON_001（与既有 SPEC 表对齐）。
+场景矩阵 2.58× → 2.13×（533 vs 250 行）。
+
 ## 未发布 — 通用性打磨第 2 轮（2026-12-20）
 
 按 SCENARIOS.md 第 1 轮缺口清单补通用能力（均为加法，

@@ -8,12 +8,6 @@ program text_extract_scenario {
   }
 }
 
-fn dedupe_sorted(items: List<Str>) -> List<Str> {
-  mut seen: Map<Str, Int> = map.empty()
-  for item in items { seen = map.put(seen, item, 1) }
-  return map.keys(seen)
-}
-
 fn rstrip_dot(s: Str) -> Str {
   mut out = s
   while str.ends_with(out, ".") {
@@ -23,7 +17,7 @@ fn rstrip_dot(s: Str) -> Str {
 }
 
 fn section(title: Str, items: List<Str>) -> Str {
-  mut out = "## " + title + " (" + items.len.str + ")\n\n"
+  mut out = str.format("## {} ({})\n\n", [title, items.len.str])
   for item in items { out = out + "- " + item + "\n" }
   return out + "\n"
 }
@@ -50,15 +44,13 @@ fn main(caps: Caps) -> Result<Unit, Err>
     }
   }
   mut todos: List<Str> = []
-  for t in re.find_all(body, "TODO:[ \t]*\\[P[0-9]\\][^\n]*")? {
-    let rest = str.trim(str.slice(t, 5, t.len))
-    todos = list.push(todos,
-      str.replace(str.replace(rest, "[", ""), "]", ""))
+  for t in re.find_captures(body, "TODO:[ \t]*\\[(P\\d)\\][ \t]*(.*)")? {
+    todos = list.push(todos, t[1] + " " + t[2])
   }
   mut report = "# Text extract\n\n"
-  report = report + section("Emails", dedupe_sorted(emails))
-  report = report + section("URLs", dedupe_sorted(urls))
-  report = report + section("Dates", dedupe_sorted(dates))
+  report = report + section("Emails", list.sort(list.unique(emails)))
+  report = report + section("URLs", list.sort(list.unique(urls)))
+  report = report + section("Dates", list.sort(list.unique(dates)))
   report = report + section("TODOs", list.sort(todos))
   caps.stdout.write(report)?
   return ok(unit)

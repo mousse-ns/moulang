@@ -237,3 +237,188 @@ for-in + break/continue。8 个场景 .mou 全部改用新能力，
 `make selfhost` full A/B 437 PASS（self-gen-c/asm
 boot/A/B 逐字节一致）；m11 程序 ASan/UBSan 运行时抽查
 无报告。
+
+# 第 3 轮（2026-12-20）：多种测试 + 按结果修复
+
+本轮先测后修：正确性边界、权限面、诊断质量、性能/内存、长批
+处理、错误恢复六个面逐项探针（证据数字均 2026-12-20 本机实测，
+探针程序未入库，关键用例已沉淀为 tests/m12_* 与 err_* 回归），
+再按测试结果与第 2 轮剩余缺口补高频项，场景 .mou 改用新能力
+复测（.py 一字未动）。
+
+## 测试矩阵与结果
+
+### 权限面（越界必拒）
+
+- io：`../`、绝对路径、`sub/../../`、符号链接文件/目录指向
+  作用域外、经 symlink 父目录写、write/append/rename 双向/
+  remove/mkdir 逃逸、空路径——全部 `E_CAP_001`；树内 symlink
+  与 `sub/../ok.txt` 合法；作用域外 secret 完好、无逃逸文件
+  产生。
+- cap.narrow：收窄到子目录可读、收窄后逃逸拒；放宽尝试
+  （`..`、绝对路径、symlink 子目录）拒；net 收窄同 host 可、
+  放宽拒、通配收窄裸后缀拒/子域可/`api.example.com.evil.com`
+  拒；proc 收窄异命令拒/同命令可。全部 `E_CAP_001`。
+- net（本地 server）：userinfo、file/ftp scheme、异 host、
+  坏端口、localhost 作用域 DNS 私网、重定向到 127.0.0.2/
+  localhost/userinfo——全部 `E_CAP_001`；空格 URL 与坏 method
+  为 `E_NET_001`。
+- proc：作用域 `./echo`、`echo;rm`、`echo hi`、`../bin/echo`、
+  `/bin/../bin/echo`、`echo|cat`、`$(echo)`、空——运行时
+  `E_CAP_001`；未声明命令编译期 `E_SEMA_006`。
+
+探针发现并已修的真 bug（提交 2092f1c）：
+
+1. **proc.run 每调用约 102 ms**：poll 循环在管道 EOF 后、reap
+   后各空等一个 50 ms 切片（strace 确认 reap 后仍 poll 全 -1
+   fd）。echo×10 进程内 1022 ms（Python subprocess 11.1 ms），
+   proc_orchestrate 场景 616 ms vs py 57 ms。修：SIGCHLD
+   self-pipe 唤醒 + reap 且全管道 EOF 立即退出。修后 echo×10
+   13.3 ms、单次整程序 2.4 ms、mouc build hello 136→30 ms。
+2. **proc 子进程 stdin 继承父进程**（cat 读到父 stdin）：环境
+   权威泄漏 + 批处理挂起风险。修：plain run 的 stdin 改
+   /dev/null；喂数据走 run_with 显式参数（下）。
+3. **net 重定向到 `file:///etc/passwd` 返回 Ok**（非 http
+   scheme 被当相对路径拼到当前 host，未真读文件但语义错误）；
+   重定向循环返回第 6 个 302 为 Ok。修：非 http(s) scheme
+   Location → `E_CAP_001`；超过 5 跳 → `E_NET_001`。
+4. **json.parse 语法错误报 `E_JSON_002`**，与 SPEC 错误表
+   不一致。修：对齐为 `E_JSON_001`（嵌套 >512 保持 002）。
+5. **re.* 每调用重编译 pattern**：per-line re.replace 是长批
+   处理陷阱。修：16 项 pattern 编译缓存，re_only_100k
+   394→166 ms。
+6. Float NaN 格式化为 `-nan`。修：规范为 `nan`/`inf`/`-inf`。
+
+### 正确性边界（全部结构化错误、无信号崩溃）
+
+json 空串/重复键 last wins/`1e20`→`1e+20`/尾随字符报错/
+600 层嵌套 `E_JSON_002` 不爆栈；re 空 pattern、空文本、坏
+pattern `E_RE_001`、`(a+)+$` 对 29 个 a+b 快速 false（无
+ReDoS）；str/list/map 空集合语义（split 空串得 `[""]`、join
+[] 为 ""、slice 越界 clamp、get 越界 none）；time 2023-02-29
+拒、2024-02-29 往返 ok、24:00 拒；数值 to_int 溢出拒、除零/
+模零 `E_ARITH_001` exit 3 带 file/line/col、INT64_MIN/-1
+回绕、索引越界/Map 缺键 `E_INDEX_001`、float inf 进 json 为
+null；256 字节全值经 io 读→写逐字节一致（含 NUL）。Unicode
+按字节：`"价格表".len` = 9，lower 只折 ASCII（输项，见下）。
+
+### 诊断质量（注入 15 类典型错误）
+
+全部单行 JSON + code + file/line/col + expected + fix_hint；
+typo 模块函数与未知字段带 candidates。零上下文一轮可修：
+类型不匹配、arity、缺 effect（带 chain）、不可变赋值、未
+定义名、缺 return、契约非 Bool、break 在循环外、Str+Int
+拼接、? 非 Result、parse 错误。两个弱点已修（提交 d2caf37）：
+未知模块 `yaml.parse(...)` 原报裸 undefined name 且
+candidates 误导，现列出全部模块名；`for x in 5` 原报 desugar
+临时量的 "type Int has no member 'len'" 且不提 for，现报
+"for loop cannot iterate Int; expected a List" 单条诊断。
+
+### 性能/内存/长批处理/错误恢复
+
+- 场景计时（11 轮中位）：mou 约 1.1–1.6 ms vs py 约
+  41–43 ms（启动主导）；proc_orchestrate 修前 616 ms（上）。
+- bench --quick 复测（3 轮中位）：fetch mou 1.5 ms vs py
+  80.3；logstats mou(asm) 43.9 vs py 61.6（RSS 34.1 vs
+  12.0 MiB，内存不回收仍输）；api_merge 13.4 vs 52.9；
+  kernel 31.5 vs py 427.4、C 16.2；startup 1.3 vs 25.3。
+  与 BENCH.md M9 结论一致，无回退。
+- 长批处理：200 文件×5000 行 = 1M 行、64.8 MB 日志，
+  log_batch 形态程序 mou 2.1–2.5 s vs py 0.84 s；
+  **mem_mb 需 1024–2048 之间**（≤1024 均 `E_BUDGET`）——
+  累计分配约输入 20×、每行约 1.3 KB。归因：read_only
+  107 ms、split_only 388 ms、no_re 1.62 s、full 2.5 s。
+  根因：split 逐行逐字段拷贝 + arena 不回收（v1.0 定版
+  语义）+ re 重编译（已缓存）。多文件：5000 小文件
+  stat+read，mou 120 ms vs py 176 ms（mou 赢）。
+- 错误恢复：10 个 JSON 项 5 坏，log-and-continue 全部跳过
+  并报 code，ok=5 bad=5 exit 0；rename 批处理 1 个目标
+  目录缺失 → moved=4 failed=1、失败文件留在 inbox、报
+  `E_IO_002`，部分成功终态如实。
+- 空输入边界：0/0 float mou 打印 `rate=nan` 继续运行，
+  Python ZeroDivisionError 崩溃——行为差异记录在案。
+
+## 按结果修复（提交 e58c7bd、e926217）
+
+只做测试/场景证明值得的，每项双后端 parity + 自举一致，
+tests/m12_stdlib.mou、tests/m12_proc.mou 自检含边界：
+
+- **csv 模块**：`csv.parse`（RFC 4180/Python excel 语义；
+  未闭合引号 `E_CSV_001`，Python strict=True 行为）、
+  `csv.format_row`（最小引号、往返一致）。
+- **html 小件**：`html.unescape`（HTML4 命名实体 + apos、
+  数字引用、legacy 无分号集、C1 windows-1252 映射、无效
+  码点 U+FFFD）、`html.strip_tags`（引号感知、注释去除、
+  非标签 `<` 字面保留；非 HTML parser）。
+- **Counter/集合 helper**：`map.bump/values/remove/
+  keys_by_value`（值降序、平局键升序，即 Counter.most_common
+  序）、`list.unique/sum/min/max`。
+- **json**：`json.stringify_pretty`（插入序，同 Python
+  dumps(indent=N)；stringify 保持键升序 canonical）、
+  `json.items`、`json.get_int/get_str/get_float/get_bool`。
+- **字符串**：`str.pad_left/pad_right/repeat/format`
+  （`{}` 占位、`{{`/`}}` 字面花括号、不匹配 panic
+  `E_STR_002`）。插值未做：语法改动成本高于 format 收益，
+  且 format 已覆盖报告拼装与对齐表探针。
+- **数学**：`int.abs/min/max`、`float.abs/min/max/floor/
+  ceil/sqrt/round`（half away from zero，非 Python
+  banker's）、`float.format_signed`（`+x.x` 报告形）。
+- **正则捕获**：`re.captures/find_captures`。整匹配与
+  find_all 的 leftmost-longest 完全一致，组跨度由锚定该
+  跨度的优先级 Pike VM 提取（pattern 序、贪婪优先）；
+  非 POSIX longest-submatch、非 Python leftmost-first；
+  未参与组为 ""，重复组取最后一次；仍无回溯。
+- **proc.run_with(argv, stdin, env, cwd)**（安全审计后）：
+  stdin 经 pipe 喂入（与 stdout/stderr 交织防死锁、EPIPE
+  安全）；env 为 KEY=VALUE 叠加继承环境，**拒绝 PATH 与
+  LD_/DYLD_ 键**（`E_CAP_001`）——PATH 会重定向裸命令解析、
+  loader 变量会向声明命令注入代码；cwd "" 继承、否则须
+  为已存在目录。stdin/cwd 不扩大权威（argv 本可给任意
+  路径、stdin 是程序自己的数据）。超时仍 120 s 不可调、
+  无并行（5 参数超 asm helper 上限），记剩余缺口。
+
+## 矩阵结果（第 3 轮）
+
+| 场景 | Moulang 行 | Python 行 | 比 | 第 2 轮比 | 剩余主要差距 |
+|---|---|---|---|---|---|
+| fetch_report | 62 | 26 | 2.38× | 3.04× | 无 DOTALL 懒惰捕获（split 抽行）、样板 |
+| log_batch | 76 | 43 | 1.77× | 1.98× | 样板、显式 Result ? |
+| api_merge | 89 | 39 | 2.28× | 2.77× | put 链 vs dict 字面量、top 平局排序 |
+| file_organize | 59 | 36 | 1.64× | 1.61× | 分类 if 链 vs dict 字面量 |
+| csv_json_convert | 55 | 26 | 2.12× | 4.35× | 逐字段手拼 JSON 行（保序） |
+| watch_diff | 75 | 37 | 2.03× | 2.16× | 样板、逐键分支 |
+| text_extract | 57 | 20 | 2.85× | 3.25× | 无推导式、rstrip 手写、样板 |
+| proc_orchestrate | 60 | 23 | 2.61× | 2.48× | 每命令声明 cap、exit 检查手写 |
+
+合计 533 vs 250 行，**2.13×**（第 1 轮 4.21×、第 2 轮
+2.58×）。proc_orchestrate 行数微涨是改用 run_with stdin
+演示新能力（注释 + 调用形），不是能力回退。剩余差距构成：
+program/caps/budget 样板每场景约 10 行（合计约 80/533，
+Python import 约 24/250；扣样板约 2.00×）、无推导式/lambda、
+str.format 参数须逐个 .str（无插值）、sort_by 键表手建、
+Json 树 put 链。
+
+## 输项与剩余缺口（如实记根因）
+
+- **长批处理内存**：arena 不回收 + mem_mb 按累计分配计
+  （v1.0 定版语义），1M 行日志需 mem_mb 1024–2048、慢于
+  Python 约 3×。根因是 split 拷贝量 × 不回收；流式/分块
+  API 或回收式 arena 都是大改，未做。
+- **fetch 的 DOTALL 懒惰捕获**：`.` 不匹配 \n、无 DOTALL
+  标志、懒惰量词被忽略（leftmost-longest），
+  `<tr>(.*?)</tr>` 式抽取仍不可用，场景继续 split 抽行。
+- **Unicode 按字节**：len/slice/lower 均字节/ASCII 语义，
+  码点层未做。
+- **proc 超时不可调、无并行**；env 继承保留（编译器调 cc
+  需要 PATH/HOME），只拒覆盖危险键。
+- **record update、字符串插值、glob/递归 helper、哈希/
+  编码、sleep/单调时钟、Bytes/stdin 文档化**：本轮未做，
+  场景未证明高频或成本高于收益。
+- **float.round 与 Python round 语义不同**（half away vs
+  banker's），api_merge 场景数值未踩 .005 边界；文档明示。
+- **caps 声明为上限**的取舍不变（narrow 运行时收窄）。
+
+验证（2026-12-20 本机）：`make test` 321 PASS 无 FAIL
+（含 m12 stdlib/proc 双后端、err_undefined_module/
+err_for_nonlist、scenarios stdout 逐字一致）；`make
+selfhost` full A/B 与 CI 结果见提交记录。

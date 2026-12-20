@@ -510,3 +510,14 @@ mem_mb 要按累计量而非峰值量声明，这一点写程序时必须
 后续排期与 1.0 建议见 DESIGN.md M9 节。
 验收：`make test` 269 PASS / 0 FAIL（本轮实跑，含
 selfhost parity 子集 87/87 与 DNS rebinding 断言）。
+
+## 通用性第 3 轮复测（2026-12-20，--quick 3 轮中位）
+
+场景矩阵与测试矩阵见 SCENARIOS.md 第 3 轮（2.58× → 2.13×）。
+bench 任务未改，quick 复测与 M9 结论一致、无回退：fetch
+mou(asm) 1.5 ms vs py 80.3（RSS 2.2 vs 19.4 MiB）；logstats
+43.9 vs 61.6（RSS 34.1 vs 12.0 MiB，内存不回收仍输）；
+api_merge 13.4 vs 52.9；kernel 31.5 vs py 427.4、C 16.2；
+startup 1.3 vs 25.3。本轮运行时修复对编译路径的影响：
+proc.run poll 空等修复后 mouc build hello 136→30 ms
+（as/ld 经 proc 调用，探针实测，见 SCENARIOS.md）。
