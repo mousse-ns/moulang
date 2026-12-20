@@ -112,6 +112,16 @@ MouResult mou_str_to_int(MouStr s);
 MouList mou_str_split(MouStr s, MouStr sep);
 MouStr mou_str_trim(MouStr s);
 int mou_str_contains(MouStr s, MouStr sub);
+/* generality round 2: replace (empty from inserts between bytes,
+   Python/Go/Rust semantics), ASCII lower/upper (non-ASCII bytes pass
+   through unchanged), prefix/suffix tests, whitespace split
+   (space/tab/CR/LF runs, no empty fields) */
+MouStr mou_str_replace(MouStr s, MouStr from, MouStr to);
+MouStr mou_str_lower(MouStr s);
+MouStr mou_str_upper(MouStr s);
+int mou_str_starts_with(MouStr s, MouStr prefix);
+int mou_str_ends_with(MouStr s, MouStr suffix);
+MouList mou_str_split_whitespace(MouStr s);
 MouStr mou_str_join(MouList xs, MouStr sep);
 MouResult mou_str_to_float(MouStr s);
 double mou_int_to_float(int64_t v);
@@ -149,12 +159,26 @@ MouList mou_list_push(MouList xs, MouVal v);
 MouList mou_list_sort(MouList xs); /* Int/Str elements, stable, new list */
 /* M8: stable sort of xs by parallel Int/Str keys (same length) */
 MouList mou_list_sort_by(MouList xs, MouList keys);
+/* generality round 2: slice clamps like str.slice; reverse/remove
+   return new lists (remove out of range panics E_INDEX_001, like
+   indexing); contains/index_of use deep equality, index_of -1 absent */
+MouList mou_list_slice(MouList xs, int64_t start, int64_t end);
+MouList mou_list_reverse(MouList xs);
+MouList mou_list_remove(MouList xs, int64_t idx);
+int mou_list_contains(MouList xs, MouVal v);
+int64_t mou_list_index_of(MouList xs, MouVal v);
 MouMap mou_map_new(void);
 MouMap mou_map_put(MouMap m, MouStr key, MouVal v);
 MouList mou_map_keys(MouMap m); /* sorted ascending: deterministic */
 MouErr mou_err_make(MouStr code, MouStr message);
 MouVal mou_option_or(MouOption o, MouVal fallback);
 int mou_result_is_ok(MouResult r);
+/* generality round 2: the Err side is reachable for log-and-continue
+   (Option, so the Ok case cannot be mistaken for a real error);
+   option.is_some/is_none are the documented existence tests */
+MouOption mou_result_error(MouResult r);
+int mou_option_is_some(MouOption o);
+int mou_option_is_none(MouOption o);
 MouVal mou_map_get_val(MouMap m, MouStr key);
 MouOption mou_map_get(MouMap m, MouStr key);
 
@@ -226,6 +250,35 @@ MouResult mou_json_as_int(MouJson j);
 MouResult mou_json_as_str(MouJson j);
 MouResult mou_json_as_float(MouJson j);
 MouResult mou_json_as_bool(MouJson j);
+/* generality round 2: type query, compact serialization (object
+   keys sorted ascending, deterministic; floats always carry '.' or
+   an exponent), and builders so a tree can be assembled and emitted,
+   not only parsed. json.put returns a new object (last wins, like
+   parse); putting into a non-object is Err E_JSON_002. */
+MouStr mou_json_type_of(MouJson j);
+int mou_json_is_null(MouJson j);
+MouStr mou_json_stringify(MouJson j);
+MouJson mou_json_from_str(MouStr s);
+MouJson mou_json_from_int(int64_t v);
+MouJson mou_json_from_float(double v);
+MouJson mou_json_from_bool(int v);
+MouJson mou_json_null(void);
+MouJson mou_json_object(void);
+MouJson mou_json_array(MouList xs); /* List<Json> */
+MouResult mou_json_put(MouJson j, MouStr key, MouJson v);
+/* generality round 2: UTC date/time basics. Format/parse share the
+   token set %Y %m %d %H %M %S %% (zero-padded, proleptic Gregorian,
+   no timezone database: epoch seconds in UTC). Parse validates
+   ranges including leap years; failure is Err E_TIME_001. */
+MouStr mou_time_format(int64_t epoch, MouStr fmt);
+MouResult mou_time_parse(MouStr s, MouStr fmt);
+/* generality round 2: regex subset compiled to a Thompson NFA and
+   simulated without backtracking, so match time is linear in the
+   input for a fixed pattern (no ReDoS). Leftmost-longest matches.
+   Invalid patterns are Err E_RE_001. See SPEC_FOR_AI.md. */
+MouResult mou_re_find_all(MouStr text, MouStr pattern);
+MouResult mou_re_is_match(MouStr text, MouStr pattern);
+MouResult mou_re_replace(MouStr text, MouStr pattern, MouStr repl);
 
 /* deferred body-ensure checks (ensure mentioning `result`): registered
    when the ensure statement executes, with captured variable values,
@@ -325,5 +378,35 @@ void mou_asm_json_as_int(MouVal *out, MouVal *j);
 void mou_asm_json_as_str(MouVal *out, MouVal *j);
 void mou_asm_json_as_float(MouVal *out, MouVal *j);
 void mou_asm_json_as_bool(MouVal *out, MouVal *j);
+void mou_asm_str_replace(MouVal *out, MouVal *s, MouVal *from, MouVal *to);
+void mou_asm_str_lower(MouVal *out, MouVal *s);
+void mou_asm_str_upper(MouVal *out, MouVal *s);
+void mou_asm_str_starts_with(MouVal *out, MouVal *s, MouVal *p);
+void mou_asm_str_ends_with(MouVal *out, MouVal *s, MouVal *p);
+void mou_asm_str_split_whitespace(MouVal *out, MouVal *s);
+void mou_asm_list_slice(MouVal *out, MouVal *xs, MouVal *a, MouVal *b);
+void mou_asm_list_reverse(MouVal *out, MouVal *xs);
+void mou_asm_list_remove(MouVal *out, MouVal *xs, MouVal *idx);
+void mou_asm_list_contains(MouVal *out, MouVal *xs, MouVal *v);
+void mou_asm_list_index_of(MouVal *out, MouVal *xs, MouVal *v);
+void mou_asm_result_error(MouVal *out, MouVal *r);
+void mou_asm_option_is_some(MouVal *out, MouVal *o);
+void mou_asm_option_is_none(MouVal *out, MouVal *o);
+void mou_asm_json_type_of(MouVal *out, MouVal *j);
+void mou_asm_json_is_null(MouVal *out, MouVal *j);
+void mou_asm_json_stringify(MouVal *out, MouVal *j);
+void mou_asm_json_from_str(MouVal *out, MouVal *s);
+void mou_asm_json_from_int(MouVal *out, MouVal *v);
+void mou_asm_json_from_float(MouVal *out, MouVal *v);
+void mou_asm_json_from_bool(MouVal *out, MouVal *v);
+void mou_asm_json_null(MouVal *out);
+void mou_asm_json_object(MouVal *out);
+void mou_asm_json_array(MouVal *out, MouVal *xs);
+void mou_asm_json_put(MouVal *out, MouVal *j, MouVal *key, MouVal *v);
+void mou_asm_time_format(MouVal *out, MouVal *epoch, MouVal *fmt);
+void mou_asm_time_parse(MouVal *out, MouVal *s, MouVal *fmt);
+void mou_asm_re_find_all(MouVal *out, MouVal *text, MouVal *pat);
+void mou_asm_re_is_match(MouVal *out, MouVal *text, MouVal *pat);
+void mou_asm_re_replace(MouVal *out, MouVal *text, MouVal *pat, MouVal *repl);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

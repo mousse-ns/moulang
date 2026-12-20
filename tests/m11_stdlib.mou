@@ -1,0 +1,138 @@
+program m11_stdlib {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    out: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
+  requires true
+{
+  mut f = ""
+  // str basics
+  f = check(f, str.replace("a-b-a", "a", "xy") == "xy-b-xy", "replace")
+  f = check(f, str.replace("abc", "", "-") == "-a-b-c-", "replace-empty")
+  f = check(f, str.replace("aaa", "aa", "b") == "ba", "replace-overlap")
+  f = check(f, str.lower("AbC-XYZ") == "abc-xyz", "lower")
+  f = check(f, str.upper("AbC-xyz") == "ABC-XYZ", "upper")
+  f = check(f, str.starts_with("https://x", "https://"), "starts")
+  f = check(f, !str.starts_with("http://x", "https://"), "starts-no")
+  f = check(f, str.ends_with("file.log", ".log"), "ends")
+  f = check(f, str.ends_with("file.log", ""), "ends-empty")
+  let ws = str.split_whitespace("  a  b\tc\r\nd  ")
+  f = check(f, str.join(ws, ",") == "a,b,c,d", "split-ws")
+  f = check(f, str.split_whitespace("   ").len == 0, "split-ws-empty")
+  // list basics
+  let xs = [1, 2, 3, 4]
+  f = check(f, list.slice(xs, 1, 3) == [2, 3], "list-slice")
+  f = check(f, list.slice(xs, 0 - 5, 99) == xs, "list-slice-clamp")
+  f = check(f, list.slice(xs, 3, 1).len == 0, "list-slice-empty")
+  f = check(f, list.reverse(xs) == [4, 3, 2, 1], "list-reverse")
+  f = check(f, list.remove(xs, 0) == [2, 3, 4], "list-remove")
+  f = check(f, xs == [1, 2, 3, 4], "list-immutable")
+  f = check(f, list.contains(["a", "b"], "b"), "list-contains")
+  f = check(f, !list.contains(xs, 9), "list-contains-no")
+  f = check(f, list.index_of(xs, 3) == 2, "list-index-of")
+  f = check(f, list.index_of(xs, 9) == 0 - 1, "list-index-of-miss")
+  // result.error / option existence: log-and-continue
+  let bad = str.to_int("nope")
+  let e = result.error(bad)
+  f = check(f, option.is_some(e), "result-error-some")
+  f = check(f, option.or(e, err.make("X", "y")).code == "E_STR_001",
+    "result-error-code")
+  f = check(f, option.is_none(result.error(str.to_int("7"))),
+    "result-error-none")
+  f = check(f, option.is_some(some(1)) && option.is_none(none()),
+    "option-exists")
+  // json type query / stringify / builders
+  let doc = json.parse("{\"b\": 80.0, \"a\": [1, \"x\\ny\", null, true]}")?
+  f = check(f, json.type_of(doc) == "object", "json-type-obj")
+  f = check(f, json.type_of(json.get(doc, "a")?) == "array",
+    "json-type-arr")
+  f = check(f, json.type_of(json.get(doc, "b")?) == "float",
+    "json-type-float")
+  f = check(f, json.is_null(json.get(json.get(doc, "a")?, "2")?),
+    "json-is-null")
+  f = check(f, !json.is_null(doc), "json-not-null")
+  f = check(f, json.stringify(doc) ==
+    "{\"a\":[1,\"x\\ny\",null,true],\"b\":80.0}", "json-stringify")
+  f = check(f, json.stringify(json.parse("0.1")?) == "0.1",
+    "json-float-short")
+  f = check(f, json.stringify(json.from_str("a\"b\\c")) ==
+    "\"a\\\"b\\\\c\"", "json-escape")
+  mut built = json.object()
+  built = json.put(built, "name", json.from_str("n"))?
+  built = json.put(built, "tags",
+    json.array([json.from_str("x"), json.from_int(2)]))?
+  built = json.put(built, "name", json.from_str("m"))?
+  f = check(f, json.stringify(built) ==
+    "{\"name\":\"m\",\"tags\":[\"x\",2]}", "json-build")
+  f = check(f, json.stringify(json.null()) == "null", "json-null")
+  f = check(f, !result.is_ok(json.put(doc, "k", json.null())) == false,
+    "json-put-obj-ok")
+  f = check(f, !result.is_ok(json.put(json.from_int(1), "k",
+    json.null())), "json-put-nonobj")
+  // time format/parse (UTC)
+  f = check(f, time.format(0, "%Y-%m-%d %H:%M:%S") ==
+    "1970-01-01 00:00:00", "time-epoch")
+  f = check(f, time.format(1700000000, "%Y-%m-%dT%H:%M:%SZ") ==
+    "2023-11-14T22:13:20Z", "time-format")
+  f = check(f, time.parse("2024-02-29", "%Y-%m-%d")? ==
+    time.parse("2024-03-01", "%Y-%m-%d")? - 86400, "time-leap")
+  f = check(f, time.parse(time.format(1700000000, "%Y-%m-%d %H:%M:%S"),
+    "%Y-%m-%d %H:%M:%S")? == 1700000000, "time-roundtrip")
+  f = check(f, !result.is_ok(time.parse("2023-02-29", "%Y-%m-%d")),
+    "time-bad-leap")
+  f = check(f, !result.is_ok(time.parse("2023-13-01", "%Y-%m-%d")),
+    "time-bad-month")
+  f = check(f, !result.is_ok(time.parse("2023-01-01x", "%Y-%m-%d")),
+    "time-trailing")
+  f = check(f, time.format(0 - 1, "%Y-%m-%d %H:%M:%S") ==
+    "1969-12-31 23:59:59", "time-negative")
+  // regex subset
+  let emails = re.find_all("mail a.b+x@example.com or BOB@test.org!",
+    "[\\w.+-]+@[\\w-]+\\.[\\w.]+")?
+  f = check(f, str.join(emails, ",") ==
+    "a.b+x@example.com,BOB@test.org", "re-email")
+  let dates = re.find_all("on 2026-12-20 and 2027-01-01",
+    "\\b\\d{4}-\\d{2}-\\d{2}\\b")?
+  f = check(f, str.join(dates, ",") == "2026-12-20,2027-01-01",
+    "re-dates")
+  f = check(f, re.is_match("abc123", "^[a-z]+\\d+$")?, "re-anchor")
+  f = check(f, !re.is_match("abc123x", "^[a-z]+\\d+$")?, "re-anchor-no")
+  f = check(f, str.join(re.find_all("a1 b22 c333", "[a-z]\\d+")?,
+    ",") == "a1,b22,c333", "re-plus")
+  f = check(f, str.join(re.find_all("color colour", "colou?r")?,
+    ",") == "color,colour", "re-quest")
+  f = check(f, str.join(re.find_all("cat dog bird", "cat|dog")?,
+    ",") == "cat,dog", "re-alt")
+  f = check(f, str.join(re.find_all("aab abb", "a(b|ab)")?, ",") ==
+    "aab,ab", "re-longest")
+  f = check(f, re.replace("id=101 id=202", "\\d+", "#")? ==
+    "id=# id=#", "re-replace")
+  f = check(f, str.join(re.find_all("x", "y*")?, "|") == "|",
+    "re-empty-matches")
+  f = check(f, !result.is_ok(re.find_all("x", "(unclosed")),
+    "re-bad-pattern")
+  f = check(f, !result.is_ok(re.find_all("x", "a{3,2}")),
+    "re-bad-repeat")
+  f = check(f, !result.is_ok(re.find_all("x", "(a)\\1")),
+    "re-no-backref")
+  // ReDoS shape: nested quantifiers must stay linear (NFA, no
+  // backtracking); 60 a's then a mismatch finishes instantly
+  mut evil = ""
+  mut i = 0
+  while i < 60 {
+    evil = evil + "a"
+    i = i + 1
+  }
+  f = check(f, !re.is_match(evil + "b", "^(a+)+$")?, "re-redos")
+  f = check(f, re.is_match(evil, "^(a+)+$")?, "re-redos-match")
+  caps.out.write("m11 failures=[" + f + "]\n")?
+  return ok(unit)
+}

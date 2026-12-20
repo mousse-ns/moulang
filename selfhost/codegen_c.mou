@@ -335,7 +335,7 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       if mod == "map" && m == "empty" {
         return cg_emit(cs, "mou_map_new()")
       }
-      if mod == "option" {
+      if mod == "option" && m == "or" {
         let tr = cg_tmp(cs)
         mut cur = cg_emit(tr.cs, "({ MouVal _or" + tr.id.str +
                           " = mou_option_or(")
@@ -350,7 +350,9 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       mut i = 1
       while i < n.kids.len {
         if i > 1 { cur = cg_emit(cur, ", ") }
-        let boxed = (mod == "list" && m == "push" && i == 2) ||
+        let boxed = (mod == "list" && i == 2 &&
+                     (m == "push" || m == "contains" ||
+                      m == "index_of")) ||
           (mod == "map" && m == "put" && i == 3)
         if boxed {
           cur = cg_box_expr(ctx, cur, n.kids[i])

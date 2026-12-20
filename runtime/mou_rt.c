@@ -111,6 +111,12 @@ static const char *mou_fix_hint(const char *code) {
   if (!strcmp(code, "E_JSON_001") || !strcmp(code, "E_JSON_002"))
     return "check the key exists and has the expected JSON type, or "
            "use json.parse + json.get to inspect the tree";
+  if (!strcmp(code, "E_RE_001"))
+    return "check the pattern against the regex subset in "
+           "SPEC_FOR_AI.md (no backreferences or lookaround)";
+  if (!strcmp(code, "E_TIME_001"))
+    return "pass a date/time matching the format tokens "
+           "%Y %m %d %H %M %S with in-range fields (UTC)";
   if (!strcmp(code, "E_STR_001"))
     return "pass a plain number string (optional '-', digits, "
            "optional fraction for to_float); trim/split first";
@@ -493,6 +499,72 @@ int mou_str_contains(MouStr s, MouStr sub) {
   return mou_str_find(s, sub, 0) >= 0;
 }
 
+/* generality round 2 string basics. Byte-oriented like the rest of
+   str: lower/upper fold ASCII only and pass other bytes through
+   (UTF-8 multibyte sequences are untouched, since their bytes are
+   all >= 0x80). replace is non-overlapping left-to-right; an empty
+   `from` inserts `to` at every byte boundary (Python/Go/Rust). */
+MouStr mou_str_replace(MouStr s, MouStr from, MouStr to) {
+  if (from.len == 0) {
+    int64_t total = s.len + to.len * (s.len + 1);
+    char *buf = mou_alloc((size_t)total + 1);
+    int64_t at = 0;
+    for (int64_t i = 0; i <= s.len; i++) {
+      memcpy(buf + at, to.data, (size_t)to.len);
+      at += to.len;
+      if (i < s.len) buf[at++] = s.data[i];
+    }
+    MouStr r = {buf, total};
+    return r;
+  }
+  int64_t count = 0, pos = 0;
+  for (;;) {
+    int64_t at = mou_str_find(s, from, pos);
+    if (at < 0) break;
+    count++;
+    pos = at + from.len;
+  }
+  if (count == 0) return s;
+  int64_t total = s.len + count * (to.len - from.len);
+  char *buf = mou_alloc((size_t)total + 1);
+  int64_t at = 0;
+  pos = 0;
+  for (;;) {
+    int64_t hit = mou_str_find(s, from, pos);
+    if (hit < 0) break;
+    memcpy(buf + at, s.data + pos, (size_t)(hit - pos));
+    at += hit - pos;
+    memcpy(buf + at, to.data, (size_t)to.len);
+    at += to.len;
+    pos = hit + from.len;
+  }
+  memcpy(buf + at, s.data + pos, (size_t)(s.len - pos));
+  MouStr r = {buf, total};
+  return r;
+}
+static MouStr str_case_fold(MouStr s, int upper) {
+  char *buf = mou_alloc((size_t)s.len + 1);
+  for (int64_t i = 0; i < s.len; i++) {
+    unsigned char c = (unsigned char)s.data[i];
+    if (upper && c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+    if (!upper && c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+    buf[i] = (char)c;
+  }
+  MouStr r = {buf, s.len};
+  return r;
+}
+MouStr mou_str_lower(MouStr s) { return str_case_fold(s, 0); }
+MouStr mou_str_upper(MouStr s) { return str_case_fold(s, 1); }
+int mou_str_starts_with(MouStr s, MouStr prefix) {
+  return prefix.len <= s.len &&
+         !memcmp(s.data, prefix.data, (size_t)prefix.len);
+}
+int mou_str_ends_with(MouStr s, MouStr suffix) {
+  return suffix.len <= s.len &&
+         !memcmp(s.data + s.len - suffix.len, suffix.data,
+                 (size_t)suffix.len);
+}
+
 /* ---------- boxing ---------- */
 static MouVal val_tag(int tag) { MouVal v; memset(&v, 0, sizeof v); v.tag = tag; return v; }
 MouVal mou_box_unit(int v) { (void)v; return val_tag(MOU_TAG_UNIT); }
@@ -863,6 +935,71 @@ MouList mou_list_sort_by(MouList xs, MouList keys) {
   mou_scratch_free(ktmp, sizeof(MouVal) * (size_t)xs.len);
   return r;
 }
+
+/* generality round 2 list basics: new lists, input untouched.
+   slice clamps both ends like str.slice (total, never panics);
+   remove follows indexing (out of range is E_INDEX_001) because a
+   silently-unchanged list would hide an off-by-one. */
+MouList mou_list_slice(MouList xs, int64_t start, int64_t end) {
+  if (start < 0) start = 0;
+  if (end > xs.len) end = xs.len;
+  if (start > xs.len) start = xs.len;
+  if (end < start) end = start;
+  MouList r = mou_list_new();
+  if (end > start) {
+    r.items = mou_alloc(sizeof(MouVal) * (size_t)(end - start));
+    memcpy(r.items, xs.items + start,
+           sizeof(MouVal) * (size_t)(end - start));
+    r.len = r.cap = end - start;
+  }
+  return r;
+}
+MouList mou_list_reverse(MouList xs) {
+  MouList r = mou_list_new();
+  if (xs.len > 0) {
+    r.items = mou_alloc(sizeof(MouVal) * (size_t)xs.len);
+    for (int64_t i = 0; i < xs.len; i++)
+      r.items[i] = xs.items[xs.len - 1 - i];
+    r.len = r.cap = xs.len;
+  }
+  return r;
+}
+MouList mou_list_remove(MouList xs, int64_t idx) {
+  if (idx < 0 || idx >= xs.len)
+    mou_panic("E_INDEX_001", "list.remove index out of bounds");
+  MouList r = mou_list_new();
+  if (xs.len > 1) {
+    r.items = mou_alloc(sizeof(MouVal) * (size_t)(xs.len - 1));
+    memcpy(r.items, xs.items, sizeof(MouVal) * (size_t)idx);
+    memcpy(r.items + idx, xs.items + idx + 1,
+           sizeof(MouVal) * (size_t)(xs.len - idx - 1));
+    r.len = r.cap = xs.len - 1;
+  }
+  return r;
+}
+int64_t mou_list_index_of(MouList xs, MouVal v) {
+  for (int64_t i = 0; i < xs.len; i++)
+    if (mou_val_eq(xs.items[i], v)) return i;
+  return -1;
+}
+int mou_list_contains(MouList xs, MouVal v) {
+  return mou_list_index_of(xs, v) >= 0;
+}
+/* whitespace split (space/tab/CR/LF runs): no empty fields, leading
+   and trailing whitespace ignored -- the log/token semantics that
+   str.split(s, " ") cannot express */
+MouList mou_str_split_whitespace(MouStr s) {
+  MouList r = mou_list_new();
+  int64_t i = 0;
+  while (i < s.len) {
+    while (i < s.len && mou_is_space_byte((unsigned char)s.data[i])) i++;
+    if (i >= s.len) break;
+    int64_t start = i;
+    while (i < s.len && !mou_is_space_byte((unsigned char)s.data[i])) i++;
+    r = mou_list_push(r, mou_box_str(mou_str_slice(s, start, i)));
+  }
+  return r;
+}
 MouMap mou_map_put(MouMap m, MouStr key, MouVal v) {
   int added = 0;
   MouMap r;
@@ -934,6 +1071,14 @@ MouVal mou_option_or(MouOption o, MouVal fallback) {
    map io/proc failures to its own diagnostics). Symmetric to
    option.or; the value itself is still taken with ? after the test. */
 int mou_result_is_ok(MouResult r) { return r.ok; }
+/* generality round 2: log-and-continue. result.error yields the Err
+   as an Option (None on Ok); option.is_some/is_none name the
+   existence test that previously needed probing `!= none()`. */
+MouOption mou_result_error(MouResult r) {
+  return r.ok ? mou_none() : mou_some(r.errv);
+}
+int mou_option_is_some(MouOption o) { return o.has; }
+int mou_option_is_none(MouOption o) { return !o.has; }
 
 /* ---------- Option / Result ---------- */
 /* memset first: padding bytes are part of the boxed copy and take part
@@ -2355,6 +2500,998 @@ int mou_json_node_eq(MouVal a, MouVal b) {
   return 1;
 }
 
+
+/* generality round 2: json type query / serialization / builders.
+   stringify is compact and deterministic: object keys ascending
+   (insertion order is not preserved on output; parse keeps it for
+   json.get, equality is order-insensitive already). Strings escape
+   quote/backslash/control bytes (\\u00XX below 0x20 except the short
+   forms); other bytes, including UTF-8, pass through. Floats use
+   %.17g trimmed by %g round-trip check and always carry '.' or an
+   exponent so 80.0 stays a JSON float; NaN/inf have no JSON form
+   and serialize as null (documented, like JSON.stringify). */
+MouStr mou_json_type_of(MouJson j) {
+  const char *t = "null";
+  switch (j.tag) {
+    case MOU_TAG_JSON:
+      t = ((MouJsonNode *)j.ptr)->kind == 1 ? "object" : "array";
+      break;
+    case MOU_TAG_STR: t = "string"; break;
+    case MOU_TAG_INT: t = "int"; break;
+    case MOU_TAG_FLOAT: t = "float"; break;
+    case MOU_TAG_BOOL: t = "bool"; break;
+    default: t = "null"; break;
+  }
+  return str_from_buf(t);
+}
+int mou_json_is_null(MouJson j) { return j.tag == MOU_TAG_UNIT; }
+typedef struct { char *buf; size_t len, cap; } StrBuf;
+static void sb_put(StrBuf *b, const char *data, size_t n) {
+  if (b->len + n + 1 > b->cap) {
+    size_t ncap = b->cap ? b->cap : 256;
+    while (b->len + n + 1 > ncap) ncap *= 2;
+    char *nb = mou_alloc(ncap);
+    if (b->len) memcpy(nb, b->buf, b->len);
+    if (b->buf) mou_scratch_free(b->buf, b->cap);
+    b->buf = nb;
+    b->cap = ncap;
+  }
+  memcpy(b->buf + b->len, data, n);
+  b->len += n;
+  b->buf[b->len] = 0;
+}
+static void sb_puts(StrBuf *b, const char *s) { sb_put(b, s, strlen(s)); }
+static void json_write_str(StrBuf *b, MouStr s) {
+  sb_puts(b, "\"");
+  for (int64_t i = 0; i < s.len; i++) {
+    unsigned char c = (unsigned char)s.data[i];
+    switch (c) {
+      case '"': sb_puts(b, "\\\""); break;
+      case '\\': sb_puts(b, "\\\\"); break;
+      case '\b': sb_puts(b, "\\b"); break;
+      case '\f': sb_puts(b, "\\f"); break;
+      case '\n': sb_puts(b, "\\n"); break;
+      case '\r': sb_puts(b, "\\r"); break;
+      case '\t': sb_puts(b, "\\t"); break;
+      default:
+        if (c < 0x20) {
+          char tmp[8];
+          snprintf(tmp, sizeof tmp, "\\u%04x", c);
+          sb_puts(b, tmp);
+        } else {
+          sb_put(b, s.data + i, 1);
+        }
+    }
+  }
+  sb_puts(b, "\"");
+}
+static void json_write(StrBuf *b, MouJson j, int depth) {
+  if (depth > 512) { sb_puts(b, "null"); return; }
+  switch (j.tag) {
+    case MOU_TAG_JSON: {
+      MouJsonNode *node = (MouJsonNode *)j.ptr;
+      if (node->kind == 2) {
+        sb_puts(b, "[");
+        for (int64_t i = 0; i < node->len; i++) {
+          if (i) sb_puts(b, ",");
+          json_write(b, node->vals[i], depth + 1);
+        }
+        sb_puts(b, "]");
+      } else {
+        /* keys ascending: sort an index copy (stable, deterministic) */
+        int64_t *idx = NULL;
+        if (node->len > 0) {
+          idx = mou_alloc(sizeof(int64_t) * (size_t)node->len);
+          for (int64_t i = 0; i < node->len; i++) idx[i] = i;
+          for (int64_t i = 1; i < node->len; i++) {
+            int64_t v = idx[i], k = i - 1;
+            while (k >= 0 &&
+                   mou_str_cmp(node->keys[idx[k]], node->keys[v]) > 0) {
+              idx[k + 1] = idx[k];
+              k--;
+            }
+            idx[k + 1] = v;
+          }
+        }
+        sb_puts(b, "{");
+        for (int64_t i = 0; i < node->len; i++) {
+          if (i) sb_puts(b, ",");
+          json_write_str(b, node->keys[idx[i]]);
+          sb_puts(b, ":");
+          json_write(b, node->vals[idx[i]], depth + 1);
+        }
+        sb_puts(b, "}");
+        if (idx) mou_scratch_free(idx, sizeof(int64_t) * (size_t)node->len);
+      }
+      break;
+    }
+    case MOU_TAG_STR: json_write_str(b, j.s); break;
+    case MOU_TAG_INT: {
+      char tmp[32];
+      snprintf(tmp, sizeof tmp, "%lld", (long long)j.i);
+      sb_puts(b, tmp);
+      break;
+    }
+    case MOU_TAG_FLOAT: {
+      if (isnan(j.f) || isinf(j.f)) { sb_puts(b, "null"); break; }
+      char tmp[64];
+      snprintf(tmp, sizeof tmp, "%.17g", j.f);
+      /* %.17g exposes binary noise (0.10000000000000001); prefer a
+         short %.*g that round-trips, penalizing exponent form so
+         80.0 prints as 80.0 (not 8e+01), like Python repr */
+      int best_score = 1000;
+      for (int prec = 1; prec <= 17; prec++) {
+        char cand[64];
+        snprintf(cand, sizeof cand, "%.*g", prec, j.f);
+        if (strtod(cand, NULL) != j.f) continue;
+        int score = (int)strlen(cand) +
+                    (strchr(cand, 'e') || strchr(cand, 'E') ? 10 : 0);
+        if (score < best_score) {
+          best_score = score;
+          snprintf(tmp, sizeof tmp, "%s", cand);
+        }
+      }
+      sb_puts(b, tmp);
+      if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E'))
+        sb_puts(b, ".0");
+      break;
+    }
+    case MOU_TAG_BOOL: sb_puts(b, j.i ? "true" : "false"); break;
+    default: sb_puts(b, "null"); break;
+  }
+}
+MouStr mou_json_stringify(MouJson j) {
+  StrBuf b = {NULL, 0, 0};
+  json_write(&b, j, 0);
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+MouJson mou_json_from_str(MouStr s) { return mou_box_str(s); }
+MouJson mou_json_from_int(int64_t v) { return mou_box_int(v); }
+MouJson mou_json_from_float(double v) { return mou_box_float(v); }
+MouJson mou_json_from_bool(int v) { return mou_box_bool(v); }
+MouJson mou_json_null(void) { return mou_box_unit(0); }
+static MouJson json_node_val(MouJsonNode *node) {
+  MouVal v;
+  memset(&v, 0, sizeof v);
+  v.tag = MOU_TAG_JSON;
+  v.ptr = node;
+  v.size = sizeof(MouJsonNode);
+  return v;
+}
+MouJson mou_json_object(void) {
+  MouJsonNode *node = mou_alloc(sizeof(MouJsonNode));
+  node->kind = 1;
+  return json_node_val(node);
+}
+MouJson mou_json_array(MouList xs) {
+  MouJsonNode *node = mou_alloc(sizeof(MouJsonNode));
+  node->kind = 2;
+  node->len = xs.len;
+  if (xs.len > 0) {
+    node->vals = mou_alloc(sizeof(MouVal) * (size_t)xs.len);
+    memcpy(node->vals, xs.items, sizeof(MouVal) * (size_t)xs.len);
+  }
+  return json_node_val(node);
+}
+/* returns a new object; the input tree is never mutated (value
+   semantics, like map.put). Duplicate key: last wins. */
+MouResult mou_json_put(MouJson j, MouStr key, MouJson v) {
+  if (j.tag != MOU_TAG_JSON || ((MouJsonNode *)j.ptr)->kind != 1)
+    return mou_err_result("E_JSON_002",
+                          "json.put: value is not an object");
+  MouJsonNode *old = (MouJsonNode *)j.ptr;
+  int64_t found = -1;
+  for (int64_t i = 0; i < old->len; i++)
+    if (mou_str_eq(old->keys[i], key)) found = i;
+  MouJsonNode *node = mou_alloc(sizeof(MouJsonNode));
+  node->kind = 1;
+  node->len = old->len + (found < 0 ? 1 : 0);
+  if (node->len > 0) {
+    node->keys = mou_alloc(sizeof(MouStr) * (size_t)node->len);
+    node->vals = mou_alloc(sizeof(MouVal) * (size_t)node->len);
+    if (old->len > 0) {
+      memcpy(node->keys, old->keys, sizeof(MouStr) * (size_t)old->len);
+      memcpy(node->vals, old->vals, sizeof(MouVal) * (size_t)old->len);
+    }
+  }
+  if (found >= 0) {
+    node->vals[found] = v;
+  } else {
+    node->keys[old->len] = key;
+    node->vals[old->len] = v;
+  }
+  return mou_result_ok(json_node_val(node));
+}
+
+/* ---------- time (generality round 2) ----------
+   UTC only, proleptic Gregorian calendar, epoch seconds. Tokens:
+   %Y (4-digit year, zero-padded; years outside 0000..9999 print
+   unpadded with sign as needed) %m %d %H %M %S (2-digit) %%.
+   Any other %x in a format is copied literally by format and is a
+   parse error. Civil <-> days uses the well-known era arithmetic
+   (Howard Hinnant's algorithms), exact for all Int64 epochs whose
+   year fits the format; no timezone database is consulted, so
+   results are deterministic across hosts. */
+static int64_t floor_div(int64_t a, int64_t b) {
+  int64_t q = a / b;
+  if ((a % b != 0) && ((a < 0) != (b < 0))) q--;
+  return q;
+}
+typedef struct { int64_t year; int mon, day, hour, min, sec; } Civil;
+static Civil civil_from_epoch(int64_t epoch) {
+  int64_t days = floor_div(epoch, 86400);
+  int64_t secs = epoch - days * 86400;
+  Civil c;
+  c.hour = (int)(secs / 3600);
+  c.min = (int)((secs % 3600) / 60);
+  c.sec = (int)(secs % 60);
+  int64_t z = days + 719468;
+  int64_t era = floor_div(z, 146097);
+  int64_t doe = z - era * 146097;
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int64_t y = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  int64_t mp = (5 * doy + 2) / 153;
+  c.day = (int)(doy - (153 * mp + 2) / 5 + 1);
+  c.mon = (int)(mp < 10 ? mp + 3 : mp - 9);
+  c.year = y + (c.mon <= 2 ? 1 : 0);
+  return c;
+}
+static int is_leap(int64_t y) {
+  return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+static int days_in_month(int64_t y, int m) {
+  static const int dm[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  if (m == 2 && is_leap(y)) return 29;
+  return dm[m - 1];
+}
+static int64_t epoch_from_civil(Civil c) {
+  int64_t y = c.year - (c.mon <= 2 ? 1 : 0);
+  int64_t era = floor_div(y, 400);
+  int64_t yoe = y - era * 400;
+  int64_t mp = c.mon > 2 ? c.mon - 3 : c.mon + 9;
+  int64_t doy = (153 * mp + 2) / 5 + c.day - 1;
+  int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  int64_t days = era * 146097 + doe - 719468;
+  return days * 86400 + c.hour * 3600 + c.min * 60 + c.sec;
+}
+MouStr mou_time_format(int64_t epoch, MouStr fmt) {
+  Civil c = civil_from_epoch(epoch);
+  StrBuf b = {NULL, 0, 0};
+  for (int64_t i = 0; i < fmt.len; i++) {
+    if (fmt.data[i] == '%' && i + 1 < fmt.len) {
+      char t = fmt.data[++i];
+      char tmp[40];
+      int known = 1;
+      switch (t) {
+        case 'Y':
+          if (c.year >= 0 && c.year <= 9999)
+            snprintf(tmp, sizeof tmp, "%04lld", (long long)c.year);
+          else
+            snprintf(tmp, sizeof tmp, "%lld", (long long)c.year);
+          break;
+        case 'm': snprintf(tmp, sizeof tmp, "%02d", c.mon); break;
+        case 'd': snprintf(tmp, sizeof tmp, "%02d", c.day); break;
+        case 'H': snprintf(tmp, sizeof tmp, "%02d", c.hour); break;
+        case 'M': snprintf(tmp, sizeof tmp, "%02d", c.min); break;
+        case 'S': snprintf(tmp, sizeof tmp, "%02d", c.sec); break;
+        case '%': snprintf(tmp, sizeof tmp, "%%"); break;
+        default: known = 0; break;
+      }
+      if (known) { sb_puts(&b, tmp); continue; }
+      sb_put(&b, fmt.data + i - 1, 2);
+      continue;
+    }
+    sb_put(&b, fmt.data + i, 1);
+  }
+  MouStr r = {b.buf ? b.buf : "", (int64_t)b.len};
+  return r;
+}
+static MouResult time_err(const char *msg) {
+  return mou_err_result("E_TIME_001", msg);
+}
+MouResult mou_time_parse(MouStr s, MouStr fmt) {
+  Civil c = {1970, 1, 1, 0, 0, 0};
+  int64_t si = 0;
+  for (int64_t i = 0; i < fmt.len; i++) {
+    if (fmt.data[i] == '%' && i + 1 < fmt.len) {
+      char t = fmt.data[++i];
+      if (t == '%') {
+        if (si >= s.len || s.data[si] != '%')
+          return time_err("time.parse: expected '%'");
+        si++;
+        continue;
+      }
+      int width = t == 'Y' ? 4 : 2;
+      if (t != 'Y' && t != 'm' && t != 'd' && t != 'H' && t != 'M' &&
+          t != 'S')
+        return time_err("time.parse: unknown format token");
+      if (si + width > s.len)
+        return time_err("time.parse: input too short for format");
+      int64_t v = 0;
+      for (int k = 0; k < width; k++) {
+        unsigned char ch = (unsigned char)s.data[si + k];
+        if (ch < '0' || ch > '9')
+          return time_err("time.parse: expected digits");
+        v = v * 10 + (ch - '0');
+      }
+      si += width;
+      switch (t) {
+        case 'Y': c.year = v; break;
+        case 'm': c.mon = (int)v; break;
+        case 'd': c.day = (int)v; break;
+        case 'H': c.hour = (int)v; break;
+        case 'M': c.min = (int)v; break;
+        case 'S': c.sec = (int)v; break;
+      }
+      continue;
+    }
+    if (si >= s.len || s.data[si] != fmt.data[i])
+      return time_err("time.parse: literal mismatch");
+    si++;
+  }
+  if (si != s.len) return time_err("time.parse: trailing characters");
+  if (c.mon < 1 || c.mon > 12)
+    return time_err("time.parse: month out of range");
+  if (c.day < 1 || c.day > days_in_month(c.year, c.mon))
+    return time_err("time.parse: day out of range");
+  if (c.hour > 23 || c.min > 59 || c.sec > 59)
+    return time_err("time.parse: time of day out of range");
+  return mou_result_ok(mou_box_int(epoch_from_civil(c)));
+}
+
+/* ---------- regex subset (generality round 2) ----------
+   Thompson NFA simulation, no backtracking: for a fixed pattern the
+   scan is O(input_bytes * states), so there is no ReDoS class of
+   pattern (no exponential or quadratic blowup from nested
+   quantifiers). Matches are leftmost-longest (POSIX-like), not
+   Python's leftmost-first; greedy/lazy suffixes are accepted and
+   ignored because longest already wins. Byte-oriented: '.' is any
+   byte except '\n', classes are byte sets, \d\w\s are ASCII
+   ([0-9], [A-Za-z0-9_], [ \t\r\n\f\v]). Supported: literals, '.',
+   classes [a-z] [^...] with escapes inside, \d\w\s\D\W\S, \n\t\r,
+   escaped punctuation as literal, ^ $ (start/end of text; $ also
+   before a final newline, like Python), \b \B, groups (...),
+   non-capturing (?:...), alternation |, quantifiers * + ? {m}
+   {m,} {m,n} with m,n <= 1000. Not supported (Err E_RE_001 or
+   literal where Python also treats it so): backreferences,
+   lookaround, named groups, flags, capture extraction (find_all
+   returns whole matches). Compiled size is capped at 8192 states;
+   a pattern that expands past it is E_RE_001, never a hang. The
+   cpu budget checkpoint fires during long scans. */
+#define RE_MAX_STATES 8192
+#define RE_MAX_REPEAT 1000
+enum { RE_CHAR, RE_SPLIT, RE_ASSERT, RE_MATCH };
+enum { RE_A_BOL, RE_A_EOL, RE_A_WB, RE_A_NWB };
+typedef struct {
+  int kind;
+  int out, out2;        /* SPLIT: both; CHAR/ASSERT: out */
+  int assert_kind;
+  unsigned char set[32]; /* CHAR: byte bitmap */
+} ReState;
+typedef struct {
+  ReState *st;
+  int n, cap;
+  int start;
+} ReProg;
+enum { RA_CHAR, RA_ASSERT, RA_CAT, RA_ALT, RA_STAR, RA_PLUS, RA_QUEST,
+       RA_REPEAT, RA_EMPTY };
+typedef struct ReAst {
+  int kind;
+  int assert_kind;
+  int rep_min, rep_max; /* REPEAT: max -1 = unbounded */
+  unsigned char set[32];
+  struct ReAst *l, *r;
+} ReAst;
+typedef struct {
+  MouStr pat;
+  int64_t pos;
+  const char *err;
+} ReParser;
+static void re_set_bit(unsigned char *set, int c) {
+  set[(c & 255) >> 3] |= (unsigned char)(1u << (c & 7));
+}
+static int re_get_bit(const unsigned char *set, int c) {
+  return (set[(c & 255) >> 3] >> (c & 7)) & 1;
+}
+static void re_set_range(unsigned char *set, int lo, int hi) {
+  for (int c = lo; c <= hi; c++) re_set_bit(set, c);
+}
+static void re_set_class(unsigned char *set, int cls) {
+  /* cls: d w s D W S */
+  unsigned char base[32];
+  memset(base, 0, sizeof base);
+  if (cls == 'd' || cls == 'D') re_set_range(base, '0', '9');
+  if (cls == 'w' || cls == 'W') {
+    re_set_range(base, '0', '9');
+    re_set_range(base, 'a', 'z');
+    re_set_range(base, 'A', 'Z');
+    re_set_bit(base, '_');
+  }
+  if (cls == 's' || cls == 'S') {
+    const char *ws = " \t\r\n\f\v";
+    for (int i = 0; ws[i]; i++) re_set_bit(base, (unsigned char)ws[i]);
+  }
+  int neg = cls == 'D' || cls == 'W' || cls == 'S';
+  for (int i = 0; i < 32; i++)
+    set[i] |= neg ? (unsigned char)~base[i] : base[i];
+}
+static ReAst *re_ast_new(ReParser *p, int kind) {
+  (void)p;
+  ReAst *a = mou_alloc(sizeof(ReAst));
+  a->kind = kind;
+  a->rep_max = -1;
+  return a;
+}
+static int re_peek(ReParser *p) {
+  return p->pos < p->pat.len ? (unsigned char)p->pat.data[p->pos] : -1;
+}
+/* parse a class body after '['; fills set. Returns 0 on error. */
+static int re_parse_class(ReParser *p, unsigned char *set) {
+  int negate = 0;
+  if (re_peek(p) == '^') { negate = 1; p->pos++; }
+  int first = 1;
+  int prev = -1; /* pending literal byte that may start a range */
+  for (;;) {
+    int c = re_peek(p);
+    if (c < 0) { p->err = "unterminated character class"; return 0; }
+    if (c == ']' && !first) { p->pos++; break; }
+    first = 0;
+    p->pos++;
+    if (c == '\\') {
+      int e = re_peek(p);
+      if (e < 0) { p->err = "trailing backslash in class"; return 0; }
+      p->pos++;
+      if (e == 'd' || e == 'w' || e == 's' || e == 'D' || e == 'W' ||
+          e == 'S') {
+        if (prev >= 0) { re_set_bit(set, prev); prev = -1; }
+        re_set_class(set, e);
+        continue;
+      }
+      if (e == 'n') c = '\n';
+      else if (e == 't') c = '\t';
+      else if (e == 'r') c = '\r';
+      else c = e;
+    }
+    if (c == '-' && prev >= 0) {
+      int hi = re_peek(p);
+      if (hi == ']' || hi < 0) {
+        re_set_bit(set, prev);
+        re_set_bit(set, '-');
+        prev = -1;
+        continue;
+      }
+      p->pos++;
+      if (hi == '\\') {
+        int e = re_peek(p);
+        if (e < 0) { p->err = "trailing backslash in class"; return 0; }
+        p->pos++;
+        if (e == 'n') hi = '\n';
+        else if (e == 't') hi = '\t';
+        else if (e == 'r') hi = '\r';
+        else hi = e;
+      }
+      if (hi < prev) { p->err = "bad character range"; return 0; }
+      re_set_range(set, prev, hi);
+      prev = -1;
+      continue;
+    }
+    if (prev >= 0) re_set_bit(set, prev);
+    prev = c;
+  }
+  if (prev >= 0) re_set_bit(set, prev);
+  if (negate)
+    for (int i = 0; i < 32; i++) set[i] = (unsigned char)~set[i];
+  return 1;
+}
+static ReAst *re_parse_alt(ReParser *p);
+static ReAst *re_parse_atom(ReParser *p) {
+  int c = re_peek(p);
+  if (c < 0) { p->err = "unexpected end of pattern"; return NULL; }
+  if (c == '(') {
+    p->pos++;
+    if (re_peek(p) == '?') {
+      p->pos++;
+      if (re_peek(p) != ':') {
+        p->err = "only (?:...) group extension is supported";
+        return NULL;
+      }
+      p->pos++;
+    }
+    ReAst *inner = re_parse_alt(p);
+    if (!inner) return NULL;
+    if (re_peek(p) != ')') { p->err = "missing closing )"; return NULL; }
+    p->pos++;
+    return inner;
+  }
+  if (c == '[') {
+    p->pos++;
+    ReAst *a = re_ast_new(p, RA_CHAR);
+    if (!re_parse_class(p, a->set)) return NULL;
+    return a;
+  }
+  if (c == '.' ) {
+    p->pos++;
+    ReAst *a = re_ast_new(p, RA_CHAR);
+    memset(a->set, 0xff, 32);
+    a->set['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
+    return a;
+  }
+  if (c == '^' || c == '$') {
+    p->pos++;
+    ReAst *a = re_ast_new(p, RA_ASSERT);
+    a->assert_kind = c == '^' ? RE_A_BOL : RE_A_EOL;
+    return a;
+  }
+  if (c == '\\') {
+    p->pos++;
+    int e = re_peek(p);
+    if (e < 0) { p->err = "trailing backslash"; return NULL; }
+    p->pos++;
+    if (e == 'd' || e == 'w' || e == 's' || e == 'D' || e == 'W' ||
+        e == 'S') {
+      ReAst *a = re_ast_new(p, RA_CHAR);
+      re_set_class(a->set, e);
+      return a;
+    }
+    if (e == 'b' || e == 'B') {
+      ReAst *a = re_ast_new(p, RA_ASSERT);
+      a->assert_kind = e == 'b' ? RE_A_WB : RE_A_NWB;
+      return a;
+    }
+    if (e >= '1' && e <= '9') {
+      p->err = "backreferences are not supported";
+      return NULL;
+    }
+    ReAst *a = re_ast_new(p, RA_CHAR);
+    int lit = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
+    re_set_bit(a->set, lit);
+    return a;
+  }
+  if (c == '*' || c == '+' || c == '?') {
+    p->err = "nothing to repeat";
+    return NULL;
+  }
+  p->pos++;
+  ReAst *a = re_ast_new(p, RA_CHAR);
+  re_set_bit(a->set, c);
+  return a;
+}
+/* try {m} {m,} {m,n} at pos; on success consume and return 1,
+   on non-repeat syntax return 0 consuming nothing, error -1 */
+static int re_parse_brace(ReParser *p, int *mn, int *mx) {
+  int64_t save = p->pos;
+  p->pos++; /* { */
+  int64_t v = 0;
+  int digits = 0;
+  while (re_peek(p) >= '0' && re_peek(p) <= '9') {
+    v = v * 10 + (re_peek(p) - '0');
+    if (v > RE_MAX_REPEAT) { p->err = "repeat count too large"; return -1; }
+    p->pos++;
+    digits++;
+  }
+  if (!digits) { p->pos = save; return 0; }
+  *mn = (int)v;
+  if (re_peek(p) == '}') { p->pos++; *mx = *mn; return 1; }
+  if (re_peek(p) != ',') { p->pos = save; return 0; }
+  p->pos++;
+  if (re_peek(p) == '}') { p->pos++; *mx = -1; return 1; }
+  v = 0;
+  digits = 0;
+  while (re_peek(p) >= '0' && re_peek(p) <= '9') {
+    v = v * 10 + (re_peek(p) - '0');
+    if (v > RE_MAX_REPEAT) { p->err = "repeat count too large"; return -1; }
+    p->pos++;
+    digits++;
+  }
+  if (!digits || re_peek(p) != '}') { p->pos = save; return 0; }
+  p->pos++;
+  *mx = (int)v;
+  if (*mx < *mn) { p->err = "repeat min greater than max"; return -1; }
+  return 1;
+}
+static ReAst *re_parse_repeat(ReParser *p) {
+  ReAst *atom = re_parse_atom(p);
+  if (!atom) return NULL;
+  int c = re_peek(p);
+  int kind = -1, mn = 0, mx = -1;
+  if (c == '*') { kind = RA_STAR; p->pos++; }
+  else if (c == '+') { kind = RA_PLUS; p->pos++; }
+  else if (c == '?') { kind = RA_QUEST; p->pos++; }
+  else if (c == '{') {
+    int r = re_parse_brace(p, &mn, &mx);
+    if (r < 0) return NULL;
+    if (r > 0) kind = RA_REPEAT;
+  }
+  if (kind < 0) return atom;
+  if (re_peek(p) == '?') p->pos++; /* lazy suffix: longest wins anyway */
+  ReAst *a = re_ast_new(p, kind);
+  a->l = atom;
+  a->rep_min = mn;
+  a->rep_max = mx;
+  return a;
+}
+static ReAst *re_parse_concat(ReParser *p) {
+  ReAst *acc = NULL;
+  for (;;) {
+    int c = re_peek(p);
+    if (c < 0 || c == '|' || c == ')') break;
+    ReAst *piece = re_parse_repeat(p);
+    if (!piece) return NULL;
+    if (!acc) {
+      acc = piece;
+    } else {
+      ReAst *cat = re_ast_new(p, RA_CAT);
+      cat->l = acc;
+      cat->r = piece;
+      acc = cat;
+    }
+  }
+  if (!acc) acc = re_ast_new(p, RA_EMPTY);
+  return acc;
+}
+static ReAst *re_parse_alt(ReParser *p) {
+  ReAst *left = re_parse_concat(p);
+  if (!left) return NULL;
+  while (re_peek(p) == '|') {
+    p->pos++;
+    ReAst *right = re_parse_concat(p);
+    if (!right) return NULL;
+    ReAst *alt = re_ast_new(p, RA_ALT);
+    alt->l = left;
+    alt->r = right;
+    left = alt;
+  }
+  return left;
+}
+static int re_emit(ReProg *prog, int kind) {
+  if (prog->n >= RE_MAX_STATES) return -1;
+  if (prog->n == prog->cap) {
+    int ncap = prog->cap ? prog->cap * 2 : 64;
+    ReState *ns = mou_alloc(sizeof(ReState) * (size_t)ncap);
+    if (prog->n) memcpy(ns, prog->st, sizeof(ReState) * (size_t)prog->n);
+    if (prog->st)
+      mou_scratch_free(prog->st, sizeof(ReState) * (size_t)prog->cap);
+    prog->st = ns;
+    prog->cap = ncap;
+  }
+  int id = prog->n++;
+  memset(&prog->st[id], 0, sizeof(ReState));
+  prog->st[id].kind = kind;
+  prog->st[id].out = prog->st[id].out2 = -1;
+  return id;
+}
+/* compile ast with continuation `next`; returns start state or -1 */
+static int re_compile(ReProg *prog, ReAst *a, int next) {
+  switch (a->kind) {
+    case RA_EMPTY: return next;
+    case RA_CHAR: {
+      int id = re_emit(prog, RE_CHAR);
+      if (id < 0) return -1;
+      memcpy(prog->st[id].set, a->set, 32);
+      prog->st[id].out = next;
+      return id;
+    }
+    case RA_ASSERT: {
+      int id = re_emit(prog, RE_ASSERT);
+      if (id < 0) return -1;
+      prog->st[id].assert_kind = a->assert_kind;
+      prog->st[id].out = next;
+      return id;
+    }
+    case RA_CAT: {
+      int r = re_compile(prog, a->r, next);
+      if (r < 0) return -1;
+      return re_compile(prog, a->l, r);
+    }
+    case RA_ALT: {
+      int l = re_compile(prog, a->l, next);
+      if (l < 0) return -1;
+      int r = re_compile(prog, a->r, next);
+      if (r < 0) return -1;
+      int id = re_emit(prog, RE_SPLIT);
+      if (id < 0) return -1;
+      prog->st[id].out = l;
+      prog->st[id].out2 = r;
+      return id;
+    }
+    case RA_STAR: {
+      int id = re_emit(prog, RE_SPLIT);
+      if (id < 0) return -1;
+      int body = re_compile(prog, a->l, id);
+      if (body < 0) return -1;
+      prog->st[id].out = body;
+      prog->st[id].out2 = next;
+      return id;
+    }
+    case RA_PLUS: {
+      int id = re_emit(prog, RE_SPLIT);
+      if (id < 0) return -1;
+      int body = re_compile(prog, a->l, id);
+      if (body < 0) return -1;
+      prog->st[id].out = body;
+      prog->st[id].out2 = next;
+      return body;
+    }
+    case RA_QUEST: {
+      int body = re_compile(prog, a->l, next);
+      if (body < 0) return -1;
+      int id = re_emit(prog, RE_SPLIT);
+      if (id < 0) return -1;
+      prog->st[id].out = body;
+      prog->st[id].out2 = next;
+      return id;
+    }
+    case RA_REPEAT: {
+      /* expand: min copies, then (max-min) optional copies or a star */
+      int cur = next;
+      if (a->rep_max < 0) {
+        int id = re_emit(prog, RE_SPLIT);
+        if (id < 0) return -1;
+        int body = re_compile(prog, a->l, id);
+        if (body < 0) return -1;
+        prog->st[id].out = body;
+        prog->st[id].out2 = next;
+        cur = id;
+      } else {
+        for (int i = 0; i < a->rep_max - a->rep_min; i++) {
+          int body = re_compile(prog, a->l, cur);
+          if (body < 0) return -1;
+          int id = re_emit(prog, RE_SPLIT);
+          if (id < 0) return -1;
+          prog->st[id].out = body;
+          prog->st[id].out2 = cur;
+          cur = id;
+        }
+      }
+      for (int i = 0; i < a->rep_min; i++) {
+        cur = re_compile(prog, a->l, cur);
+        if (cur < 0) return -1;
+      }
+      return cur;
+    }
+  }
+  return -1;
+}
+static MouResult re_build(MouStr pattern, ReProg *prog) {
+  ReParser p = {pattern, 0, NULL};
+  ReAst *ast = re_parse_alt(&p);
+  if (!ast || p.pos != pattern.len) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "re: invalid pattern at byte %lld: %s",
+             (long long)p.pos,
+             p.err ? p.err : "unexpected trailing characters");
+    return mou_err_result("E_RE_001", msg);
+  }
+  prog->st = NULL;
+  prog->n = prog->cap = 0;
+  int match = re_emit(prog, RE_MATCH);
+  int start = match < 0 ? -1 : re_compile(prog, ast, match);
+  if (start < 0)
+    return mou_err_result("E_RE_001",
+                          "re: pattern expands past 8192 NFA states");
+  prog->start = start;
+  return mou_result_ok(mou_box_unit(0));
+}
+static int re_is_word(int c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+static int re_assert_ok(int kind, MouStr text, int64_t pos) {
+  switch (kind) {
+    case RE_A_BOL: return pos == 0;
+    case RE_A_EOL:
+      return pos == text.len ||
+             (pos == text.len - 1 && text.data[pos] == '\n');
+    case RE_A_WB: case RE_A_NWB: {
+      int before = pos > 0 && re_is_word((unsigned char)text.data[pos - 1]);
+      int after = pos < text.len &&
+                  re_is_word((unsigned char)text.data[pos]);
+      return kind == RE_A_WB ? before != after : before == after;
+    }
+  }
+  return 0;
+}
+/* Epsilon closure with earliest-start tags. Seeds are (state,start)
+   pairs; a min-heap by start (Dijkstra over zero-weight epsilon
+   edges, which preserve the tag) finalizes each state once with
+   its earliest start, so closure work is O(states log states) per
+   input position regardless of pattern shape. Workspace arrays are
+   allocated once by re_search (mem budget counts cumulative
+   allocation, so per-position allocation would be a leak). */
+typedef struct {
+  int *heap_state, *heap_start, *done_stamp;
+  int done_gen;
+} ReWork;
+static void re_closure(ReProg *prog, int *starts, ReWork *w,
+                       const int *seed_state, const int *seed_start,
+                       int nseeds, MouStr text, int64_t pos) {
+  int hn = 0;
+  if (++w->done_gen == INT_MAX) {
+    memset(w->done_stamp, 0, sizeof(int) * (size_t)prog->n);
+    w->done_gen = 1;
+  }
+  for (int i = 0; i < nseeds; i++) {
+    int id = seed_state[i], st = seed_start[i];
+    if (starts[id] >= 0 && starts[id] <= st) continue;
+    starts[id] = st;
+    int at = hn++;
+    w->heap_state[at] = id;
+    w->heap_start[at] = st;
+    while (at > 0) {
+      int parent = (at - 1) / 2;
+      if (w->heap_start[parent] <= w->heap_start[at]) break;
+      int ts = w->heap_state[parent]; w->heap_state[parent] = w->heap_state[at]; w->heap_state[at] = ts;
+      int tv = w->heap_start[parent]; w->heap_start[parent] = w->heap_start[at]; w->heap_start[at] = tv;
+      at = parent;
+    }
+  }
+  while (hn > 0) {
+    int s = w->heap_state[0], start = w->heap_start[0];
+    hn--;
+    if (hn > 0) {
+      w->heap_state[0] = w->heap_state[hn];
+      w->heap_start[0] = w->heap_start[hn];
+      int at = 0;
+      for (;;) {
+        int l = at * 2 + 1, r = l + 1, m = at;
+        if (l < hn && w->heap_start[l] < w->heap_start[m]) m = l;
+        if (r < hn && w->heap_start[r] < w->heap_start[m]) m = r;
+        if (m == at) break;
+        int ts = w->heap_state[m]; w->heap_state[m] = w->heap_state[at]; w->heap_state[at] = ts;
+        int tv = w->heap_start[m]; w->heap_start[m] = w->heap_start[at]; w->heap_start[at] = tv;
+        at = m;
+      }
+    }
+    if (w->done_stamp[s] == w->done_gen) continue;
+    if (starts[s] < start) continue; /* stale heap entry */
+    w->done_stamp[s] = w->done_gen;
+    ReState *st = &prog->st[s];
+    int succ[2] = {-1, -1};
+    if (st->kind == RE_SPLIT) {
+      succ[0] = st->out;
+      succ[1] = st->out2;
+    } else if (st->kind == RE_ASSERT &&
+               re_assert_ok(st->assert_kind, text, pos)) {
+      succ[0] = st->out;
+    }
+    for (int k = 0; k < 2; k++) {
+      int t = succ[k];
+      if (t < 0 || w->done_stamp[t] == w->done_gen) continue;
+      if (starts[t] >= 0 && starts[t] <= start) continue;
+      starts[t] = start;
+      int at = hn++;
+      w->heap_state[at] = t;
+      w->heap_start[at] = start;
+      while (at > 0) {
+        int parent = (at - 1) / 2;
+        if (w->heap_start[parent] <= w->heap_start[at]) break;
+        int ts = w->heap_state[parent]; w->heap_state[parent] = w->heap_state[at]; w->heap_state[at] = ts;
+        int tv = w->heap_start[parent]; w->heap_start[parent] = w->heap_start[at]; w->heap_start[at] = tv;
+        at = parent;
+      }
+    }
+  }
+}
+/* leftmost-longest search at or after `from`. New start threads are
+   injected at each position until the first match is seen; after
+   that only earlier-or-equal starts can win, and existing threads
+   run to exhaustion to find the longest end for the leftmost
+   start. Returns 1 and sets mstart/mend on match. */
+static int re_search(ReProg *prog, MouStr text, int64_t from,
+                     int64_t *mstart, int64_t *mend) {
+  int n = prog->n;
+  int *cur = mou_alloc(sizeof(int) * (size_t)n);
+  int *nxt = mou_alloc(sizeof(int) * (size_t)n);
+  int *seed_state = mou_alloc(sizeof(int) * (size_t)(n + 1));
+  int *seed_start = mou_alloc(sizeof(int) * (size_t)(n + 1));
+  ReWork w;
+  w.heap_state = mou_alloc(sizeof(int) * (size_t)(3 * n + 16));
+  w.heap_start = mou_alloc(sizeof(int) * (size_t)(3 * n + 16));
+  w.done_stamp = mou_alloc(sizeof(int) * (size_t)n);
+  w.done_gen = 0;
+  for (int i = 0; i < n; i++) cur[i] = -1;
+  int64_t best_start = -1, best_end = -1;
+  int nseeds = 0;
+  seed_state[nseeds] = prog->start;
+  seed_start[nseeds] = (int)from;
+  nseeds++;
+  re_closure(prog, cur, &w, seed_state, seed_start, nseeds, text, from);
+  for (int64_t pos = from; pos <= text.len; pos++) {
+    if ((pos & 4095) == 0) mou_budget_checkpoint();
+    for (int i = 0; i < n; i++) {
+      if (cur[i] >= 0 && prog->st[i].kind == RE_MATCH) {
+        if (best_start < 0 || cur[i] < best_start) {
+          best_start = cur[i];
+          best_end = pos;
+        } else if (cur[i] == best_start && pos > best_end) {
+          best_end = pos;
+        }
+      }
+    }
+    if (pos == text.len) break;
+    for (int i = 0; i < n; i++) nxt[i] = -1;
+    nseeds = 0;
+    unsigned char c = (unsigned char)text.data[pos];
+    for (int i = 0; i < n; i++) {
+      if (cur[i] >= 0 && prog->st[i].kind == RE_CHAR &&
+          re_get_bit(prog->st[i].set, c)) {
+        seed_state[nseeds] = prog->st[i].out;
+        seed_start[nseeds] = cur[i];
+        nseeds++;
+      }
+    }
+    if (best_start < 0) {
+      seed_state[nseeds] = prog->start;
+      seed_start[nseeds] = (int)(pos + 1);
+      nseeds++;
+    }
+    if (nseeds == 0) break;
+    re_closure(prog, nxt, &w, seed_state, seed_start, nseeds, text,
+               pos + 1);
+    int *tmp = cur; cur = nxt; nxt = tmp;
+  }
+  mou_scratch_free(cur, sizeof(int) * (size_t)n);
+  mou_scratch_free(nxt, sizeof(int) * (size_t)n);
+  mou_scratch_free(seed_state, sizeof(int) * (size_t)(n + 1));
+  mou_scratch_free(seed_start, sizeof(int) * (size_t)(n + 1));
+  mou_scratch_free(w.heap_state, sizeof(int) * (size_t)(3 * n + 16));
+  mou_scratch_free(w.heap_start, sizeof(int) * (size_t)(3 * n + 16));
+  mou_scratch_free(w.done_stamp, sizeof(int) * (size_t)n);
+  if (best_start < 0) return 0;
+  *mstart = best_start;
+  *mend = best_end;
+  return 1;
+}
+MouResult mou_re_find_all(MouStr text, MouStr pattern) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  MouList out = mou_list_new();
+  int64_t pos = 0;
+  while (pos <= text.len) {
+    int64_t ms, me;
+    if (!re_search(&prog, text, pos, &ms, &me)) break;
+    out = mou_list_push(out,
+                        mou_box_str(mou_str_slice(text, ms, me)));
+    pos = me > ms ? me : me + 1;
+    if (me == text.len && me == ms) break;
+  }
+  return mou_result_ok(mou_box_list(out));
+}
+MouResult mou_re_is_match(MouStr text, MouStr pattern) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  int64_t ms, me;
+  int found = re_search(&prog, text, 0, &ms, &me);
+  return mou_result_ok(mou_box_bool(found));
+}
+MouResult mou_re_replace(MouStr text, MouStr pattern, MouStr repl) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  StrBuf b = {NULL, 0, 0};
+  int64_t pos = 0;
+  while (pos <= text.len) {
+    int64_t ms, me;
+    if (!re_search(&prog, text, pos, &ms, &me)) break;
+    sb_put(&b, text.data + pos, (size_t)(ms - pos));
+    sb_put(&b, repl.data, (size_t)repl.len);
+    if (me == ms) {
+      if (me < text.len) sb_put(&b, text.data + me, 1);
+      pos = me + 1;
+      if (me == text.len) break;
+    } else {
+      pos = me;
+    }
+  }
+  if (pos < text.len) sb_put(&b, text.data + pos, (size_t)(text.len - pos));
+  MouStr out = {b.buf ? b.buf : "", (int64_t)b.len};
+  return mou_result_ok(mou_box_str(out));
+}
+
 /* ---------- entry ---------- */
 int mou_main_result(MouResult r) {
   if (r.ok) return 0;
@@ -2689,6 +3826,129 @@ void mou_asm_json_as_float(MouVal *out, MouVal *j) {
 void mou_asm_json_as_bool(MouVal *out, MouVal *j) {
   MouJson v = *j;
   *out = mou_box_result(mou_json_as_bool(v));
+}
+
+/* generality round 2 asm adapters */
+void mou_asm_str_replace(MouVal *out, MouVal *s, MouVal *from, MouVal *to) {
+  MouStr x = s->s, f = from->s, t = to->s;
+  *out = mou_box_str(mou_str_replace(x, f, t));
+}
+void mou_asm_str_lower(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_str_lower(x));
+}
+void mou_asm_str_upper(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_str_upper(x));
+}
+void mou_asm_str_starts_with(MouVal *out, MouVal *s, MouVal *p) {
+  MouStr x = s->s, y = p->s;
+  *out = mou_box_bool(mou_str_starts_with(x, y));
+}
+void mou_asm_str_ends_with(MouVal *out, MouVal *s, MouVal *p) {
+  MouStr x = s->s, y = p->s;
+  *out = mou_box_bool(mou_str_ends_with(x, y));
+}
+void mou_asm_str_split_whitespace(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_list(mou_str_split_whitespace(x));
+}
+void mou_asm_list_slice(MouVal *out, MouVal *xs, MouVal *a, MouVal *b) {
+  MouList list = *(MouList *)xs->ptr;
+  int64_t lo = a->i, hi = b->i;
+  *out = mou_box_list(mou_list_slice(list, lo, hi));
+}
+void mou_asm_list_reverse(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_box_list(mou_list_reverse(list));
+}
+void mou_asm_list_remove(MouVal *out, MouVal *xs, MouVal *idx) {
+  MouList list = *(MouList *)xs->ptr;
+  int64_t i = idx->i;
+  *out = mou_box_list(mou_list_remove(list, i));
+}
+void mou_asm_list_contains(MouVal *out, MouVal *xs, MouVal *v) {
+  MouList list = *(MouList *)xs->ptr;
+  MouVal x = *v;
+  *out = mou_box_bool(mou_list_contains(list, x));
+}
+void mou_asm_list_index_of(MouVal *out, MouVal *xs, MouVal *v) {
+  MouList list = *(MouList *)xs->ptr;
+  MouVal x = *v;
+  *out = mou_box_int(mou_list_index_of(list, x));
+}
+void mou_asm_result_error(MouVal *out, MouVal *r) {
+  MouResult v = *(MouResult *)r->ptr;
+  *out = mou_box_option(mou_result_error(v));
+}
+void mou_asm_option_is_some(MouVal *out, MouVal *o) {
+  MouOption v = *(MouOption *)o->ptr;
+  *out = mou_box_bool(mou_option_is_some(v));
+}
+void mou_asm_option_is_none(MouVal *out, MouVal *o) {
+  MouOption v = *(MouOption *)o->ptr;
+  *out = mou_box_bool(mou_option_is_none(v));
+}
+void mou_asm_json_type_of(MouVal *out, MouVal *j) {
+  MouJson v = *j;
+  *out = mou_box_str(mou_json_type_of(v));
+}
+void mou_asm_json_is_null(MouVal *out, MouVal *j) {
+  MouJson v = *j;
+  *out = mou_box_bool(mou_json_is_null(v));
+}
+void mou_asm_json_stringify(MouVal *out, MouVal *j) {
+  MouJson v = *j;
+  *out = mou_box_str(mou_json_stringify(v));
+}
+void mou_asm_json_from_str(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_json_from_str(x);
+}
+void mou_asm_json_from_int(MouVal *out, MouVal *v) {
+  int64_t x = v->i;
+  *out = mou_json_from_int(x);
+}
+void mou_asm_json_from_float(MouVal *out, MouVal *v) {
+  double x = v->f;
+  *out = mou_json_from_float(x);
+}
+void mou_asm_json_from_bool(MouVal *out, MouVal *v) {
+  int64_t x = v->i;
+  *out = mou_json_from_bool((int)x);
+}
+void mou_asm_json_null(MouVal *out) { *out = mou_json_null(); }
+void mou_asm_json_object(MouVal *out) { *out = mou_json_object(); }
+void mou_asm_json_array(MouVal *out, MouVal *xs) {
+  MouList list = *(MouList *)xs->ptr;
+  *out = mou_json_array(list);
+}
+void mou_asm_json_put(MouVal *out, MouVal *j, MouVal *key, MouVal *v) {
+  MouJson x = *j, y = *v;
+  MouStr k = key->s;
+  *out = mou_box_result(mou_json_put(x, k, y));
+}
+void mou_asm_time_format(MouVal *out, MouVal *epoch, MouVal *fmt) {
+  int64_t e = epoch->i;
+  MouStr f = fmt->s;
+  *out = mou_box_str(mou_time_format(e, f));
+}
+void mou_asm_time_parse(MouVal *out, MouVal *s, MouVal *fmt) {
+  MouStr x = s->s, f = fmt->s;
+  *out = mou_box_result(mou_time_parse(x, f));
+}
+void mou_asm_re_find_all(MouVal *out, MouVal *text, MouVal *pat) {
+  MouStr x = text->s, p = pat->s;
+  *out = mou_box_result(mou_re_find_all(x, p));
+}
+void mou_asm_re_is_match(MouVal *out, MouVal *text, MouVal *pat) {
+  MouStr x = text->s, p = pat->s;
+  *out = mou_box_result(mou_re_is_match(x, p));
+}
+void mou_asm_re_replace(MouVal *out, MouVal *text, MouVal *pat,
+                        MouVal *repl) {
+  MouStr x = text->s, p = pat->s, r = repl->s;
+  *out = mou_box_result(mou_re_replace(x, p, r));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

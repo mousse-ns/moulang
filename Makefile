@@ -38,6 +38,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/ok_contract_struct.mou tests/err_cap_scope.mou \
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
+         tests/m11_stdlib.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -70,7 +71,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	check_err tests/err_import_escape.mou E_IMPORT_003; \
 	check_err tests/err_import_dup.mou E_SEMA_008; \
 	check_err tests/err_import_program.mou E_IMPORT_004; \
-	if ./mouc tests/err_undefined.mou 2>&1 >/dev/null | grep -q '"candidates":\["price"\]'; then echo "PASS candidates err_undefined"; else echo "FAIL candidates err_undefined"; fail=1; fi; \
+	if ./mouc tests/err_undefined.mou 2>&1 >/dev/null | grep -q '"candidates":\["price","re"\]'; then echo "PASS candidates err_undefined"; else echo "FAIL candidates err_undefined"; fail=1; fi; \
 	if [ "$$(./mouc tests/err_multi.mou 2>&1 >/dev/null | grep -c E_SEMA_002)" -ge 2 ]; then echo "PASS multi-error err_multi"; else echo "FAIL multi-error err_multi"; fail=1; fi; \
 	if ./mouc tests/err_parse.mou 2>&1 >/dev/null | grep -q '"level":"error".*"candidates":\[\]'; then echo "PASS diag-shape err_parse"; else echo "FAIL diag-shape err_parse"; fail=1; fi; \
 	for f in tests/err_*.mou; do \
@@ -142,6 +143,14 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	   ./build/m6_sys_asm exit7; [ $$? -eq 7 ]; then \
 	  echo "PASS m6 sys/io-metadata/result.is_ok (both backends, exit 7)"; \
 	else echo "FAIL m6 sys"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m11_stdlib.mou -o build/m11_stdlib 2>"$$TMP/err" && \
+	   ./build/m11_stdlib > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm11 failures=\[\]' "$$TMP/out" && \
+	   ./mouc build --backend=asm tests/m11_stdlib.mou -o build/m11_stdlib_asm 2>"$$TMP/err" && \
+	   ./build/m11_stdlib_asm > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm11 failures=\[\]' "$$TMP/out"; then \
+	  echo "PASS m11 stdlib (both backends)"; \
+	else echo "FAIL m11 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \

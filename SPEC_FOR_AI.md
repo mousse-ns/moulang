@@ -201,6 +201,16 @@ total = total + 1  // 只有 mut 可赋值
     `json.as_int/as_str/as_float/as_bool(j)`→`Result<T, Err>` 取标量
     （as_float 接受 Int 并转换，其余严格，类型不符 E_JSON_002）。
     Json 可存入结构体/List，深相等按树比较。
+    类型查询与序列化（通用性第 2 轮）：`json.type_of(j)`→`Str`
+    （`"object"/"array"/"string"/"int"/"float"/"bool"/"null"`）、
+    `json.is_null(j)`→`Bool`（缺失 vs null 不再靠双探针）、
+    `json.stringify(j)`→`Str`（紧凑、object 键升序确定性输出、
+    字符串转义、Float 必带 `.` 或指数如 `80.0`、NaN/inf 输出
+    `null`）。构造器：`json.from_str/from_int/from_float/from_bool(v)`、
+    `json.null()`、`json.object()`（空 object）、
+    `json.array(xs: List<Json>)`、`json.put(j, key, v)`→
+    `Result<Json, Err>`（返回新 object 不改原树、重键后者胜、
+    非 object 为 E_JSON_002）。
   - `str.find(haystack, needle, start)`→`Int`：从字节偏移 `start` 起首次出现位置，
     无则 -1；空 needle 在 clamp 后的 start 处命中。`start` 是重复扫描（HTML 表格、lexer）
     的唯一入口，不用切片再找。
@@ -221,6 +231,12 @@ total = total + 1  // 只有 mut 可赋值
   - `str.to_float(s)`→`Result<Float, Err>`（M8）：严格格式，可选 `-`、
     数字、可选小数/指数、全串匹配；空格/`+`/inf/nan/hex 都是 Err
     `E_STR_001`；溢出为 Err，不静默变 inf。
+  - `str.replace(s, from, to)`→`Str`（第 2 轮）：非重叠左到右替换；
+    空 `from` 在每字节边界插入 `to`（Python/Go/Rust 语义）。
+    `str.lower(s)`/`str.upper(s)`→`Str`：仅 ASCII 折叠，非 ASCII
+    字节原样通过。`str.starts_with(s, prefix)`/
+    `str.ends_with(s, suffix)`→`Bool`。`str.split_whitespace(s)`→
+    `List<Str>`：space/tab/CR/LF 连续段切分，无空字段、首尾空白忽略。
   - `int.to_float(i)`→`Float`、`float.to_int(f)`→`Int`（M8）：显式转换；
     float.to_int 向零截断、饱和到 Int 范围、NaN 得 0，无 UB。
   - `float.format_fixed(x, digits)`→`Str`（M8）：定点格式化，digits
@@ -233,6 +249,11 @@ total = total + 1  // 只有 mut 可赋值
   - `list.sort_by(xs, keys)`→`List<T>`（M8）：按同长度 `keys: List<Int>`
     或 `List<Str>` 稳定升序排 xs（平行表同序重排）；降序用负 Int keys；
     长度不一致 panic `E_INDEX_001`，不静默截断。
+  - `list.slice(xs, start, end)`→`List<T>`（第 2 轮）：clamp 语义同
+    `str.slice`，永不 panic。`list.reverse(xs)`→`List<T>`、
+    `list.remove(xs, i)`→`List<T>`（新表不改原表；越界 panic
+    `E_INDEX_001` 同索引）、`list.contains(xs, v)`→`Bool`、
+    `list.index_of(xs, v)`→`Int`（深相等、首个下标、无则 -1）。
   - `map.empty()`→`Map<Str, T>`（由标注推断）；`map.put(m, k, v)`→`Map<Str, T>`：
     同 push，返回新表头须赋值回去。M8 起底层是持久化 treap（键哈希
     优先级）：put 只路径拷贝 O(log n) 节点、不整表拷贝，旧表头看不到
@@ -242,9 +263,35 @@ total = total + 1  // 只有 mut 可赋值
     读字段 `.code`/`.message`。错误码命名自负其责，别冒充内置码。
   - `option.or(opt, fallback)`→`T`：Some 取值、None 取 fallback（fallback 总是求值）。
     这是取 Option 值的唯一入口（无 match/if-let）；`map.get`/`list.get` 的值靠它取出。
+    存在性测试（第 2 轮文档化）：`option.is_some(opt)`/`option.is_none(opt)`→`Bool`
+    （`opt != none()` 亦可，但优先用命名入口）。
   - `result.is_ok(r)`→`Bool`（M6）：不传播地检查 Result 是否 Ok，值仍靠 `?` 取
     （先 `result.is_ok` 分支、再 `r?`）。编译器把 io/proc 失败映射成自己的诊断靠它；
     与 `option.or` 对称，一种操作一个入口。
+  - `result.error(r)`→`Option<Err>`（第 2 轮）：Err 侧可达——Ok 时
+    `none()`、Err 时 `some(err)`，批处理可 log-and-continue：
+    `let e = result.error(r)` 后 `option.is_some(e)` 分支读
+    `option.or(e, err.make("", "")).code/.message`，不必整批 `?` 中止。
+  - `time.format(epoch, fmt)`→`Str` / `time.parse(s, fmt)`→
+    `Result<Int, Err>`（第 2 轮）：UTC、公历，token 只有
+    `%Y %m %d %H %M %S %%`（零填充）；parse 校验范围含闰年、
+    失败 `E_TIME_001`；不查时区库，结果跨机器确定。`clock.now()`
+    给 epoch 秒，格式化靠它。
+  - `re.find_all(text, pattern)`→`Result<List<Str>, Err>`、
+    `re.is_match(text, pattern)`→`Result<Bool, Err>`（搜索非全匹配，
+    全匹配写 `^...$`）、`re.replace(text, pattern, repl)`→
+    `Result<Str, Err>`（repl 是字面量，无反向引用）（第 2 轮）：
+    正则子集编译为 Thompson NFA 无回溯模拟——固定 pattern 下
+    O(输入字节 × 状态数)，无 ReDoS；匹配为左most-最长
+    （POSIX 式，非 Python 左most-先行；贪婪/懒惰后缀接受但忽略）。
+    字节语义：`.` 为除 `\n` 外任意字节，`\d\w\s` 为 ASCII 类。
+    支持字面量、`.`、`[a-z]`/`[^...]`（类内转义）、
+    `\d\w\s\D\W\S`、`\n\t\r`、转义标点、`^ $`（文本首/尾，
+    `$` 亦匹配尾随换行前，同 Python）、`\b \B`、`(...)`、
+    `(?:...)`、`|`、`* + ? {m} {m,} {m,n}`（m,n ≤ 1000）。
+    不支持反向引用/环视/命名组/标志/捕获组提取（find_all 只回
+    整体匹配）；非法 pattern 或展开超过 8192 状态为 `E_RE_001`；
+    长扫描有 cpu 预算检查点。
   - 相等是深的：`[1,2]==[1,2]`、`some(p)==some(p)`、Map 与插入序无关地相等、
     结构体按字段递归相等（M5 前容器相等是表头字节比较，恒假，属 bug 已修）。
 - 能力方法：`net.get(url: Str)`→`Result<Response, Err>`；
@@ -373,6 +420,8 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_ARITH_001 | 整数除零/取模零（结构化 panic，退出码 3） |
 | E_MAIN_001 | main 返回非 Err 类型的 Err |
 | E_STR_001 | str.to_int/str.to_float 解析失败（格式非法/溢出） |
+| E_RE_001 | re.* pattern 非法 / 不支持构造 / 展开超过 8192 状态 |
+| E_TIME_001 | time.parse 格式不符 / 字段越界（含闰年校验） |
 
 ## 运行时行为（M5，M8 更新）
 
@@ -429,8 +478,8 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 
 ## 已知边界（v1.0）
 
-无 match/if-let（Option 取值靠 `option.or`，Result 检查靠 `result.is_ok` + `?`）；
-无 starts_with（`str.contains`+`str.slice` 代替）；字段/索引不可赋值
+无 match/if-let（Option 取值靠 `option.or`、存在性靠 `option.is_some/is_none`，
+Result 检查靠 `result.is_ok` + `?`、Err 读取靠 `result.error`）；字段/索引不可赋值
 （容器更新靠 push/put 返回新表头赋值回去，结构体里的 List 字段不能
 原地追加——AST 类结构用下标/表头线程化设计）；
 v1.0 仅 Linux x86-64（两后端均是；ARM64 C 后端未验证，

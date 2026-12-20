@@ -429,7 +429,8 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
     i = i + 1
   }
   let bi = ["ok", "err", "some", "none", "unit", "json", "map", "str",
-            "list", "err", "option", "result", "int", "float"]
+            "list", "err", "option", "result", "int", "float", "time",
+            "re"]
   i = 0
   while i < bi.len && pool.len < 256 {
     pool = list.push(pool, bi[i])
@@ -443,7 +444,8 @@ fn sm_undefined(caps: Caps, nodes: List<Node>, ss: SS, node: Int,
 fn sm_is_module(name: Str) -> Bool {
   return name == "json" || name == "map" || name == "str" ||
     name == "list" || name == "err" || name == "option" ||
-    name == "result" || name == "int" || name == "float"
+    name == "result" || name == "int" || name == "float" ||
+    name == "time" || name == "re"
 }
 
 fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
@@ -847,6 +849,37 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
       return sm_result_ty(cur, ainner)
     }
+    if m == "stringify" || m == "type_of" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "is_null" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [jr.ty], what)
+      return CR { ss: cur, ty: 3 }
+    }
+    mut finner = -1
+    if m == "from_str" { finner = 4 }
+    if m == "from_int" { finner = 1 }
+    if m == "from_float" { finner = 2 }
+    if m == "from_bool" { finner = 3 }
+    if finner >= 0 {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [finner], what)
+      return CR { ss: cur, ty: jr.ty }
+    }
+    if m == "null" || m == "object" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [], what)
+      return CR { ss: cur, ty: jr.ty }
+    }
+    if m == "array" {
+      let lt = sm_ty_make(cur, 7, "List", jr.ty, -1)
+      cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty], what)
+      return CR { ss: cur, ty: jr.ty }
+    }
+    if m == "put" {
+      cur = sm_check_args(caps, nodes, cur, node, 1,
+                          [jr.ty, 4, jr.ty], what)
+      return sm_result_ty(cur, jr.ty)
+    }
   }
   if mod == "str" {
     if m == "find" {
@@ -892,6 +925,22 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty, 4], what)
       return CR { ss: cur, ty: 4 }
     }
+    if m == "replace" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4, 4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "lower" || m == "upper" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "starts_with" || m == "ends_with" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      return CR { ss: cur, ty: 3 }
+    }
+    if m == "split_whitespace" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      return sm_ty_make(cur, 7, "List", 4, -1)
+    }
   }
   if mod == "int" && m == "to_float" {
     cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
@@ -907,10 +956,15 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       return CR { ss: cur, ty: 4 }
     }
   }
-  if mod == "list" && (m == "push" || m == "sort" || m == "sort_by") {
+  if mod == "list" && (m == "push" || m == "sort" || m == "sort_by" ||
+     m == "slice" || m == "reverse" || m == "remove" ||
+     m == "contains" || m == "index_of") {
     if n.kids.len < 2 {
       mut want: List<Int> = [0]
-      if m != "sort" { want = [0, 0] }
+      if m == "slice" { want = [0, 0, 0] }
+      if m != "sort" && m != "reverse" && m != "slice" {
+        want = [0, 0]
+      }
       cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
       return CR { ss: cur, ty: 0 }
     }
@@ -920,8 +974,65 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     if cur.types[lt].kind != 7 && cur.types[lt].kind != 0 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
         "List",
-        "list.push/list.sort/list.sort_by take a List as first argument",
+        "list functions take a List as first argument",
         "[]", "", 0, what + ": expected List, found non-List")
+    }
+    if m == "slice" || m == "reverse" || m == "remove" ||
+       m == "contains" || m == "index_of" {
+      mut nargs = 2
+      if m == "slice" { nargs = 3 }
+      if m == "reverse" { nargs = 1 }
+      if n.kids.len != nargs + 1 {
+        mut exp = "two arguments"
+        if nargs == 3 { exp = "three arguments" }
+        if nargs == 1 { exp = "one argument" }
+        mut hint = "list.contains(xs, value) tests deep equality"
+        if m == "slice" {
+          hint = "list.slice(xs, start, end) clamps like str.slice"
+        }
+        if m == "reverse" {
+          hint = "list.reverse(xs) returns a new list in reverse order"
+        }
+        if m == "remove" {
+          hint = "list.remove(xs, index) returns a new list " +
+            "without that element"
+        }
+        if m == "index_of" {
+          hint = "list.index_of(xs, value) returns the first " +
+            "index or -1"
+        }
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
+          exp, hint, "[]", "", 0, what + " takes " + nargs.str +
+            " argument(s), found " + (n.kids.len - 1).str)
+      }
+      if n.kids.len > 2 {
+        let vr = sm_check_expr(caps, nodes, cur, n.kids[2])
+        cur = vr.ss
+        if m == "slice" || m == "remove" {
+          cur = sm_expect_type(caps, nodes, cur, n.kids[2], 1, vr.ty,
+                               what + " index")
+        }
+        if (m == "contains" || m == "index_of") &&
+           cur.types[lt].kind == 7 {
+          cur = sm_expect_type(caps, nodes, cur, n.kids[2],
+                               cur.types[lt].a, vr.ty, what + " value")
+        }
+      }
+      if m == "slice" && n.kids.len > 3 {
+        let vr = sm_check_expr(caps, nodes, cur, n.kids[3])
+        cur = sm_expect_type(caps, nodes, vr.ss, n.kids[3], 1, vr.ty,
+                             "list.slice end")
+      }
+      mut i = nargs + 1
+      while i < n.kids.len {
+        let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+        cur = r.ss
+        i = i + 1
+      }
+      if m == "contains" { return CR { ss: cur, ty: 3 } }
+      if m == "index_of" { return CR { ss: cur, ty: 1 } }
+      if cur.types[lt].kind == 7 { return CR { ss: cur, ty: lt } }
+      return sm_ty_make(cur, 7, "List", 0, -1)
     }
     if m == "sort_by" {
       if n.kids.len != 3 {
@@ -1086,9 +1197,12 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
     return sm_named_ty(cur, "Err")
   }
-  if mod == "option" && m == "or" {
+  if mod == "option" && (m == "or" || m == "is_some" ||
+     m == "is_none") {
     if n.kids.len < 2 {
-      cur = sm_check_args(caps, nodes, cur, node, 1, [0, 0], what)
+      mut want: List<Int> = [0, 0]
+      if m != "or" { want = [0] }
+      cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
       return CR { ss: cur, ty: 0 }
     }
     let orr = sm_check_expr(caps, nodes, cur, n.kids[1])
@@ -1096,8 +1210,24 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     let ot = orr.ty
     if cur.types[ot].kind != 9 && cur.types[ot].kind != 0 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
-        "Option", "option.or takes an Option as first argument", "[]",
-        "", 0, "option.or: expected Option, found non-Option")
+        "Option", "option functions take an Option as first argument",
+        "[]", "", 0, what + ": expected Option, found non-Option")
+    }
+    if m != "or" {
+      if n.kids.len != 2 {
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
+          "one argument",
+          "option.is_some(opt) / option.is_none(opt) test an Option",
+          "[]", "", 0, what + " takes 1 argument, found " +
+            (n.kids.len - 1).str)
+      }
+      mut i = 2
+      while i < n.kids.len {
+        let r = sm_check_expr(caps, nodes, cur, n.kids[i])
+        cur = r.ss
+        i = i + 1
+      }
+      return CR { ss: cur, ty: 3 }
     }
     if n.kids.len != 3 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
@@ -1125,7 +1255,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     }
     return CR { ss: cur, ty: 0 }
   }
-  if mod == "result" && m == "is_ok" {
+  if mod == "result" && (m == "is_ok" || m == "error") {
     if n.kids.len < 2 {
       cur = sm_check_args(caps, nodes, cur, node, 1, [0], what)
       return CR { ss: cur, ty: 3 }
@@ -1134,14 +1264,18 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     cur = rr.ss
     if cur.types[rr.ty].kind != 10 && cur.types[rr.ty].kind != 0 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
-        "Result", "result.is_ok takes a Result", "[]", "", 0,
-        "result.is_ok: expected Result, found non-Result")
+        "Result", "result functions take a Result as first argument",
+        "[]", "", 0, what + ": expected Result, found non-Result")
     }
     if n.kids.len != 2 {
+      mut hint = "result.is_ok(r) tests whether a Result is Ok"
+      if m == "error" {
+        hint = "result.error(r) yields the Err as an Option " +
+          "for log-and-continue"
+      }
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
-        "one argument", "result.is_ok(r) tests whether a Result is Ok",
-        "[]", "", 0, "result.is_ok takes 1 argument, found " +
-          (n.kids.len - 1).str)
+        "one argument", hint, "[]", "", 0, what +
+          " takes 1 argument, found " + (n.kids.len - 1).str)
     }
     mut i = 2
     while i < n.kids.len {
@@ -1149,16 +1283,51 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = r.ss
       i = i + 1
     }
+    if m == "error" {
+      mut et = 0
+      if cur.types[rr.ty].kind == 10 { et = cur.types[rr.ty].b }
+      return sm_ty_make(cur, 9, "Option", et, -1)
+    }
     return CR { ss: cur, ty: 3 }
+  }
+  if mod == "time" {
+    if m == "format" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [1, 4], what)
+      return CR { ss: cur, ty: 4 }
+    }
+    if m == "parse" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      return sm_result_ty(cur, 1)
+    }
+  }
+  if mod == "re" {
+    if m == "find_all" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      let lt = sm_ty_make(cur, 7, "List", 4, -1)
+      return sm_result_ty(lt.ss, lt.ty)
+    }
+    if m == "is_match" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4], what)
+      return sm_result_ty(cur, 3)
+    }
+    if m == "replace" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4, 4, 4], what)
+      return sm_result_ty(cur, 4)
+    }
   }
   let pool = ["int", "str", "float", "bool", "empty", "put", "keys",
     "find", "slice", "byte_at", "intern", "to_int", "push", "sort",
     "make", "or", "is_ok", "split", "trim", "contains", "join",
     "to_float", "sort_by", "parse", "get", "len", "as_int", "as_str",
-    "as_float", "as_bool", "format_fixed"]
+    "as_float", "as_bool", "format_fixed", "replace", "lower",
+    "upper", "starts_with", "ends_with", "split_whitespace",
+    "reverse", "remove", "index_of", "stringify", "type_of",
+    "is_null", "from_str", "from_int", "from_float", "from_bool",
+    "null", "object", "array", "error", "is_some", "is_none",
+    "format", "find_all", "is_match"]
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", callee,
     "known module function",
-    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join; list: push/sort/sort_by; map: empty/put/keys; err: make; option: or; result: is_ok; int: to_float; float: to_int/format_fixed",
+    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace; list: push/sort/sort_by/slice/reverse/remove/contains/index_of; map: empty/put/keys; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float; float: to_int/format_fixed; time: format/parse; re: find_all/is_match/replace",
     sm_candidates(m, pool), "", 0,
     "unknown function '" + mod + "." + m + "'")
   mut i = 1
