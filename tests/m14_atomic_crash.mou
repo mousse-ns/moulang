@@ -1,0 +1,39 @@
+// Round 6 crash check: open an atomic writer, write partial
+// data, then leave without committing in the mode named by
+// argv[0]: return / exit / panic / hold (poll until killed).
+// The original report.md must stay intact in every mode; hold
+// mode may orphan the temp file under SIGKILL (documented).
+program m14_atomic_crash {
+  budget { cpu_ms: 60000, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    args: args.system(),
+    sys: sys.system(),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write, args, sys]
+  requires true
+{
+  let argv = caps.args.list()
+  let mode = argv[0]
+  let aw = caps.out_dir.open_atomic("report.md")?
+  aw.write("PARTIAL GARBAGE")?
+  if mode == "return" { return ok(unit) }
+  if mode == "exit" { caps.sys.exit(9) }
+  if mode == "panic" {
+    let z = 0
+    caps.stdout.write((1 / z).str)?
+    return ok(unit)
+  }
+  // hold: signal readiness, then poll for a release file
+  caps.out_dir.write_atomic("ready.txt", "ready\n")?
+  mut spins = 0
+  while !result.is_ok(caps.inp.stat("release.txt")) {
+    spins = spins + 1
+  }
+  aw.abort()?
+  return ok(unit)
+}

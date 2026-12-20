@@ -1,0 +1,34 @@
+// Round 6 memory check: stream a log far larger than the mem
+// budget. Whole-file read+split cannot fit mem_mb: 16 on the
+// harness input; borrowed lines + in-place counters can.
+program m14_stream_mem {
+  budget { cpu_ms: 30000, mem_mb: 16, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let r = caps.inp.open_reader("big.log")?
+  mut total = 0
+  mut levels: Map<Str, Int> = map.empty()
+  mut done = false
+  while !done {
+    let lines = r.next_lines(1024)?
+    if lines.len == 0 {
+      done = true
+    } else {
+      for line in lines {
+        total = total + 1
+        let sp = str.find(line, " ", 20)
+        levels = map.bump_in_place(levels, str.slice(line, 20, sp), 1)
+      }
+    }
+  }
+  r.close()?
+  caps.stdout.write("total=" + total.str + " levels=" +
+    levels.len.str + "\n")?
+  return ok(unit)
+}

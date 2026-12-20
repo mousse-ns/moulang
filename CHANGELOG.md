@@ -4,6 +4,33 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 性能数据见 BENCH.md（随版快照：v1.0.0 对应 BENCH.md 的 M9
 全量复测数据，2026-12-20，7 轮中位）。
 
+## 未发布 1.2 — 通用性打磨第 6 轮：流式读写 + 原子写/文件锁（2026-12-20）
+
+治最终评估的头号输项（长批处理大文件）。新增句柄类型
+`Reader/Writer/AtomicWriter/Lock`：`open_reader` +
+`next_line/read_chunk/next_lines`（借用视图，`str.copy` 保留；
+`next_lines` chunk 稳态 O(chunk)）、`open_writer/open_appender`
++ `write/write_lines`、`write_atomic/open_atomic`
+（同目录临时文件+fsync+rename，未 commit 退出自动 abort）、
+`lock/try_lock`（flock 排他，末段符号链接拒绝）。配套分配
+治理：slice/trim/char_slice/split/re 捕获视图化、
+`map.put_in_place/bump_in_place` 原地计数（旧表头无效，别名
+代价明示）、re 工作缓冲复用、re.replace 精确分配、句柄缓冲
+close 归还。1M 行日志复测（同数据同输出）：整文件版
+17.5s/2130MiB → 流式固定列版 asm 1.44s/24.1MiB、C
+0.89s/12.3MiB，Python 2.85s/13.0MiB，mem_mb 16 通过；
+逐行 `re.captures` 版仍输（12.5s/375MiB，捕获表逐行分配，
+如实记 BENCH.md）。场景 `scenarios/stream_log.{mou,py}`，
+回归 `tests/run_m14.sh`（双后端、崩溃四模式、多进程
+lock+atomic 计数 4×25=100、符号链接负面、流式内存上限）。
+
+行为变更明示：① `mem_mb` 计量口径改为 arena 驻留——scratch
+复用不重复计数（程序值仍累计不回收）；② 目录写
+（write/append/open_writer/open_appender）末段符号链接目标
+必须在 scope 内，越界 `E_CAP_001`（修复此前 fopen 跟随末段
+链接写出作用域的权限洞）；③ slice 等视图化与借用行寿命
+（值语义不变，保留借用行须 `str.copy`）。
+
 ## 未发布 — 通用性打磨第 5 轮（2026-12-20）
 
 修第 4 轮 dogfood 暴露的最大缺口：net 在 fake-IP DNS + 代理

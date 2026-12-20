@@ -1,0 +1,99 @@
+// Round 6 atomic write + flock: commit/abort, one-shot
+// write_atomic, lock/try_lock/release, scope escapes.
+// Run in a scratch cwd; symlink fixtures from the harness.
+program m14_atomic_lock {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    single: io.write("single.txt"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+fn err_code(r: Result<Unit, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+fn no_temp(caps: Caps) -> Result<Bool, Err>
+  effects [io.read]
+  requires true
+{
+  for name in caps.inp.list_dir(".")? {
+    if str.contains(name, ".mou-tmp-") { return ok(false) }
+  }
+  return ok(true)
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+  // one-shot atomic replace
+  caps.out_dir.write_atomic("report.md", "v1\n")?
+  caps.out_dir.write_atomic("report.md", "v2\n")?
+  f = check(f, caps.inp.read("report.md")? == "v2\n", "write-atomic")
+  f = check(f, no_temp(caps)?, "no-temp-after-atomic")
+  // abort leaves the original intact and removes the temp
+  let aw = caps.out_dir.open_atomic("report.md")?
+  aw.write("partial garbage")?
+  aw.abort()?
+  aw.abort()?
+  f = check(f, caps.inp.read("report.md")? == "v2\n", "abort-keeps")
+  f = check(f, no_temp(caps)?, "no-temp-after-abort")
+  f = check(f, err_code(aw.write("x")) == "E_IO_002",
+    "write-after-abort")
+  // commit replaces; second commit is a no-op Ok
+  let aw2 = caps.out_dir.open_atomic("report.md")?
+  aw2.write("v3\n")?
+  aw2.commit()?
+  aw2.commit()?
+  f = check(f, caps.inp.read("report.md")? == "v3\n", "commit")
+  f = check(f, no_temp(caps)?, "no-temp-after-commit")
+  // single-file atomic
+  caps.single.write_atomic("one\n")?
+  f = check(f, caps.inp.read("single.txt")? == "one\n", "single-atomic")
+  // escapes refuse before creating anything
+  f = check(f, err_code(caps.out_dir.write_atomic("../evil", "x")) ==
+    "E_CAP_001", "atomic-escape")
+  f = check(f, !result.is_ok(caps.out_dir.open_atomic("/tmp/evil")),
+    "open-atomic-escape")
+  f = check(f, no_temp(caps)?, "no-temp-after-escape")
+  // atomic over a symlink replaces the link, never its target
+  if result.is_ok(caps.inp.stat("link_out.txt")) {
+    caps.out_dir.write_atomic("link_out.txt", "replaced\n")?
+    f = check(f, caps.inp.read("link_out.txt")? == "replaced\n",
+      "atomic-replaces-link")
+  }
+  // lock: held lock refuses try_lock (even in-process, flock is
+  // per open-file-description), release allows re-lock
+  let lk = caps.out_dir.lock("report.lock")?
+  f = check(f, option.is_none(caps.out_dir.try_lock("report.lock")?),
+    "try-lock-held")
+  lk.release()?
+  lk.release()?
+  let lk2 = caps.out_dir.try_lock("report.lock")?
+  f = check(f, option.is_some(lk2), "relock")
+  option.or(lk2, lk).release()?
+  // lock file remains after release (deleting it would race)
+  f = check(f, result.is_ok(caps.inp.stat("report.lock")),
+    "lock-file-remains")
+  // single-file lock
+  let slk = caps.single.lock()?
+  f = check(f, option.is_none(caps.single.try_lock()?), "single-try")
+  slk.release()?
+  // lock escapes and symlink lock path refuse
+  f = check(f, !result.is_ok(caps.out_dir.lock("../evil.lock")),
+    "lock-escape")
+  f = check(f, !result.is_ok(caps.out_dir.try_lock("/tmp/evil.lock")),
+    "try-lock-escape")
+  if result.is_ok(caps.inp.stat("lock_link")) {
+    f = check(f, !result.is_ok(caps.out_dir.lock("lock_link")),
+      "lock-symlink")
+  }
+  caps.stdout.write("m14_atomic_lock failures=[" + f + "]\n")?
+  return ok(unit)
+}

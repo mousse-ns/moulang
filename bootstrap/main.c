@@ -977,7 +977,8 @@ static Type *resolve_type(Node *n) {
   static const char *named[] = {"Err", "Net", "IoRead", "IoWrite",
                                 "IoReadDir", "IoWriteDir", "Clock",
                                 "Rand", "Proc", "Args", "Caps", "Response",
-                                "ProcResult", "Sys", "Json", NULL};
+                                "ProcResult", "Sys", "Json", "Reader",
+                                "Writer", "AtomicWriter", "Lock", NULL};
   for (int i = 0; named[i]; i++) if (!strcmp(name, named[i])) {
     if (!strcmp(name, "Caps") && !has_caps_decl)
       sema_diag("error", "E_SEMA_006", n, "caps { ... } in program block",
@@ -990,7 +991,8 @@ static Type *resolve_type(Node *n) {
   static const char *all[] = {"Int","Float","Bool","Str","Bytes","Unit","List",
     "Map","Option","Result","Err","Net","IoRead","IoWrite","IoReadDir",
     "IoWriteDir","Clock","Rand",
-    "Proc","Args","Caps","Response","ProcResult","Sys","Json", NULL};
+    "Proc","Args","Caps","Response","ProcResult","Sys","Json","Reader",
+    "Writer","AtomicWriter","Lock", NULL};
   for (int i = 0; all[i] && np < 120; i++) pool[np++] = all[i];
   for (int i = 0; i < nstructs && np < 128; i++) pool[np++] = structs[i].name;
   char cand[512]; candidates_json(name, pool, np, cand, sizeof cand);
@@ -1275,7 +1277,7 @@ static Type *check_call(Node *n) {
           check_args(n, 1, want, 2, what);
           return &ty_int;
         }
-        if (!strcmp(m, "intern")) {
+        if (!strcmp(m, "intern") || !strcmp(m, "copy")) {
           Type *want[1] = {&ty_str};
           check_args(n, 1, want, 1, what);
           return &ty_str;
@@ -1554,27 +1556,42 @@ static Type *check_call(Node *n) {
         return lt->kind == TY_LIST ? lt
           : ty_make(TY_LIST, "List", &ty_unknown, NULL);
       }
-      if (!strcmp(mod, "map") && !strcmp(m, "put")) {
+      if (!strcmp(mod, "map") &&
+          (!strcmp(m, "put") || !strcmp(m, "put_in_place"))) {
         if (n->nkids < 2) {
           check_args(n, 1, NULL, 3, what);
           return &ty_unknown;
         }
         Type *mt = check_expr(n->kids[1]);
-        if (mt->kind != TY_MAP && mt->kind != TY_UNKNOWN)
-          sema_diag("error", "E_SEMA_002", n->kids[1], "Map",
-            "map.put takes a Map as first argument", NULL, NULL,
-            "map.put: expected Map, found non-Map");
-        if (n->nkids != 4)
-          sema_diag("error", "E_SEMA_003", n, "three arguments",
-            "map.put(m, key, value) returns the updated map; assign it back",
-            NULL, NULL, "map.put takes 3 argument(s), found %d", n->nkids - 1);
-        if (n->nkids > 2)
+        if (mt->kind != TY_MAP && mt->kind != TY_UNKNOWN) {
+          char hint[128];
+          snprintf(hint, sizeof hint,
+                   "%s takes a Map as first argument", what);
+          sema_diag("error", "E_SEMA_002", n->kids[1], "Map", hint,
+            NULL, NULL, "%s: expected Map, found non-Map", what);
+        }
+        if (n->nkids != 4) {
+          char hint[128];
+          snprintf(hint, sizeof hint,
+            "%s(m, key, value) returns the updated map; assign it back",
+            what);
+          sema_diag("error", "E_SEMA_003", n, "three arguments", hint,
+            NULL, NULL, "%s takes 3 argument(s), found %d", what,
+            n->nkids - 1);
+        }
+        if (n->nkids > 2) {
+          char label[96];
+          snprintf(label, sizeof label, "%s key", what);
           expect_type(n->kids[2], &ty_str, check_expr(n->kids[2]),
-                      "map.put key");
+                      label);
+        }
         if (n->nkids > 3) {
           Type *vt = check_expr(n->kids[3]);
-          if (mt->kind == TY_MAP)
-            expect_type(n->kids[3], mt->b, vt, "map.put value");
+          if (mt->kind == TY_MAP) {
+            char label[96];
+            snprintf(label, sizeof label, "%s value", what);
+            expect_type(n->kids[3], mt->b, vt, label);
+          }
         }
         for (int i = 4; i < n->nkids; i++) check_expr(n->kids[i]);
         return mt->kind == TY_MAP ? mt
@@ -1599,7 +1616,8 @@ static Type *check_call(Node *n) {
       }
       if (!strcmp(mod, "map") &&
           (!strcmp(m, "values") || !strcmp(m, "keys_by_value") ||
-           !strcmp(m, "remove") || !strcmp(m, "bump"))) {
+           !strcmp(m, "remove") || !strcmp(m, "bump") ||
+           !strcmp(m, "bump_in_place"))) {
         int nargs = (!strcmp(m, "values") ||
                      !strcmp(m, "keys_by_value")) ? 1 :
                     !strcmp(m, "remove") ? 2 : 3;
@@ -1612,12 +1630,13 @@ static Type *check_call(Node *n) {
           sema_diag("error", "E_SEMA_002", n->kids[1], "Map",
             "map functions take a Map as first argument",
             NULL, NULL, "%s: expected Map, found non-Map", what);
-        if ((!strcmp(m, "bump") || !strcmp(m, "keys_by_value")) &&
+        if ((!strcmp(m, "bump") || !strcmp(m, "bump_in_place") ||
+             !strcmp(m, "keys_by_value")) &&
             mt->kind == TY_MAP && mt->b->kind != TY_INT &&
             mt->b->kind != TY_UNKNOWN) {
           char es[160]; type_str(mt->b, es, sizeof es);
           sema_diag("error", "E_SEMA_002", n->kids[1], "Map<Str, Int>",
-            "map.bump/keys_by_value count Int values (Counter)",
+            "map.bump/bump_in_place/keys_by_value count Int values (Counter)",
             NULL, NULL, "%s: expected Map<Str, Int>, found Map<Str, %s>",
             what, es);
         }
@@ -1633,7 +1652,13 @@ static Type *check_call(Node *n) {
                 "descending, ties by key" :
             !strcmp(m, "remove")
               ? "map.remove(m, key) returns a new map without the key" :
-                "map.bump(m, key, by) adds by to the Int count";
+                NULL;
+          char bump_hint[128];
+          if (!hint) {
+            snprintf(bump_hint, sizeof bump_hint,
+                     "%s(m, key, by) adds by to the Int count", what);
+            hint = bump_hint;
+          }
           sema_diag("error", "E_SEMA_003", n, exp, hint, NULL, NULL,
             "%s takes %d argument(s), found %d", what, nargs,
             n->nkids - 1);
@@ -1644,9 +1669,12 @@ static Type *check_call(Node *n) {
           expect_type(n->kids[2], &ty_str, check_expr(n->kids[2]),
                       label);
         }
-        if (n->nkids > 3)
+        if (n->nkids > 3) {
+          char label[96];
+          snprintf(label, sizeof label, "%s by", what);
           expect_type(n->kids[3], &ty_int, check_expr(n->kids[3]),
-                      "map.bump by");
+                      label);
+        }
         for (int i = nargs + 1; i < n->nkids; i++) check_expr(n->kids[i]);
         if (!strcmp(m, "values"))
           return ty_make(TY_LIST, "List",
@@ -1812,7 +1840,8 @@ static Type *check_call(Node *n) {
         "floor","ceil","sqrt","round","format_signed","unique","sum",
         "bump","values","keys_by_value","captures","find_captures",
         "unescape","strip_tags","format_row","char_len","char_slice",
-        "format_offset","parse_offset"};
+        "format_offset","parse_offset","copy","put_in_place",
+        "bump_in_place"};
       char cand[512];
       candidates_json(m, pool, (int)(sizeof pool / sizeof pool[0]),
                       cand, sizeof cand);
@@ -1820,13 +1849,14 @@ static Type *check_call(Node *n) {
         "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/"
         "as_float/as_bool/stringify/stringify_pretty/type_of/is_null/"
         "from_str/from_int/from_float/from_bool/null/object/array/put/"
-        "items/get_int/get_str/get_float/get_bool; str: find/slice/"
+        "items/get_int/get_str/get_float/get_bool; str: find/slice/copy/"
         "byte_at/intern/to_int/to_float/split/trim/contains/join/"
         "replace/lower/upper/starts_with/ends_with/split_whitespace/"
         "pad_left/pad_right/repeat/format/char_len/char_slice; "
         "list: push/sort/sort_by/slice/reverse/remove/contains/"
-        "index_of/unique/sum/min/max; map: empty/put/keys/values/"
-        "remove/bump/keys_by_value; err: make; option: "
+        "index_of/unique/sum/min/max; map: empty/put/put_in_place/"
+        "keys/values/remove/bump/bump_in_place/keys_by_value; "
+        "err: make; option: "
         "or/is_some/is_none; result: is_ok/error; int: to_float/abs/"
         "min/max; float: to_int/format_fixed/format_signed/abs/min/"
         "max/floor/ceil/round/sqrt; time: "
@@ -1946,6 +1976,117 @@ static Type *check_call(Node *n) {
       Type *want[1] = {&ty_str};
       check_args(n, 1, want, 1, "IoWriteDir.mkdir");
       require_effect("io.write", n, "IoWriteDir.mkdir");
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    /* round 6 streaming handles / atomic write / lock */
+    if (bt->kind == TY_NAMED &&
+        ((!strcmp(bt->name, "IoRead") && !strcmp(m, "open_reader")) ||
+         (!strcmp(bt->name, "IoReadDir") &&
+          !strcmp(m, "open_reader")))) {
+      char what[64];
+      snprintf(what, sizeof what, "%s.open_reader", bt->name);
+      if (!strcmp(bt->name, "IoReadDir")) {
+        Type *want[1] = {&ty_str};
+        check_args(n, 1, want, 1, what);
+      } else {
+        check_args(n, 1, NULL, 0, what);
+      }
+      require_effect("io.read", n, what);
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED, intern("Reader"), NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED && !strcmp(bt->name, "Reader") &&
+        (!strcmp(m, "next_line") || !strcmp(m, "read_chunk") ||
+         !strcmp(m, "next_lines") || !strcmp(m, "close"))) {
+      char what[64];
+      snprintf(what, sizeof what, "Reader.%s", m);
+      if (!strcmp(m, "read_chunk") || !strcmp(m, "next_lines")) {
+        Type *want[1] = {&ty_int};
+        check_args(n, 1, want, 1, what);
+      } else {
+        check_args(n, 1, NULL, 0, what);
+      }
+      require_effect("io.read", n, what);
+      if (!strcmp(m, "close"))
+        return ty_make(TY_RESULT, "Result", &ty_unit,
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      if (!strcmp(m, "next_lines"))
+        return ty_make(TY_RESULT, "Result",
+                       ty_make(TY_LIST, "List", &ty_str, NULL),
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_OPTION, "Option", &ty_str, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED &&
+        (!strcmp(bt->name, "IoWrite") ||
+         !strcmp(bt->name, "IoWriteDir")) &&
+        (!strcmp(m, "open_writer") || !strcmp(m, "open_appender") ||
+         !strcmp(m, "open_atomic") || !strcmp(m, "write_atomic") ||
+         !strcmp(m, "lock") || !strcmp(m, "try_lock"))) {
+      char what[64];
+      snprintf(what, sizeof what, "%s.%s", bt->name, m);
+      int dir = !strcmp(bt->name, "IoWriteDir");
+      if (!strcmp(m, "write_atomic")) {
+        if (dir) {
+          Type *want[2] = {&ty_str, &ty_str};
+          check_args(n, 1, want, 2, what);
+        } else {
+          Type *want[1] = {&ty_str};
+          check_args(n, 1, want, 1, what);
+        }
+      } else if (dir) {
+        Type *want[1] = {&ty_str};
+        check_args(n, 1, want, 1, what);
+      } else {
+        check_args(n, 1, NULL, 0, what);
+      }
+      require_effect("io.write", n, what);
+      if (!strcmp(m, "write_atomic"))
+        return ty_make(TY_RESULT, "Result", &ty_unit,
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      if (!strcmp(m, "lock"))
+        return ty_make(TY_RESULT, "Result",
+                       ty_make(TY_NAMED, intern("Lock"), NULL, NULL),
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      if (!strcmp(m, "try_lock"))
+        return ty_make(TY_RESULT, "Result",
+                       ty_make(TY_OPTION, "Option",
+                               ty_make(TY_NAMED, intern("Lock"),
+                                       NULL, NULL), NULL),
+                       ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+      return ty_make(TY_RESULT, "Result",
+                     ty_make(TY_NAMED,
+                             intern(!strcmp(m, "open_atomic")
+                                      ? "AtomicWriter" : "Writer"),
+                             NULL, NULL),
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED &&
+        ((!strcmp(bt->name, "Writer") ||
+          !strcmp(bt->name, "AtomicWriter")) &&
+         (!strcmp(m, "write") || !strcmp(m, "write_lines")))) {
+      char what[64];
+      snprintf(what, sizeof what, "%s.%s", bt->name, m);
+      Type *want[1] = {!strcmp(m, "write_lines")
+                         ? ty_make(TY_LIST, "List", &ty_str, NULL)
+                         : &ty_str};
+      check_args(n, 1, want, 1, what);
+      require_effect("io.write", n, what);
+      return ty_make(TY_RESULT, "Result", &ty_unit,
+                     ty_make(TY_NAMED, intern("Err"), NULL, NULL));
+    }
+    if (bt->kind == TY_NAMED &&
+        ((!strcmp(bt->name, "Writer") && !strcmp(m, "close")) ||
+         (!strcmp(bt->name, "AtomicWriter") &&
+          (!strcmp(m, "commit") || !strcmp(m, "abort"))) ||
+         (!strcmp(bt->name, "Lock") && !strcmp(m, "release")))) {
+      char what[64];
+      snprintf(what, sizeof what, "%s.%s", bt->name, m);
+      check_args(n, 1, NULL, 0, what);
+      require_effect("io.write", n, what);
       return ty_make(TY_RESULT, "Result", &ty_unit,
                      ty_make(TY_NAMED, intern("Err"), NULL, NULL));
     }
@@ -2946,7 +3087,10 @@ static void ctype_str(Type *t, char *buf, size_t cap) {
                !strcmp(t->name, "IoWrite") || !strcmp(t->name, "IoReadDir") ||
                !strcmp(t->name, "IoWriteDir") || !strcmp(t->name, "Clock") ||
                !strcmp(t->name, "Rand") || !strcmp(t->name, "Proc") ||
-               !strcmp(t->name, "Args") || !strcmp(t->name, "Sys"))
+               !strcmp(t->name, "Args") || !strcmp(t->name, "Sys") ||
+               !strcmp(t->name, "Reader") || !strcmp(t->name, "Writer") ||
+               !strcmp(t->name, "AtomicWriter") ||
+               !strcmp(t->name, "Lock"))
         snprintf(buf, cap, "MouCap");
       else snprintf(buf, cap, "Mou_%s", t->name);
       return;
@@ -3192,7 +3336,9 @@ static void gen_call_inner(Node *n) {
         int boxed = (!strcmp(mod, "list") && i == 2 &&
                      (!strcmp(m, "push") || !strcmp(m, "contains") ||
                       !strcmp(m, "index_of"))) ||
-                    (!strcmp(mod, "map") && !strcmp(m, "put") && i == 3);
+                    (!strcmp(mod, "map") &&
+                     (!strcmp(m, "put") ||
+                      !strcmp(m, "put_in_place")) && i == 3);
         if (boxed) gen_box_expr(n->kids[i]);
         else gen_expr(n->kids[i]);
       }
@@ -3221,35 +3367,71 @@ static void gen_call_inner(Node *n) {
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite")) {
-      if (!strcmp(m, "remove")) {
-        fputs("mou_cap_io_remove(", out); gen_expr(base);
+      if (!strcmp(m, "remove") || !strcmp(m, "open_writer") ||
+          !strcmp(m, "open_appender") || !strcmp(m, "open_atomic") ||
+          !strcmp(m, "lock") || !strcmp(m, "try_lock")) {
+        fprintf(out, "mou_cap_io_%s(", m); gen_expr(base);
         fputc(')', out); return;
       }
-      fprintf(out, "mou_cap_io_%s(", !strcmp(m, "append") ? "append" : "write");
+      fprintf(out, "mou_cap_io_%s(", !strcmp(m, "append") ? "append" :
+              !strcmp(m, "write_atomic") ? "write_atomic" : "write");
       gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead")) {
-      fputs("mou_cap_io_read(", out); gen_expr(base); fputc(')', out); return;
+      fprintf(out, "mou_cap_io_%s(",
+              !strcmp(m, "open_reader") ? "open_reader" : "read");
+      gen_expr(base); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Reader")) {
+      fprintf(out, "mou_cap_reader_%s(", m);
+      gen_expr(base);
+      if (!strcmp(m, "read_chunk") || !strcmp(m, "next_lines")) {
+        fputs(", ", out); gen_expr(n->kids[1]);
+      }
+      fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED &&
+        (!strcmp(bt->name, "Writer") ||
+         !strcmp(bt->name, "AtomicWriter"))) {
+      if (!strcmp(m, "write") || !strcmp(m, "write_lines")) {
+        fprintf(out, "mou_cap_writer_%s(", m); gen_expr(base);
+        fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out);
+        return;
+      }
+      if (!strcmp(m, "close"))
+        fputs("mou_cap_writer_close(", out);
+      else
+        fprintf(out, "mou_cap_atomic_%s(", m);
+      gen_expr(base); fputc(')', out); return;
+    }
+    if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Lock")) {
+      fputs("mou_cap_lock_release(", out); gen_expr(base);
+      fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoReadDir")) {
       fprintf(out, "mou_cap_io_read_dir%s(", !strcmp(m, "read") ? "" :
               !strcmp(m, "realpath") ? "_realpath" :
               !strcmp(m, "list_dir") ? "_list_dir" :
+              !strcmp(m, "open_reader") ? "_open_reader" :
               !strcmp(m, "stat_size") ? "_stat_size" :
               !strcmp(m, "stat_mtime") ? "_stat_mtime" : "_stat");
       gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputc(')', out); return;
     }
     if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir")) {
-      if (!strcmp(m, "mkdir") || !strcmp(m, "remove")) {
+      if (!strcmp(m, "mkdir") || !strcmp(m, "remove") ||
+          !strcmp(m, "open_writer") || !strcmp(m, "open_appender") ||
+          !strcmp(m, "open_atomic") || !strcmp(m, "lock") ||
+          !strcmp(m, "try_lock")) {
         fprintf(out, "mou_cap_io_write_dir_%s(", m);
         gen_expr(base);
         fputs(", ", out); gen_expr(n->kids[1]); fputc(')', out); return;
       }
       fprintf(out, "mou_cap_io_write_dir%s(",
               !strcmp(m, "append") ? "_append" :
-              !strcmp(m, "rename") ? "_rename" : "");
+              !strcmp(m, "rename") ? "_rename" :
+              !strcmp(m, "write_atomic") ? "_write_atomic" : "");
       gen_expr(base); fputs(", ", out);
       gen_expr(n->kids[1]); fputs(", ", out); gen_expr(n->kids[2]);
       fputc(')', out); return;
@@ -4172,12 +4354,43 @@ static void asm_gen_call(Node *n, int dest) {
                                        : "mou_asm_cap_net_get";
         helper_args = !strcmp(m, "request") ? 4 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWrite"))
-      { helper = !strcmp(m, "append") ? "mou_asm_cap_io_append" :
-                 !strcmp(m, "remove") ? "mou_asm_cap_io_remove"
-                                      : "mou_asm_cap_io_write";
-        helper_args = !strcmp(m, "remove") ? 0 : 1; }
+      { static char hbuf[128];
+        snprintf(hbuf, sizeof hbuf, "mou_asm_cap_io_%s", m);
+        helper = hbuf;
+        helper_args = (!strcmp(m, "remove") ||
+                       !strcmp(m, "open_writer") ||
+                       !strcmp(m, "open_appender") ||
+                       !strcmp(m, "open_atomic") ||
+                       !strcmp(m, "lock") ||
+                       !strcmp(m, "try_lock")) ? 0 : 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoRead"))
-      { helper = "mou_asm_cap_io_read"; helper_args = 0; }
+      { helper = !strcmp(m, "open_reader")
+                   ? "mou_asm_cap_io_open_reader" : "mou_asm_cap_io_read";
+        helper_args = 0; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Reader"))
+      { static char hbuf[128];
+        snprintf(hbuf, sizeof hbuf, "mou_asm_cap_reader_%s", m);
+        helper = hbuf;
+        helper_args = (!strcmp(m, "read_chunk") ||
+                       !strcmp(m, "next_lines")) ? 1 : 0; }
+    else if (bt && bt->kind == TY_NAMED &&
+             (!strcmp(bt->name, "Writer") ||
+              !strcmp(bt->name, "AtomicWriter")))
+      { static char hbuf[128];
+        if (!strcmp(m, "write") || !strcmp(m, "write_lines")) {
+          snprintf(hbuf, sizeof hbuf, "mou_asm_cap_writer_%s", m);
+          helper = hbuf;
+        }
+        else if (!strcmp(m, "close"))
+          helper = "mou_asm_cap_writer_close";
+        else {
+          snprintf(hbuf, sizeof hbuf, "mou_asm_cap_atomic_%s", m);
+          helper = hbuf;
+        }
+        helper_args = (!strcmp(m, "write") ||
+                       !strcmp(m, "write_lines")) ? 1 : 0; }
+    else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Lock"))
+      { helper = "mou_asm_cap_lock_release"; helper_args = 0; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Proc"))
       { helper = !strcmp(m, "run_with") ? "mou_asm_cap_proc_run_with"
                                         : "mou_asm_cap_proc_run";
@@ -4188,18 +4401,24 @@ static void asm_gen_call(Node *n, int dest) {
       { helper = !strcmp(m, "read") ? "mou_asm_cap_io_read_dir" :
                  !strcmp(m, "realpath") ? "mou_asm_cap_io_read_dir_realpath" :
                  !strcmp(m, "list_dir") ? "mou_asm_cap_io_read_dir_list_dir" :
+                 !strcmp(m, "open_reader") ? "mou_asm_cap_io_read_dir_open_reader" :
                  !strcmp(m, "stat_size") ? "mou_asm_cap_io_read_dir_stat_size" :
                  !strcmp(m, "stat_mtime") ? "mou_asm_cap_io_read_dir_stat_mtime"
                                         : "mou_asm_cap_io_read_dir_stat";
         helper_args = 1; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "IoWriteDir"))
-      { helper = !strcmp(m, "mkdir") ? "mou_asm_cap_io_write_dir_mkdir" :
-                 !strcmp(m, "remove") ? "mou_asm_cap_io_write_dir_remove" :
-                 !strcmp(m, "append") ? "mou_asm_cap_io_write_dir_append" :
-                 !strcmp(m, "rename") ? "mou_asm_cap_io_write_dir_rename"
-                                     : "mou_asm_cap_io_write_dir";
-        helper_args = (!strcmp(m, "mkdir") || !strcmp(m, "remove"))
-                        ? 1 : 2; }
+      { static char hbuf[128];
+        if (!strcmp(m, "write")) helper = "mou_asm_cap_io_write_dir";
+        else {
+          snprintf(hbuf, sizeof hbuf, "mou_asm_cap_io_write_dir_%s", m);
+          helper = hbuf;
+        }
+        helper_args = (!strcmp(m, "mkdir") || !strcmp(m, "remove") ||
+                       !strcmp(m, "open_writer") ||
+                       !strcmp(m, "open_appender") ||
+                       !strcmp(m, "open_atomic") ||
+                       !strcmp(m, "lock") ||
+                       !strcmp(m, "try_lock")) ? 1 : 2; }
     else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Sys"))
       { helper = !strcmp(m, "exit") ? "mou_asm_cap_sys_exit" :
                  !strcmp(m, "env") ? "mou_asm_cap_sys_env" :

@@ -547,3 +547,30 @@ userinfo、无 mTLS；time 无时区库/DST；Unicode 无 grapheme
 （长批处理累计分配）、字符串插值、record update、glob/
 递归 helper、哈希/编码、sleep/单调时钟、proc 超时可调/
 并行、err.make 无位置。
+
+## 第 6 轮：流式读写 + 原子写/文件锁（2026-12-20）
+
+场景程序 `scenarios/stream_log.{mou,py}`（与 log_batch 同
+输入同输出，mem_mb 64→16，报告 write_atomic 落盘），接入
+run_scenarios.sh。探针证据（合成数据，不进仓库）：
+
+- 1M 行日志（200 文件×5000 行，67MB）整文件版：C 后端
+  17.5s、峰值 RSS 2130MiB；Python 逐行 2.62s/13.2MiB。
+  200k 行归因：read+split 93ms/73MiB；+slice/持久化 bump
+  336ms/268MiB（约 1KB/行，treap 路径拷贝）；+trim/
+  re.captures 2.53s/224MiB（约 12.6µs/行）；全量
+  3.19s/428MiB。结论：流式 reader 必须配套借用视图、
+  slice 视图化、原地计数、scratch 计量修正、re 缓冲复用。
+- 原子/锁缺位：write_atomic/lock 编译期 E_SEMA_006；
+  报告先截断后 append 20000 行，80ms SIGKILL 只剩
+  5280/20001 行、旧报告消失；两进程同写交错撕裂丢行
+  （39967 行混杂、半行碎片）。
+- 权限洞：目录 write 经作用域内符号链接写到作用域外
+  成功。本轮修复并带负面测试（write/append/open_writer/
+  lock 符号链接逃逸全拒，atomic 替换链接不跟随）。
+
+补能力与回归见 CHANGELOG 未发布 1.2；`tests/run_m14.sh`
+覆盖双后端自检、崩溃 return/exit/panic/SIGKILL、多进程
+lock+atomic 计数、跨进程 flock、输入大于 mem 预算的
+流式运行。复测数字见 BENCH.md 第 6 轮节（含仍输的
+逐行 re.captures 形态）。

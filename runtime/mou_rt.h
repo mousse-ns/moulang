@@ -107,7 +107,8 @@ int mou_str_cmp(MouStr a, MouStr b);
 int mou_str_eq(MouStr a, MouStr b);
 MouStr mou_int_str(int64_t v);
 /* M5 string stdlib: byte indices; slice clamps, find/byte_at return -1 */
-MouStr mou_str_slice(MouStr s, int64_t start, int64_t end);
+MouStr mou_str_slice(MouStr s, int64_t start, int64_t end); /* view, no copy (round 6) */
+MouStr mou_str_copy(MouStr s); /* explicit owned copy */
 int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start);
 int64_t mou_str_byte_at(MouStr s, int64_t idx);
 MouStr mou_str_intern(MouStr s);
@@ -251,6 +252,36 @@ MouResult mou_cap_io_write_dir_rename(MouCap cap, MouStr from,
 MouResult mou_cap_io_write_dir_remove(MouCap cap, MouStr path);
 MouResult mou_cap_io_read_dir_stat_size(MouCap cap, MouStr path);
 MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path);
+/* round 6 streaming handles (Reader/Writer/AtomicWriter/Lock are
+   capability-shaped: kind names the handle, scope packs runtime
+   state), atomic write (temp+fsync+rename) and flock. Opening
+   re-checks the declaring cap scope; next_line/read_chunk return
+   borrowed views valid until the next read on that reader. */
+MouResult mou_cap_io_open_reader(MouCap cap);
+MouResult mou_cap_io_read_dir_open_reader(MouCap cap, MouStr path);
+MouResult mou_cap_reader_next_line(MouCap cap);
+MouResult mou_cap_reader_read_chunk(MouCap cap, int64_t max_bytes);
+MouResult mou_cap_reader_close(MouCap cap);
+MouResult mou_cap_reader_next_lines(MouCap cap, int64_t max_lines);
+MouResult mou_cap_io_open_writer(MouCap cap);
+MouResult mou_cap_io_open_appender(MouCap cap);
+MouResult mou_cap_io_open_atomic(MouCap cap);
+MouResult mou_cap_io_write_dir_open_writer(MouCap cap, MouStr path);
+MouResult mou_cap_io_write_dir_open_appender(MouCap cap, MouStr path);
+MouResult mou_cap_io_write_dir_open_atomic(MouCap cap, MouStr path);
+MouResult mou_cap_writer_write(MouCap cap, MouStr text);
+MouResult mou_cap_writer_write_lines(MouCap cap, MouList lines);
+MouResult mou_cap_writer_close(MouCap cap);
+MouResult mou_cap_atomic_commit(MouCap cap);
+MouResult mou_cap_atomic_abort(MouCap cap);
+MouResult mou_cap_io_write_atomic(MouCap cap, MouStr text);
+MouResult mou_cap_io_write_dir_write_atomic(MouCap cap, MouStr path,
+                                            MouStr text);
+MouResult mou_cap_io_lock(MouCap cap);
+MouResult mou_cap_io_try_lock(MouCap cap);
+MouResult mou_cap_io_write_dir_lock(MouCap cap, MouStr path);
+MouResult mou_cap_io_write_dir_try_lock(MouCap cap, MouStr path);
+MouResult mou_cap_lock_release(MouCap cap);
 /* M6 sys capability (sys.system()): process/host interaction a CLI
    program needs -- exit code, environment, cwd, executable directory.
    One capability, one effect (sys), audited in the program block like
@@ -336,6 +367,11 @@ MouStr mou_csv_format_row(MouList fields);
 MouStr mou_html_unescape(MouStr s);
 MouStr mou_html_strip_tags(MouStr s);
 MouMap mou_map_bump(MouMap m, MouStr key, int64_t by);
+/* round 6 in-place accumulator update: existing key allocates
+   nothing, insert copies the key once; older headers may observe
+   the update (see mou_rt.c) */
+MouMap mou_map_put_in_place(MouMap m, MouStr key, MouVal v);
+MouMap mou_map_bump_in_place(MouMap m, MouStr key, int64_t by);
 MouList mou_map_values(MouMap m);
 MouMap mou_map_remove(MouMap m, MouStr key);
 MouList mou_map_keys_by_value(MouMap m);
@@ -561,5 +597,45 @@ void mou_asm_html_unescape(MouVal *out, MouVal *s);
 void mou_asm_html_strip_tags(MouVal *out, MouVal *s);
 void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_find_captures(MouVal *out, MouVal *text, MouVal *pat);
+void mou_asm_str_copy(MouVal *out, MouVal *s);
+void mou_asm_map_put_in_place(MouVal *out, MouVal *m, MouVal *key,
+                              MouVal *v);
+void mou_asm_map_bump_in_place(MouVal *out, MouVal *m, MouVal *key,
+                               MouVal *by);
+void mou_asm_cap_io_open_reader(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_read_dir_open_reader(MouVal *out, MouVal *cap,
+                                         MouVal *path);
+void mou_asm_cap_reader_next_line(MouVal *out, MouVal *cap);
+void mou_asm_cap_reader_read_chunk(MouVal *out, MouVal *cap,
+                                   MouVal *max_bytes);
+void mou_asm_cap_reader_close(MouVal *out, MouVal *cap);
+void mou_asm_cap_reader_next_lines(MouVal *out, MouVal *cap,
+                                   MouVal *max_lines);
+void mou_asm_cap_io_open_writer(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_open_appender(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_open_atomic(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_write_dir_open_writer(MouVal *out, MouVal *cap,
+                                          MouVal *path);
+void mou_asm_cap_io_write_dir_open_appender(MouVal *out, MouVal *cap,
+                                            MouVal *path);
+void mou_asm_cap_io_write_dir_open_atomic(MouVal *out, MouVal *cap,
+                                          MouVal *path);
+void mou_asm_cap_writer_write(MouVal *out, MouVal *cap, MouVal *text);
+void mou_asm_cap_writer_write_lines(MouVal *out, MouVal *cap,
+                                    MouVal *lines);
+void mou_asm_cap_writer_close(MouVal *out, MouVal *cap);
+void mou_asm_cap_atomic_commit(MouVal *out, MouVal *cap);
+void mou_asm_cap_atomic_abort(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_write_atomic(MouVal *out, MouVal *cap,
+                                 MouVal *text);
+void mou_asm_cap_io_write_dir_write_atomic(MouVal *out, MouVal *cap,
+                                           MouVal *path, MouVal *text);
+void mou_asm_cap_io_lock(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_try_lock(MouVal *out, MouVal *cap);
+void mou_asm_cap_io_write_dir_lock(MouVal *out, MouVal *cap,
+                                   MouVal *path);
+void mou_asm_cap_io_write_dir_try_lock(MouVal *out, MouVal *cap,
+                                       MouVal *path);
+void mou_asm_cap_lock_release(MouVal *out, MouVal *cap);
 void mou_asm_deferred_run(int mark, MouVal *result);
 int mou_asm_main_result(MouVal *result);

@@ -379,7 +379,8 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
   }
   let named = ["Err", "Net", "IoRead", "IoWrite", "IoReadDir",
     "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps", "Response",
-    "ProcResult", "Sys", "Json"]
+    "ProcResult", "Sys", "Json", "Reader", "Writer", "AtomicWriter",
+    "Lock"]
   mut is_named = false
   mut i = 0
   while i < named.len {
@@ -402,7 +403,8 @@ fn sm_resolve_type(caps: Caps, nodes: List<Node>, ss: SS,
   mut pool = ["Int", "Float", "Bool", "Str", "Bytes", "Unit", "List",
     "Map", "Option", "Result", "Err", "Net", "IoRead", "IoWrite",
     "IoReadDir", "IoWriteDir", "Clock", "Rand", "Proc", "Args", "Caps",
-    "Response", "ProcResult", "Sys", "Json"]
+    "Response", "ProcResult", "Sys", "Json", "Reader", "Writer",
+    "AtomicWriter", "Lock"]
   i = 0
   while i < ss.structs.len && pool.len < 128 {
     pool = list.push(pool, ss.structs[i].name)
@@ -748,6 +750,101 @@ fn sm_check_call(caps: Caps, nodes: List<Node>, ss: SS,
                               "IoWriteDir.mkdir")
       return sm_result_ty(cur, 6)
     }
+    // round 6 streaming handles / atomic write / lock: opening
+    // re-checks the declaring cap scope; handle ops carry the
+    // effect of the cap they came from
+    if bkind == 11 && bname == "IoRead" && m == "open_reader" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [],
+                          "IoRead.open_reader")
+      cur = sm_require_effect(caps, nodes, cur, "io.read", node,
+                              "IoRead.open_reader")
+      let rt = sm_named_ty(cur, "Reader")
+      return sm_result_ty(rt.ss, rt.ty)
+    }
+    if bkind == 11 && bname == "IoReadDir" && m == "open_reader" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [4],
+                          "IoReadDir.open_reader")
+      cur = sm_require_effect(caps, nodes, cur, "io.read", node,
+                              "IoReadDir.open_reader")
+      let rt = sm_named_ty(cur, "Reader")
+      return sm_result_ty(rt.ss, rt.ty)
+    }
+    if bkind == 11 && bname == "Reader" &&
+       (m == "next_line" || m == "read_chunk" || m == "next_lines" ||
+        m == "close") {
+      let what = "Reader." + m
+      if m == "read_chunk" || m == "next_lines" {
+        cur = sm_check_args(caps, nodes, cur, node, 1, [1], what)
+      } else {
+        cur = sm_check_args(caps, nodes, cur, node, 1, [], what)
+      }
+      cur = sm_require_effect(caps, nodes, cur, "io.read", node, what)
+      if m == "close" { return sm_result_ty(cur, 6) }
+      if m == "next_lines" {
+        let lt = sm_ty_make(cur, 7, "List", 4, -1)
+        return sm_result_ty(lt.ss, lt.ty)
+      }
+      let ot = sm_ty_make(cur, 9, "Option", 4, -1)
+      return sm_result_ty(ot.ss, ot.ty)
+    }
+    if bkind == 11 && (bname == "IoWrite" || bname == "IoWriteDir") &&
+       (m == "open_writer" || m == "open_appender" ||
+        m == "open_atomic" || m == "write_atomic" ||
+        m == "lock" || m == "try_lock") {
+      let what = bname + "." + m
+      mut want: List<Int> = []
+      if bname == "IoWriteDir" { want = [4] }
+      if m == "write_atomic" {
+        if bname == "IoWriteDir" { want = [4, 4] } else { want = [4] }
+      }
+      cur = sm_check_args(caps, nodes, cur, node, 1, want, what)
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node, what)
+      if m == "write_atomic" { return sm_result_ty(cur, 6) }
+      if m == "lock" {
+        let lt2 = sm_named_ty(cur, "Lock")
+        return sm_result_ty(lt2.ss, lt2.ty)
+      }
+      if m == "try_lock" {
+        let lk = sm_named_ty(cur, "Lock")
+        let ot = sm_ty_make(lk.ss, 9, "Option", lk.ty, -1)
+        return sm_result_ty(ot.ss, ot.ty)
+      }
+      mut hname = "Writer"
+      if m == "open_atomic" { hname = "AtomicWriter" }
+      let ht = sm_named_ty(cur, hname)
+      return sm_result_ty(ht.ss, ht.ty)
+    }
+    if bkind == 11 && (bname == "Writer" || bname == "AtomicWriter") &&
+       (m == "write" || m == "write_lines") {
+      let what = bname + "." + m
+      if m == "write_lines" {
+        let lt = sm_ty_make(cur, 7, "List", 4, -1)
+        cur = sm_check_args(caps, nodes, lt.ss, node, 1, [lt.ty], what)
+      } else {
+        cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
+      }
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node, what)
+      return sm_result_ty(cur, 6)
+    }
+    if bkind == 11 && bname == "Writer" && m == "close" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [], "Writer.close")
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node,
+                              "Writer.close")
+      return sm_result_ty(cur, 6)
+    }
+    if bkind == 11 && bname == "AtomicWriter" &&
+       (m == "commit" || m == "abort") {
+      let what = "AtomicWriter." + m
+      cur = sm_check_args(caps, nodes, cur, node, 1, [], what)
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node, what)
+      return sm_result_ty(cur, 6)
+    }
+    if bkind == 11 && bname == "Lock" && m == "release" {
+      cur = sm_check_args(caps, nodes, cur, node, 1, [], "Lock.release")
+      cur = sm_require_effect(caps, nodes, cur, "io.write", node,
+                              "Lock.release")
+      return sm_result_ty(cur, 6)
+    }
     if bkind == 11 && bname == "Sys" {
       if m == "exit" {
         cur = sm_check_args(caps, nodes, cur, node, 1, [1], "Sys.exit")
@@ -1015,7 +1112,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       cur = sm_check_args(caps, nodes, cur, node, 1, [4, 1], what)
       return CR { ss: cur, ty: 1 }
     }
-    if m == "intern" {
+    if m == "intern" || m == "copy" {
       cur = sm_check_args(caps, nodes, cur, node, 1, [4], what)
       return CR { ss: cur, ty: 4 }
     }
@@ -1315,7 +1412,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     }
     return sm_ty_make(cur, 7, "List", 0, -1)
   }
-  if mod == "map" && m == "put" {
+  if mod == "map" && (m == "put" || m == "put_in_place") {
     if n.kids.len < 2 {
       cur = sm_check_args(caps, nodes, cur, node, 1, [0, 0, 0], what)
       return CR { ss: cur, ty: 0 }
@@ -1325,27 +1422,27 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     let mt = mr.ty
     if cur.types[mt].kind != 8 && cur.types[mt].kind != 0 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002", n.kids[1],
-        "Map", "map.put takes a Map as first argument", "[]", "", 0,
-        "map.put: expected Map, found non-Map")
+        "Map", what + " takes a Map as first argument", "[]", "", 0,
+        what + ": expected Map, found non-Map")
     }
     if n.kids.len != 4 {
       cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_003", node,
         "three arguments",
-        "map.put(m, key, value) returns the updated map; assign it back",
-        "[]", "", 0, "map.put takes 3 argument(s), found " +
+        what + "(m, key, value) returns the updated map; assign it back",
+        "[]", "", 0, what + " takes 3 argument(s), found " +
           (n.kids.len - 1).str)
     }
     if n.kids.len > 2 {
       let kr = sm_check_expr(caps, nodes, cur, n.kids[2])
       cur = sm_expect_type(caps, nodes, kr.ss, n.kids[2], 4, kr.ty,
-                           "map.put key")
+                           what + " key")
     }
     if n.kids.len > 3 {
       let vr = sm_check_expr(caps, nodes, cur, n.kids[3])
       cur = vr.ss
       if cur.types[mt].kind == 8 {
         cur = sm_expect_type(caps, nodes, cur, n.kids[3],
-                             cur.types[mt].b, vr.ty, "map.put value")
+                             cur.types[mt].b, vr.ty, what + " value")
       }
     }
     mut i = 4
@@ -1384,7 +1481,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     return sm_ty_make(cur, 7, "List", 4, -1)
   }
   if mod == "map" && (m == "values" || m == "keys_by_value" ||
-     m == "remove" || m == "bump") {
+     m == "remove" || m == "bump" || m == "bump_in_place") {
     mut nargs = 3
     if m == "values" || m == "keys_by_value" { nargs = 1 }
     if m == "remove" { nargs = 2 }
@@ -1403,14 +1500,15 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
         "Map", "map functions take a Map as first argument", "[]", "",
         0, what + ": expected Map, found non-Map")
     }
-    if (m == "bump" || m == "keys_by_value") &&
+    if (m == "bump" || m == "bump_in_place" ||
+        m == "keys_by_value") &&
        cur.types[mt].kind == 8 {
       let vk = cur.types[cur.types[mt].b].kind
       if vk != 1 && vk != 0 {
         let es = sm_type_str(cur.types, cur.types[mt].b, 160)
         cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_002",
           n.kids[1], "Map<Str, Int>",
-          "map.bump/keys_by_value count Int values (Counter)",
+          "map.bump/bump_in_place/keys_by_value count Int values (Counter)",
           "[]", "", 0, what + ": expected Map<Str, Int>, found " +
           "Map<Str, " + es + ">")
       }
@@ -1419,7 +1517,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
       mut exp = "three arguments"
       if nargs == 1 { exp = "one argument" }
       if nargs == 2 { exp = "two arguments" }
-      mut hint = "map.bump(m, key, by) adds by to the Int count"
+      mut hint = what + "(m, key, by) adds by to the Int count"
       if m == "values" {
         hint = "map.values(m) returns values in ascending key order"
       }
@@ -1442,7 +1540,7 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     if n.kids.len > 3 {
       let vr = sm_check_expr(caps, nodes, cur, n.kids[3])
       cur = sm_expect_type(caps, nodes, vr.ss, n.kids[3], 1, vr.ty,
-                           "map.bump by")
+                           what + " by")
     }
     mut i = nargs + 1
     while i < n.kids.len {
@@ -1636,10 +1734,11 @@ fn sm_check_module_call(caps: Caps, nodes: List<Node>, ss: SS,
     "sqrt", "round", "format_signed", "unique", "sum", "bump",
     "values", "keys_by_value", "captures", "find_captures",
     "unescape", "strip_tags", "format_row", "char_len",
-    "char_slice", "format_offset", "parse_offset"]
+    "char_slice", "format_offset", "parse_offset", "copy",
+    "put_in_place", "bump_in_place"]
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", callee,
     "known module function",
-    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/stringify_pretty/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put/items/get_int/get_str/get_float/get_bool; str: find/slice/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace/pad_left/pad_right/repeat/format/char_len/char_slice; list: push/sort/sort_by/slice/reverse/remove/contains/index_of/unique/sum/min/max; map: empty/put/keys/values/remove/bump/keys_by_value; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float/abs/min/max; float: to_int/format_fixed/format_signed/abs/min/max/floor/ceil/round/sqrt; time: format/parse/format_offset/parse_offset; re: find_all/is_match/replace/captures/find_captures; csv: parse/format_row; html: unescape/strip_tags",
+    "json: int/str/float/bool/parse/get/keys/len/as_int/as_str/as_float/as_bool/stringify/stringify_pretty/type_of/is_null/from_str/from_int/from_float/from_bool/null/object/array/put/items/get_int/get_str/get_float/get_bool; str: find/slice/copy/byte_at/intern/to_int/to_float/split/trim/contains/join/replace/lower/upper/starts_with/ends_with/split_whitespace/pad_left/pad_right/repeat/format/char_len/char_slice; list: push/sort/sort_by/slice/reverse/remove/contains/index_of/unique/sum/min/max; map: empty/put/put_in_place/keys/values/remove/bump/bump_in_place/keys_by_value; err: make; option: or/is_some/is_none; result: is_ok/error; int: to_float/abs/min/max; float: to_int/format_fixed/format_signed/abs/min/max/floor/ceil/round/sqrt; time: format/parse/format_offset/parse_offset; re: find_all/is_match/replace/captures/find_captures; csv: parse/format_row; html: unescape/strip_tags",
     sm_candidates(m, pool), "", 0,
     "unknown function '" + mod + "." + m + "'")
   mut i = 1

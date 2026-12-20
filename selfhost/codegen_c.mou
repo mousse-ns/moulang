@@ -55,7 +55,9 @@ fn cg_ctype(ctx: Ctx, ty: Int) -> Str {
     if t.name == "Net" || t.name == "IoRead" || t.name == "IoWrite" ||
        t.name == "IoReadDir" || t.name == "IoWriteDir" ||
        t.name == "Clock" || t.name == "Rand" || t.name == "Proc" ||
-       t.name == "Args" || t.name == "Sys" {
+       t.name == "Args" || t.name == "Sys" || t.name == "Reader" ||
+       t.name == "Writer" || t.name == "AtomicWriter" ||
+       t.name == "Lock" {
       return "MouCap"
     }
     return "Mou_" + t.name
@@ -361,7 +363,7 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         let boxed = (mod == "list" && i == 2 &&
                      (m == "push" || m == "contains" ||
                       m == "index_of")) ||
-          (mod == "map" && m == "put" && i == 3)
+          (mod == "map" && (m == "put" || m == "put_in_place") && i == 3)
         if boxed {
           cur = cg_box_expr(ctx, cur, n.kids[i])
         } else {
@@ -390,12 +392,58 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         if m == "remove" {
           helper = "mou_cap_io_remove" helper_args = 0
         } else {
-          helper = "mou_cap_io_write" helper_args = 1
+          if m == "open_writer" {
+            helper = "mou_cap_io_open_writer" helper_args = 0
+          } else {
+            if m == "open_appender" {
+              helper = "mou_cap_io_open_appender" helper_args = 0
+            } else {
+              if m == "open_atomic" {
+                helper = "mou_cap_io_open_atomic" helper_args = 0
+              } else {
+                if m == "write_atomic" {
+                  helper = "mou_cap_io_write_atomic" helper_args = 1
+                } else {
+                  if m == "lock" {
+                    helper = "mou_cap_io_lock" helper_args = 0
+                  } else {
+                    if m == "try_lock" {
+                      helper = "mou_cap_io_try_lock" helper_args = 0
+                    } else {
+                      helper = "mou_cap_io_write" helper_args = 1
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
     if bkind == 11 && bname == "IoRead" {
-      helper = "mou_cap_io_read" helper_args = 0
+      if m == "open_reader" {
+        helper = "mou_cap_io_open_reader" helper_args = 0
+      } else {
+        helper = "mou_cap_io_read" helper_args = 0
+      }
+    }
+    if bkind == 11 && bname == "Reader" {
+      helper = "mou_cap_reader_" + m
+      if m == "read_chunk" || m == "next_lines" { helper_args = 1 }
+    }
+    if bkind == 11 && (bname == "Writer" || bname == "AtomicWriter") {
+      if m == "write" || m == "write_lines" {
+        helper = "mou_cap_writer_" + m helper_args = 1
+      } else {
+        if m == "close" {
+          helper = "mou_cap_writer_close" helper_args = 0
+        } else {
+          helper = "mou_cap_atomic_" + m helper_args = 0
+        }
+      }
+    }
+    if bkind == 11 && bname == "Lock" {
+      helper = "mou_cap_lock_release" helper_args = 0
     }
     if bkind == 11 && bname == "IoReadDir" {
       if m == "read" { helper = "mou_cap_io_read_dir" }
@@ -408,6 +456,9 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         helper = "mou_cap_io_read_dir_stat_mtime"
       }
       if m == "list_dir" { helper = "mou_cap_io_read_dir_list_dir" }
+      if m == "open_reader" {
+        helper = "mou_cap_io_read_dir_open_reader"
+      }
       helper_args = 1
     }
     if bkind == 11 && bname == "IoWriteDir" {
@@ -423,7 +474,18 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
             if m == "rename" {
               helper = "mou_cap_io_write_dir_rename" helper_args = 2
             } else {
-              helper = "mou_cap_io_write_dir" helper_args = 2
+              if m == "open_writer" || m == "open_appender" ||
+                 m == "open_atomic" || m == "lock" ||
+                 m == "try_lock" {
+                helper = "mou_cap_io_write_dir_" + m helper_args = 1
+              } else {
+                if m == "write_atomic" {
+                  helper = "mou_cap_io_write_dir_write_atomic"
+                  helper_args = 2
+                } else {
+                  helper = "mou_cap_io_write_dir" helper_args = 2
+                }
+              }
             }
           }
         }

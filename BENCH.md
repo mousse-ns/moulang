@@ -521,3 +521,26 @@ api_merge 13.4 vs 52.9；kernel 31.5 vs py 427.4、C 16.2；
 startup 1.3 vs 25.3。本轮运行时修复对编译路径的影响：
 proc.run poll 空等修复后 mouc build hello 136→30 ms
 （as/ld 经 proc 调用，探针实测，见 SCENARIOS.md）。
+
+## 通用性第 6 轮复测：1M 行流式批处理（2026-12-20）
+
+同一任务同数据同输出（200 文件×5000 行=1M 行日志，67MB，
+计数 by level/service/hour + 错误签名归一化 + 报告落盘；
+输出逐字一致已 diff 校验）。本机 1.5 CPU，3 轮中位
+（re.captures 版 1 轮），峰值 RSS 为子进程 ru_maxrss。
+
+| 形态 | 墙钟 | 峰值 RSS | mem_mb |
+|---|---|---|---|
+| mou 整文件版（第 6 轮前，C 后端） | 17.5s | 2130MiB | 需 >2048 |
+| Python 逐行 + re | 2.85s | 13.0MiB | — |
+| mou 流式 next_lines+固定列+bump_in_place（asm） | 1.44s | 24.1MiB | 16 通过 |
+| mou 流式同上（C 后端） | 0.89s | 12.3MiB | 16 通过 |
+| mou 流式 next_lines+逐行 re.captures（asm） | 12.5s | 375MiB | 需 512 |
+
+读法：流式+视图+原地计数把内存从 2130MiB 压到与 Python
+同量级（C 后端略低、asm 约 1.9×），固定列解析比 Python
+逐行 re 快约 2–3×。仍输项如实记：逐行 re.captures 形态
+捕获表逐行分配（约 300B/行累计）+ Pike VM 成本，12.5s/
+375MiB 远输 Python——流式治的是文件驻留，治不了逐行
+捕获分配；该形态 mem_mb 需按累计量声明。next_line 逐行
+装箱约 96B/行（asm），长批处理用 next_lines。

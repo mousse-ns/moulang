@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/file.h> /* flock */
 #include <sys/types.h>
 #include <limits.h>
 #include <dirent.h>
@@ -146,6 +147,7 @@ static void json_escape_out(const char *s, int64_t len) {
    E_BUDGET carries the limit description ("cpu_ms <= 5000",
    "mem_mb <= 64", "net_bytes <= 1048576",
    "io.write @limit <= 1 in fn write_twice"); other codes pass "". */
+static void mou_handles_cleanup(void); /* round 6, defined with io */
 _Noreturn void mou_panic_expected(const char *code, const char *message,
                                   const char *expected) {
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
@@ -160,6 +162,7 @@ _Noreturn void mou_panic_expected(const char *code, const char *message,
   fputs("\",\"fix_hint\":\"", stderr);
   json_escape_out(mou_fix_hint(code), (int64_t)strlen(mou_fix_hint(code)));
   fputs("\",\"candidates\":[],\"retry\":false}\n", stderr);
+  mou_handles_cleanup();
   exit(3);
 }
 _Noreturn void mou_panic(const char *code, const char *message) {
@@ -190,6 +193,7 @@ _Noreturn void mou_contract_panic(const char *fn, const char *contract,
   json_escape_out(fn, (int64_t)strlen(fn));
   fputs("\",\"contract\":\"", stderr); fputs(contract, stderr);
   fputs("\",\"retry\":false}\n", stderr);
+  mou_handles_cleanup();
   exit(3);
 }
 
@@ -296,8 +300,15 @@ void mou_deferred_run(int mark, MouVal result) {
    internal scratch buffers no value can reference (sort temp,
    growing read/proc buffers), which go through mou_scratch_free
    into a size-classed free list for reuse. mem budget counts
-   requested bytes cumulatively, as before; scratch reuse still
-   counts each request, so budget behavior is unchanged. */
+   arena-resident bytes: a fresh bump counts its request, reusing
+   a scratch block counts nothing (the block was counted when it
+   was first bumped and reuse does not grow resident memory).
+   Round 6 (streaming): before this, scratch reuse counted every
+   request, so per-line regex work buffers alone could exhaust
+   mem_mb on a long batch even though RSS stayed flat -- the
+   budget now bounds resident arena size, which is what mem_mb
+   is declared against. Value allocations are never freed, so
+   they still count cumulatively. */
 #define MOU_ARENA_BLOCK (4u * 1024u * 1024u)
 static char *arena_cur, *arena_end;
 static void *scratch_free_list[24]; /* by log2 size class */
@@ -321,21 +332,6 @@ static void *arena_bump(size_t n) {
   return p;
 }
 void *mou_alloc(size_t n) {
-  if (mou_budget.mem_mb_limit >= 0) {
-    int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
-      ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
-    if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
-      char msg[256], exp[64];
-      snprintf(msg, sizeof msg,
-               "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
-               "requested %zu bytes",
-               (long long)mou_budget.mem_mb_limit,
-               (long long)mou_budget.mem_bytes_used, n);
-      snprintf(exp, sizeof exp, "mem_mb <= %lld",
-               (long long)mou_budget.mem_mb_limit);
-      mou_panic_expected("E_BUDGET", msg, exp);
-    }
-  }
   /* every allocation carries its capacity in the 16 bytes before
      the returned pointer, so a scratch block is only reused when
      it actually fits (size classes alone would let a 520-byte
@@ -356,12 +352,29 @@ void *mou_alloc(size_t n) {
       link = (void **)*link;
     }
   }
-  if (!p) {
-    char *base = arena_bump(want + 16);
-    if (!base) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
-    *(size_t *)base = want;
-    p = base + 16;
+  if (p) { /* scratch reuse: resident bytes already counted */
+    memset(p, 0, want);
+    return p;
   }
+  if (mou_budget.mem_mb_limit >= 0) {
+    int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
+      ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
+    if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
+      char msg[256], exp[64];
+      snprintf(msg, sizeof msg,
+               "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
+               "requested %zu bytes",
+               (long long)mou_budget.mem_mb_limit,
+               (long long)mou_budget.mem_bytes_used, n);
+      snprintf(exp, sizeof exp, "mem_mb <= %lld",
+               (long long)mou_budget.mem_mb_limit);
+      mou_panic_expected("E_BUDGET", msg, exp);
+    }
+  }
+  char *base = arena_bump(want + 16);
+  if (!base) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
+  *(size_t *)base = want;
+  p = base + 16;
   memset(p, 0, want);
   mou_budget.mem_bytes_used += (int64_t)n;
   return p;
@@ -381,6 +394,18 @@ void *mou_dup(const void *p, size_t n) {
   void *q = mou_alloc(n);
   memcpy(q, p, n);
   return q;
+}
+/* grow a reusable scratch buffer to at least `need` bytes: the old
+   block returns to the free list, the new one is counted once
+   against mem_mb (peak, not per use). Contents are not preserved. */
+static void *mou_scratch_grow(void *old, size_t *cap, size_t need) {
+  if (*cap >= need) return old;
+  size_t ncap = *cap ? *cap : 4096;
+  while (ncap < need) ncap *= 2;
+  void *nb = mou_alloc(ncap);
+  if (old) mou_scratch_free(old, *cap);
+  *cap = ncap;
+  return nb;
 }
 
 /* ---------- Str ---------- */
@@ -428,16 +453,28 @@ MouStr mou_bool_str(int v) { return mou_str_lit(v ? "true" : "false", v ? 4 : 5)
 
 /* M5 string stdlib. Indices are byte offsets (Str is UTF-8 bytes);
    slice clamps both ends into [0, len] and yields "" when start > end,
-   so it is total: lexer/parser code never panics on a slice. */
+   so it is total: lexer/parser code never panics on a slice.
+   Round 6: slice/trim/char_slice (and therefore split fields and
+   regex captures) return views into the parent string instead of
+   copies. Str is length-based everywhere in the runtime (nothing
+   assumes NUL termination), and arena strings are immutable and
+   never freed, so value semantics are unchanged; the only new
+   observable is lifetime coupling to a borrowed stream line --
+   a slice of a Reader line is invalidated with the line, exactly
+   like the line itself (see SPEC_FOR_AI.md streaming section).
+   str.copy is the explicit owned-copy entry. */
 MouStr mou_str_slice(MouStr s, int64_t start, int64_t end) {
   if (start < 0) start = 0;
   if (end > s.len) end = s.len;
   if (start > s.len) start = s.len;
   if (end < start) end = start;
-  int64_t n = end - start;
-  char *buf = mou_alloc((size_t)n + 1);
-  memcpy(buf, s.data + start, (size_t)n);
-  MouStr r = {buf, n};
+  MouStr r = {s.data + start, end - start};
+  return r;
+}
+MouStr mou_str_copy(MouStr s) {
+  char *buf = mou_alloc((size_t)s.len + 1);
+  memcpy(buf, s.data, (size_t)s.len);
+  MouStr r = {buf, s.len};
   return r;
 }
 /* generality round 5: code-point view of Str. The byte view stays
@@ -492,10 +529,7 @@ MouStr mou_str_char_slice(MouStr s, int64_t start, int64_t end) {
   if (byte_start < 0) byte_start = s.len;
   if (byte_end < 0) byte_end = s.len;
   if (byte_end < byte_start) byte_end = byte_start;
-  int64_t n = byte_end - byte_start;
-  char *buf = mou_alloc((size_t)n + 1);
-  memcpy(buf, s.data + byte_start, (size_t)n);
-  MouStr r = {buf, n};
+  MouStr r = {s.data + byte_start, byte_end - byte_start};
   return r;
 }
 /* first index >= start where needle occurs, else -1; empty needle
@@ -1286,6 +1320,14 @@ static int cap_kind_ok(MouCap cap, const char *kind) {
    scope; diagnostics must only ever show the host part (the proxy
    URL may carry credentials) */
 static void cap_display_scope(MouCap cap, char *buf, size_t cap_buf) {
+  /* stream/lock handles pack a state pointer in scope, not a string */
+  if (cap.kind && (!strcmp(cap.kind, "io.reader") ||
+                   !strcmp(cap.kind, "io.writer") ||
+                   !strcmp(cap.kind, "io.atomic_writer") ||
+                   !strcmp(cap.kind, "io.lock"))) {
+    snprintf(buf, cap_buf, "<%s handle>", cap.kind);
+    return;
+  }
   const char *scope = cap.scope ? cap.scope : "";
   size_t len = strlen(scope);
   if (cap.kind && !strcmp(cap.kind, "net.proxy")) {
@@ -1444,6 +1486,23 @@ static char *io_dir_join(const char *dir, MouStr path, int for_write) {
   }
   return joined;
 }
+/* Round 6 permission fix: io_dir_join(for_write) checked the
+   parent directory's realpath, but a final-component symlink
+   inside the scope pointing outside was followed by fopen, so
+   write/append escaped the declared scope (probe-verified).
+   Writing through a symlink is now allowed only when the
+   resolved target stays inside the scope, matching read.
+   rename/remove act on the link itself and stay as they were;
+   atomic write replaces the link itself (rename), never follows. */
+static int io_dir_target_inside(const char *dir, const char *joined) {
+  char dir_real[PATH_MAX], tgt_real[PATH_MAX];
+  if (!realpath(dir, dir_real)) return 1; /* fopen will fail later */
+  if (!realpath(joined, tgt_real)) return 1; /* does not exist yet */
+  size_t dl = strlen(dir_real);
+  return !strcmp(tgt_real, dir_real) ||
+    (strncmp(tgt_real, dir_real, dl) == 0 &&
+     (dl == 1 || tgt_real[dl] == '/'));
+}
 MouResult mou_cap_io_read_dir(MouCap cap, MouStr path) {
   const char *lim = effect_charge("io.read");
   if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
@@ -1460,7 +1519,7 @@ MouResult mou_cap_io_write_dir(MouCap cap, MouStr path, MouStr text) {
   if (!cap_kind_ok(cap, "io.write_dir"))
     return cap_kind_err(cap, "io.write_dir");
   char *joined = io_dir_join(cap.scope, path, 1);
-  if (!joined)
+  if (!joined || !io_dir_target_inside(cap.scope, joined))
     return cap_path_escape_err("io.write_dir", cap.scope, path);
   return io_write_path(joined, text);
 }
@@ -1649,7 +1708,7 @@ MouResult mou_cap_io_write_dir_append(MouCap cap, MouStr path,
   if (!cap_kind_ok(cap, "io.write_dir"))
     return cap_kind_err(cap, "io.write_dir");
   char *joined = io_dir_join(cap.scope, path, 1);
-  if (!joined)
+  if (!joined || !io_dir_target_inside(cap.scope, joined))
     return cap_path_escape_err("io.write_dir", cap.scope, path);
   return io_append_path(joined, text);
 }
@@ -1719,6 +1778,701 @@ MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path) {
   return io_stat_field(cap, path, 1);
 }
 
+
+/* ---------- Round 6: streaming handles, atomic write, file lock --
+   Scenario evidence (SCENARIOS.md round 6): whole-file read+split
+   plus per-line allocation made 1M-line log batching use ~2.1GB
+   RSS and run ~7x slower than streaming Python on this machine;
+   report generation by truncate+append left a partial file when
+   killed and interleaved/tore lines under two concurrent writers;
+   there was no atomic-write or lock entry at all (E_SEMA_006).
+
+   Handles (Reader/Writer/AtomicWriter/Lock) are capability-shaped
+   values: kind names the handle type, scope packs a pointer to
+   runtime state registered in a process list (validated by
+   membership, never trusted blindly). Opening a handle re-checks
+   the declaring capability's scope exactly like the one-shot io
+   operations; the handle then carries that one checked path.
+   Every handle operation charges its effect (@limit counts
+   primitive operations, so next_line charges io.read per line).
+
+   Borrowed lines/chunks: next_line/read_chunk return a Str view
+   into the reader's reusable buffer. It is valid until the next
+   next_line/read_chunk/close on the same reader; slices of it
+   share that lifetime. Retain a line with str.copy/str.intern.
+   This is the one deliberate lifetime exception to value
+   semantics, and it is what makes per-line cost O(1) memory:
+   buffers are scratch, counted once against mem_mb at peak.
+
+   Exit cleanup (explicit, owner pid only): readers/locks close,
+   plain writers flush+close, uncommitted atomic writers abort
+   (temp removed, original intact) -- on normal return, Err
+   return, panic and sys.exit paths. SIGKILL cannot run
+   cleanup: an atomic temp file may be orphaned (hidden
+   .<name>.mou-tmp-<pid>-<n> next to the target), but the target
+   itself is never partial. */
+enum { MOU_H_READER = 1, MOU_H_WRITER, MOU_H_ATOMIC, MOU_H_LOCK };
+typedef struct MouHandle {
+  int kind;
+  int fd;
+  int closed;
+  int committed;
+  char *path;     /* target path (checked at open) */
+  char *tmp_path; /* atomic temp path, else NULL */
+  char *scope;    /* declared scope, for diagnostics */
+  char *rbuf; size_t rcap, rpos, rlen; int eof;   /* reader chunk */
+  char *line; size_t line_cap;                    /* reader line/chunk view */
+  char *chunk; size_t chunk_cap, chunk_pos, chunk_len; /* next_lines */
+  MouVal *chunk_items;                            /* borrowed list array */
+  int read_mode; /* 0 unset, 1 line/chunk, 2 lines: do not mix */
+  char *wbuf; size_t wcap, wlen;                  /* writer buffer */
+  struct MouHandle *next;
+} MouHandle;
+static MouHandle *mou_handles;
+static pid_t mou_handles_pid;
+static void mou_handles_cleanup(void) {
+  if (getpid() != mou_handles_pid) return;
+  for (MouHandle *h = mou_handles; h; h = h->next) {
+    if (h->closed || h->fd < 0) continue;
+    if ((h->kind == MOU_H_WRITER || h->kind == MOU_H_ATOMIC) &&
+        h->wlen > 0 && !(h->kind == MOU_H_ATOMIC && !h->committed)) {
+      size_t off = 0;
+      while (off < h->wlen) {
+        ssize_t w = write(h->fd, h->wbuf + off, h->wlen - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+      }
+    }
+    close(h->fd);
+    h->fd = -1;
+    h->closed = 1;
+    if (h->kind == MOU_H_ATOMIC && !h->committed && h->tmp_path)
+      unlink(h->tmp_path);
+  }
+}
+static MouHandle *mou_handle_new(int kind, int fd, const char *scope,
+                                 const char *path) {
+  if (!mou_handles) {
+    mou_handles_pid = getpid();
+    /* no atexit: the asm backend links without crtbegin, so
+       cleanup is called explicitly from mou_main_result, the
+       panic paths and sys.exit */
+    signal(SIGPIPE, SIG_IGN); /* writer EPIPE is Err, not death */
+  }
+  MouHandle *h = mou_alloc(sizeof(MouHandle));
+  h->kind = kind;
+  h->fd = fd;
+  h->scope = mou_dup(scope, strlen(scope) + 1);
+  h->path = mou_dup(path, strlen(path) + 1);
+  h->next = mou_handles;
+  mou_handles = h;
+  return h;
+}
+static MouHandle *mou_handle_of(MouCap cap, const char *kind_name,
+                                int kind) {
+  if (!cap_kind_ok(cap, kind_name)) return NULL;
+  for (MouHandle *h = mou_handles; h; h = h->next)
+    if ((const char *)h == cap.scope && h->kind == kind) return h;
+  return NULL;
+}
+static MouResult mou_handle_result(MouHandle *h, const char *kind_name) {
+  MouCap cap = {kind_name, (const char *)h};
+  return mou_result_ok(mou_box_cap(cap));
+}
+static MouResult mou_io_err_path(const char *what, const char *path) {
+  char msg[1024];
+  snprintf(msg, sizeof msg, "%s '%s': %s", what, path, strerror(errno));
+  return mou_err_result("E_IO_002", msg);
+}
+static MouResult mou_handle_closed_err(MouHandle *h, const char *op) {
+  char msg[1024];
+  snprintf(msg, sizeof msg, "%s on a closed handle for '%s'", op, h->path);
+  return mou_err_result("E_IO_002", msg);
+}
+
+/* --- Reader --- */
+static MouResult mou_open_reader_path(const char *scope,
+                                      const char *path) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return mou_io_err_path("cannot open for reading", path);
+  struct stat st;
+  if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+    close(fd);
+    char msg[1024];
+    snprintf(msg, sizeof msg, "cannot stream-read directory '%s'", path);
+    return mou_err_result("E_IO_002", msg);
+  }
+  MouHandle *h = mou_handle_new(MOU_H_READER, fd, scope, path);
+  h->rbuf = mou_scratch_grow(NULL, &h->rcap, 65536);
+  return mou_handle_result(h, "io.reader");
+}
+MouResult mou_cap_io_open_reader(MouCap cap) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.read")) return cap_kind_err(cap, "io.read");
+  return mou_open_reader_path(cap.scope, cap.scope);
+}
+MouResult mou_cap_io_read_dir_open_reader(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.read_dir"))
+    return cap_kind_err(cap, "io.read_dir");
+  char *joined = io_dir_join(cap.scope, path, 0);
+  if (!joined) return cap_path_escape_err("io.read_dir", cap.scope, path);
+  return mou_open_reader_path(cap.scope, joined);
+}
+static int mou_reader_fill(MouHandle *h) {
+  if (h->rpos < h->rlen) return 1;
+  if (h->eof) return 0;
+  for (;;) {
+    ssize_t got = read(h->fd, h->rbuf, h->rcap);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return -1;
+    if (got == 0) { h->eof = 1; return 0; }
+    h->rpos = 0;
+    h->rlen = (size_t)got;
+    return 1;
+  }
+}
+MouResult mou_cap_reader_next_line(MouCap cap) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.reader", MOU_H_READER);
+  if (!h) return cap_kind_err(cap, "io.reader");
+  if (h->closed) return mou_handle_closed_err(h, "next_line");
+  if (h->read_mode == 2)
+    return mou_err_result("E_IO_002",
+      "cannot mix next_lines with next_line/read_chunk on one reader");
+  h->read_mode = 1;
+  mou_budget_checkpoint();
+  size_t len = 0;
+  int any = 0;
+  for (;;) {
+    int fill = mou_reader_fill(h);
+    if (fill < 0) return mou_io_err_path("read failed on", h->path);
+    if (fill == 0) break;
+    any = 1;
+    char *nl = memchr(h->rbuf + h->rpos, '\n', h->rlen - h->rpos);
+    size_t take = nl ? (size_t)(nl - (h->rbuf + h->rpos))
+                     : h->rlen - h->rpos;
+    if (len + take + 1 > h->line_cap) {
+      size_t ncap = h->line_cap ? h->line_cap : 4096;
+      while (ncap < len + take + 1) ncap *= 2;
+      char *nb = mou_alloc(ncap);
+      if (len) memcpy(nb, h->line, len);
+      if (h->line) mou_scratch_free(h->line, h->line_cap);
+      h->line = nb;
+      h->line_cap = ncap;
+    }
+    memcpy(h->line + len, h->rbuf + h->rpos, take);
+    len += take;
+    h->rpos += take;
+    if (nl) { h->rpos++; break; }
+  }
+  if (!any && len == 0)
+    return mou_result_ok(mou_box_option(mou_none()));
+  if (len > 0 && h->line[len - 1] == '\r') len--; /* CRLF */
+  MouStr s = {h->line ? h->line : "", (int64_t)len};
+  return mou_result_ok(mou_box_option(mou_some(mou_box_str(s))));
+}
+MouResult mou_cap_reader_read_chunk(MouCap cap, int64_t max_bytes) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.reader", MOU_H_READER);
+  if (!h) return cap_kind_err(cap, "io.reader");
+  if (h->closed) return mou_handle_closed_err(h, "read_chunk");
+  if (h->read_mode == 2)
+    return mou_err_result("E_IO_002",
+      "cannot mix next_lines with next_line/read_chunk on one reader");
+  h->read_mode = 1;
+  if (max_bytes <= 0)
+    return mou_err_result("E_IO_002",
+                          "read_chunk size must be positive");
+  if (max_bytes > 64 * 1024 * 1024) max_bytes = 64 * 1024 * 1024;
+  mou_budget_checkpoint();
+  h->line = mou_scratch_grow(h->line, &h->line_cap,
+                             (size_t)max_bytes + 1);
+  size_t len = 0;
+  while (len < (size_t)max_bytes) {
+    if (h->rpos < h->rlen) {
+      size_t take = h->rlen - h->rpos;
+      if (take > (size_t)max_bytes - len) take = (size_t)max_bytes - len;
+      memcpy(h->line + len, h->rbuf + h->rpos, take);
+      len += take;
+      h->rpos += take;
+      continue;
+    }
+    if (h->eof) break;
+    ssize_t got = read(h->fd, h->line + len, (size_t)max_bytes - len);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return mou_io_err_path("read failed on", h->path);
+    if (got == 0) { h->eof = 1; break; }
+    len += (size_t)got;
+  }
+  if (len == 0) return mou_result_ok(mou_box_option(mou_none()));
+  MouStr s = {h->line, (int64_t)len};
+  return mou_result_ok(mou_box_option(mou_some(mou_box_str(s))));
+}
+/* return handle buffers to the scratch pool so opening many
+   files in sequence does not accumulate a buffer set per file */
+static void mou_handle_free_buffers(MouHandle *h) {
+  if (h->rbuf) { mou_scratch_free(h->rbuf, h->rcap); h->rbuf = NULL; }
+  if (h->line) { mou_scratch_free(h->line, h->line_cap); h->line = NULL; }
+  if (h->chunk) { mou_scratch_free(h->chunk, h->chunk_cap); h->chunk = NULL; }
+  if (h->chunk_items) {
+    mou_scratch_free(h->chunk_items, sizeof(MouVal) * (size_t)8192);
+    h->chunk_items = NULL;
+  }
+  if (h->wbuf) { mou_scratch_free(h->wbuf, h->wcap); h->wbuf = NULL; }
+}
+MouResult mou_cap_reader_close(MouCap cap) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.reader", MOU_H_READER);
+  if (!h) return cap_kind_err(cap, "io.reader");
+  if (!h->closed) {
+    close(h->fd); h->fd = -1; h->closed = 1;
+    mou_handle_free_buffers(h);
+  }
+  return mou_result_ok(mou_box_unit(0));
+}
+
+/* next_lines: borrowed chunk of up to max_lines lines. The list
+   array and the line views are invalidated by the next read on
+   this reader; the runtime scratch-frees the previous chunk's
+   array so steady-state cost is O(chunk), not O(file). This is
+   the long-batch entry: next_line's Result<Option<Str>> boxing
+   still allocates a header per line in the arena. */
+MouResult mou_cap_reader_next_lines(MouCap cap, int64_t max_lines) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.reader", MOU_H_READER);
+  if (!h) return cap_kind_err(cap, "io.reader");
+  if (h->closed) return mou_handle_closed_err(h, "next_lines");
+  if (h->read_mode == 1)
+    return mou_err_result("E_IO_002",
+      "cannot mix next_lines with next_line/read_chunk on one reader");
+  h->read_mode = 2;
+  if (max_lines <= 0)
+    return mou_err_result("E_IO_002",
+                          "next_lines size must be positive");
+  if (max_lines > 8192) max_lines = 8192; /* items array stays scratch-reusable */
+  mou_budget_checkpoint();
+  if (h->chunk_items) {
+    mou_scratch_free(h->chunk_items,
+                     sizeof(MouVal) * (size_t)8192);
+    h->chunk_items = NULL;
+  }
+  if (!h->chunk) h->chunk = mou_scratch_grow(NULL, &h->chunk_cap, 65536);
+  for (;;) {
+    /* count complete lines available */
+    int64_t lines = 0;
+    size_t scan = h->chunk_pos;
+    while (lines < max_lines && scan < h->chunk_len) {
+      char *nl = memchr(h->chunk + scan, '\n', h->chunk_len - scan);
+      if (!nl) break;
+      scan = (size_t)(nl - h->chunk) + 1;
+      lines++;
+    }
+    int have_partial = scan < h->chunk_len || h->chunk_pos < h->chunk_len;
+    if (lines == max_lines || (h->eof && (lines > 0 || have_partial)) ||
+        (h->eof && h->chunk_pos >= h->chunk_len)) {
+      MouList out = mou_list_new();
+      if (lines == 0 && !have_partial)
+        return mou_result_ok(mou_box_list(out)); /* EOF: empty */
+      int64_t total = lines + ((h->eof && scan < h->chunk_len) ? 1 : 0);
+      if (total == 0) return mou_result_ok(mou_box_list(out));
+      out.items = mou_alloc(sizeof(MouVal) * (size_t)total);
+      out.cap = total;
+      h->chunk_items = out.items;
+      size_t pos = h->chunk_pos;
+      for (int64_t i = 0; i < lines; i++) {
+        char *nl = memchr(h->chunk + pos, '\n', h->chunk_len - pos);
+        size_t end = (size_t)(nl - h->chunk);
+        size_t lend = end;
+        if (lend > pos && h->chunk[lend - 1] == '\r') lend--;
+        MouStr s = {h->chunk + pos, (int64_t)(lend - pos)};
+        out.items[out.len++] = mou_box_str(s);
+        pos = end + 1;
+      }
+      if (total > lines) { /* final line without newline */
+        size_t lend = h->chunk_len;
+        if (lend > pos && h->chunk[lend - 1] == '\r') lend--;
+        MouStr s = {h->chunk + pos, (int64_t)(lend - pos)};
+        out.items[out.len++] = mou_box_str(s);
+        pos = h->chunk_len;
+      }
+      h->chunk_pos = pos;
+      if (h->chunk_pos >= h->chunk_len) h->chunk_pos = h->chunk_len = 0;
+      return mou_result_ok(mou_box_list(out));
+    }
+    /* need more bytes: compact, grow, read */
+    if (h->chunk_pos > 0) {
+      memmove(h->chunk, h->chunk + h->chunk_pos,
+              h->chunk_len - h->chunk_pos);
+      h->chunk_len -= h->chunk_pos;
+      h->chunk_pos = 0;
+    }
+    if (h->chunk_len == h->chunk_cap) {
+      size_t ncap = h->chunk_cap * 2;
+      char *nb = mou_alloc(ncap);
+      memcpy(nb, h->chunk, h->chunk_len);
+      mou_scratch_free(h->chunk, h->chunk_cap);
+      h->chunk = nb;
+      h->chunk_cap = ncap;
+    }
+    ssize_t got = read(h->fd, h->chunk + h->chunk_len,
+                       h->chunk_cap - h->chunk_len);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return mou_io_err_path("read failed on", h->path);
+    if (got == 0) h->eof = 1;
+    else h->chunk_len += (size_t)got;
+  }
+}
+
+/* --- Writer / AtomicWriter --- */
+static int mou_write_all_fd(int fd, const char *data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = write(fd, data + off, len - off);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return -1;
+    off += (size_t)w;
+  }
+  return 0;
+}
+static MouResult mou_writer_flush(MouHandle *h) {
+  if (h->wlen == 0) return mou_result_ok(mou_box_unit(0));
+  if (mou_write_all_fd(h->fd, h->wbuf, h->wlen) != 0)
+    return mou_io_err_path("write failed on", h->path);
+  h->wlen = 0;
+  return mou_result_ok(mou_box_unit(0));
+}
+static unsigned mou_atomic_counter;
+static MouResult mou_open_writer_path(const char *scope,
+                                      const char *path, int mode) {
+  /* mode: 0 truncate, 1 append, 2 atomic (temp + rename on commit) */
+  int fd;
+  char *tmp_path = NULL;
+  if (mode == 2) {
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    size_t dirlen = slash ? (size_t)(slash - path) : 0;
+    fd = -1;
+    for (int attempt = 0; attempt < 100 && fd < 0; attempt++) {
+      size_t need = strlen(path) + 64;
+      tmp_path = mou_alloc(need);
+      if (slash)
+        snprintf(tmp_path, need, "%.*s/.%s.mou-tmp-%ld-%u",
+                 (int)dirlen, path, base, (long)getpid(),
+                 mou_atomic_counter++);
+      else
+        snprintf(tmp_path, need, ".%s.mou-tmp-%ld-%u", base,
+                 (long)getpid(), mou_atomic_counter++);
+      fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+      if (fd < 0 && errno != EEXIST) break;
+    }
+    if (fd < 0) return mou_io_err_path("cannot create temp file for", path);
+    struct stat st;
+    if (stat(path, &st) == 0) fchmod(fd, st.st_mode & 07777);
+    else fchmod(fd, 0644);
+  } else {
+    fd = open(path, O_WRONLY | O_CREAT |
+              (mode == 1 ? O_APPEND : O_TRUNC), 0666);
+    if (fd < 0) return mou_io_err_path("cannot open for writing", path);
+    io_mark_written(path);
+  }
+  MouHandle *h = mou_handle_new(mode == 2 ? MOU_H_ATOMIC : MOU_H_WRITER,
+                                fd, scope, path);
+  h->tmp_path = tmp_path;
+  h->wbuf = mou_scratch_grow(NULL, &h->wcap, 65536);
+  return mou_handle_result(h, mode == 2 ? "io.atomic_writer"
+                                        : "io.writer");
+}
+static MouResult mou_cap_io_open_writer_mode(MouCap cap, int mode) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write")) return cap_kind_err(cap, "io.write");
+  return mou_open_writer_path(cap.scope, cap.scope, mode);
+}
+MouResult mou_cap_io_open_writer(MouCap cap) {
+  return mou_cap_io_open_writer_mode(cap, 0);
+}
+MouResult mou_cap_io_open_appender(MouCap cap) {
+  return mou_cap_io_open_writer_mode(cap, 1);
+}
+MouResult mou_cap_io_open_atomic(MouCap cap) {
+  return mou_cap_io_open_writer_mode(cap, 2);
+}
+static MouResult mou_cap_io_write_dir_open_mode(MouCap cap, MouStr path,
+                                                int mode) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  /* atomic replaces a final symlink itself; plain/append follow
+     it, so those must resolve inside the scope */
+  if (!joined || (mode != 2 && !io_dir_target_inside(cap.scope, joined)))
+    return cap_path_escape_err("io.write_dir", cap.scope, path);
+  return mou_open_writer_path(cap.scope, joined, mode);
+}
+MouResult mou_cap_io_write_dir_open_writer(MouCap cap, MouStr path) {
+  return mou_cap_io_write_dir_open_mode(cap, path, 0);
+}
+MouResult mou_cap_io_write_dir_open_appender(MouCap cap, MouStr path) {
+  return mou_cap_io_write_dir_open_mode(cap, path, 1);
+}
+MouResult mou_cap_io_write_dir_open_atomic(MouCap cap, MouStr path) {
+  return mou_cap_io_write_dir_open_mode(cap, path, 2);
+}
+MouResult mou_cap_writer_write(MouCap cap, MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.writer", MOU_H_WRITER);
+  if (!h) h = mou_handle_of(cap, "io.atomic_writer", MOU_H_ATOMIC);
+  if (!h) return cap_kind_err(cap, "io.writer");
+  if (h->closed) return mou_handle_closed_err(h, "write");
+  mou_budget_checkpoint();
+  if ((size_t)text.len >= h->wcap) {
+    MouResult r = mou_writer_flush(h);
+    if (!r.ok) return r;
+    if (mou_write_all_fd(h->fd, text.data, (size_t)text.len) != 0)
+      return mou_io_err_path("write failed on", h->path);
+    return mou_result_ok(mou_box_unit(0));
+  }
+  if (h->wlen + (size_t)text.len > h->wcap) {
+    MouResult r = mou_writer_flush(h);
+    if (!r.ok) return r;
+  }
+  memcpy(h->wbuf + h->wlen, text.data, (size_t)text.len);
+  h->wlen += (size_t)text.len;
+  return mou_result_ok(mou_box_unit(0));
+}
+/* write_lines: each entry plus '\n', straight from the list
+   (borrowed next_lines chunk included) with no per-line string
+   building or Result boxing -- the streaming transform path. */
+MouResult mou_cap_writer_write_lines(MouCap cap, MouList lines) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.writer", MOU_H_WRITER);
+  if (!h) h = mou_handle_of(cap, "io.atomic_writer", MOU_H_ATOMIC);
+  if (!h) return cap_kind_err(cap, "io.writer");
+  if (h->closed) return mou_handle_closed_err(h, "write_lines");
+  mou_budget_checkpoint();
+  for (int64_t i = 0; i < lines.len; i++) {
+    MouStr t = lines.items[i].s;
+    if ((size_t)t.len + 1 >= h->wcap) {
+      MouResult r = mou_writer_flush(h);
+      if (!r.ok) return r;
+      if (mou_write_all_fd(h->fd, t.data, (size_t)t.len) != 0 ||
+          mou_write_all_fd(h->fd, "\n", 1) != 0)
+        return mou_io_err_path("write failed on", h->path);
+      continue;
+    }
+    if (h->wlen + (size_t)t.len + 1 > h->wcap) {
+      MouResult r = mou_writer_flush(h);
+      if (!r.ok) return r;
+    }
+    memcpy(h->wbuf + h->wlen, t.data, (size_t)t.len);
+    h->wlen += (size_t)t.len;
+    h->wbuf[h->wlen++] = '\n';
+  }
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_writer_close(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.writer", MOU_H_WRITER);
+  if (!h) return cap_kind_err(cap, "io.writer");
+  if (h->closed) return mou_result_ok(mou_box_unit(0));
+  MouResult r = mou_writer_flush(h);
+  close(h->fd);
+  h->fd = -1;
+  h->closed = 1;
+  mou_handle_free_buffers(h);
+  return r;
+}
+static void mou_fsync_parent(const char *path) {
+  char parent[PATH_MAX];
+  snprintf(parent, sizeof parent, "%s", path);
+  char *slash = strrchr(parent, '/');
+  if (slash && slash != parent) *slash = 0;
+  else if (slash) slash[1] = 0;
+  else snprintf(parent, sizeof parent, ".");
+  int dfd = open(parent, O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) { fsync(dfd); close(dfd); }
+}
+MouResult mou_cap_atomic_commit(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.atomic_writer", MOU_H_ATOMIC);
+  if (!h) return cap_kind_err(cap, "io.atomic_writer");
+  if (h->committed) return mou_result_ok(mou_box_unit(0));
+  if (h->closed) return mou_handle_closed_err(h, "commit");
+  MouResult r = mou_writer_flush(h);
+  if (!r.ok) return r;
+  if (fsync(h->fd) != 0) {
+    MouResult e = mou_io_err_path("fsync failed on", h->tmp_path);
+    close(h->fd); h->fd = -1; h->closed = 1;
+    unlink(h->tmp_path);
+    return e;
+  }
+  close(h->fd);
+  h->fd = -1;
+  h->closed = 1;
+  if (rename(h->tmp_path, h->path) != 0) {
+    MouResult e = mou_io_err_path("cannot rename temp file over", h->path);
+    unlink(h->tmp_path);
+    return e;
+  }
+  h->committed = 1;
+  mou_fsync_parent(h->path);
+  io_forget_written(h->path);
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_atomic_abort(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.atomic_writer", MOU_H_ATOMIC);
+  if (!h) return cap_kind_err(cap, "io.atomic_writer");
+  if (h->committed || h->closed) return mou_result_ok(mou_box_unit(0));
+  close(h->fd);
+  h->fd = -1;
+  h->closed = 1;
+  unlink(h->tmp_path);
+  return mou_result_ok(mou_box_unit(0));
+}
+/* one-shot atomic write: temp + fsync + rename, original intact
+   on any failure before the rename */
+static MouResult mou_write_atomic_path(const char *scope,
+                                       const char *path, MouStr text) {
+  MouResult opened = mou_open_writer_path(scope, path, 2);
+  if (!opened.ok) return opened;
+  MouCap wcap = opened.val.cap;
+  MouHandle *h = mou_handle_of(wcap, "io.atomic_writer", MOU_H_ATOMIC);
+  MouResult r = mou_writer_flush(h); /* no-op, keeps shape uniform */
+  if (r.ok && text.len > 0 &&
+      mou_write_all_fd(h->fd, text.data, (size_t)text.len) != 0)
+    r = mou_io_err_path("write failed on", h->path);
+  if (!r.ok) {
+    close(h->fd); h->fd = -1; h->closed = 1;
+    unlink(h->tmp_path);
+    return r;
+  }
+  /* commit without re-charging the effect (already charged once
+     for the one-shot operation by the caller) */
+  if (fsync(h->fd) != 0) {
+    MouResult e = mou_io_err_path("fsync failed on", h->tmp_path);
+    close(h->fd); h->fd = -1; h->closed = 1;
+    unlink(h->tmp_path);
+    return e;
+  }
+  close(h->fd);
+  h->fd = -1;
+  h->closed = 1;
+  if (rename(h->tmp_path, h->path) != 0) {
+    MouResult e = mou_io_err_path("cannot rename temp file over", h->path);
+    unlink(h->tmp_path);
+    return e;
+  }
+  h->committed = 1;
+  mou_fsync_parent(h->path);
+  io_forget_written(h->path);
+  return mou_result_ok(mou_box_unit(0));
+}
+MouResult mou_cap_io_write_atomic(MouCap cap, MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write")) return cap_kind_err(cap, "io.write");
+  return mou_write_atomic_path(cap.scope, cap.scope, text);
+}
+MouResult mou_cap_io_write_dir_write_atomic(MouCap cap, MouStr path,
+                                            MouStr text) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined) return cap_path_escape_err("io.write_dir", cap.scope, path);
+  return mou_write_atomic_path(cap.scope, joined, text);
+}
+
+/* --- Lock (flock) --- */
+static MouResult mou_lock_path(const char *scope, const char *path,
+                               int try_only) {
+  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0666);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      char msg[1024];
+      snprintf(msg, sizeof msg,
+               "lock path '%s' is a symlink; refusing to lock "
+               "through it", path);
+      return mou_err_result_expected("E_CAP_001", msg, scope);
+    }
+    return mou_io_err_path("cannot open lock file", path);
+  }
+  for (;;) {
+    if (flock(fd, LOCK_EX | (try_only ? LOCK_NB : 0)) == 0) break;
+    if (errno == EINTR) continue;
+    if (try_only && (errno == EWOULDBLOCK || errno == EACCES)) {
+      close(fd);
+      return mou_result_ok(mou_box_option(mou_none()));
+    }
+    MouResult e = mou_io_err_path("cannot lock", path);
+    close(fd);
+    return e;
+  }
+  MouHandle *h = mou_handle_new(MOU_H_LOCK, fd, scope, path);
+  MouResult r = mou_handle_result(h, "io.lock");
+  if (try_only)
+    return mou_result_ok(mou_box_option(mou_some(r.val)));
+  return r;
+}
+MouResult mou_cap_io_lock(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write")) return cap_kind_err(cap, "io.write");
+  return mou_lock_path(cap.scope, cap.scope, 0);
+}
+MouResult mou_cap_io_try_lock(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write")) return cap_kind_err(cap, "io.write");
+  return mou_lock_path(cap.scope, cap.scope, 1);
+}
+MouResult mou_cap_io_write_dir_lock(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined) return cap_path_escape_err("io.write_dir", cap.scope, path);
+  return mou_lock_path(cap.scope, joined, 0);
+}
+MouResult mou_cap_io_write_dir_try_lock(MouCap cap, MouStr path) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  if (!cap_kind_ok(cap, "io.write_dir"))
+    return cap_kind_err(cap, "io.write_dir");
+  char *joined = io_dir_join(cap.scope, path, 1);
+  if (!joined) return cap_path_escape_err("io.write_dir", cap.scope, path);
+  return mou_lock_path(cap.scope, joined, 1);
+}
+MouResult mou_cap_lock_release(MouCap cap) {
+  const char *lim = effect_charge("io.write");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.lock", MOU_H_LOCK);
+  if (!h) return cap_kind_err(cap, "io.lock");
+  if (!h->closed) {
+    flock(h->fd, LOCK_UN);
+    close(h->fd);
+    h->fd = -1;
+    h->closed = 1;
+  }
+  return mou_result_ok(mou_box_unit(0));
+}
+
 /* M6 sys capability: exit/env/cwd/exe_dir under one declared cap and
    the sys effect. exit never returns (a CLI tool must be able to exit
    1/2 silently after printing its own diagnostics; returning Err
@@ -1729,6 +2483,7 @@ static void sys_cap_check(MouCap cap) {
 }
 int mou_cap_sys_exit(MouCap cap, int64_t code) {
   sys_cap_check(cap);
+  mou_handles_cleanup();
   exit((int)code);
 }
 MouOption mou_cap_sys_env(MouCap cap, MouStr name) {
@@ -4659,14 +5414,31 @@ static void re_closure(ReProg *prog, int *starts, ReWork *w,
 static int re_search(ReProg *prog, MouStr text, int64_t from,
                      int64_t *mstart, int64_t *mend) {
   int n = prog->n;
-  int *cur = mou_alloc(sizeof(int) * (size_t)n);
-  int *nxt = mou_alloc(sizeof(int) * (size_t)n);
-  int *seed_state = mou_alloc(sizeof(int) * (size_t)(n + 1));
-  int *seed_start = mou_alloc(sizeof(int) * (size_t)(n + 1));
+  /* Round 6: work buffers are process-static and grown to the
+     largest program seen, counted once against mem_mb. Per-call
+     mou_alloc+memset of seven arrays was a measurable slice of
+     per-line regex cost in batch processing. Single-threaded
+     language, no re-entrant search: safe to share. */
+  static int *cur, *nxt, *seed_state, *seed_start;
+  static int *heap_state, *heap_start, *done_stamp;
+  static size_t cap_cur, cap_nxt, cap_ss, cap_st, cap_hs, cap_ht, cap_ds;
+  cur = mou_scratch_grow(cur, &cap_cur, sizeof(int) * (size_t)n);
+  nxt = mou_scratch_grow(nxt, &cap_nxt, sizeof(int) * (size_t)n);
+  seed_state = mou_scratch_grow(seed_state, &cap_ss,
+                                sizeof(int) * (size_t)(n + 1));
+  seed_start = mou_scratch_grow(seed_start, &cap_st,
+                                sizeof(int) * (size_t)(n + 1));
+  heap_state = mou_scratch_grow(heap_state, &cap_hs,
+                                sizeof(int) * (size_t)(3 * n + 16));
+  heap_start = mou_scratch_grow(heap_start, &cap_ht,
+                                sizeof(int) * (size_t)(3 * n + 16));
+  done_stamp = mou_scratch_grow(done_stamp, &cap_ds,
+                                sizeof(int) * (size_t)n);
+  memset(done_stamp, 0, sizeof(int) * (size_t)n);
   ReWork w;
-  w.heap_state = mou_alloc(sizeof(int) * (size_t)(3 * n + 16));
-  w.heap_start = mou_alloc(sizeof(int) * (size_t)(3 * n + 16));
-  w.done_stamp = mou_alloc(sizeof(int) * (size_t)n);
+  w.heap_state = heap_state;
+  w.heap_start = heap_start;
+  w.done_stamp = done_stamp;
   w.done_gen = 0;
   for (int i = 0; i < n; i++) cur[i] = -1;
   int64_t best_start = -1, best_end = -1;
@@ -4709,13 +5481,6 @@ static int re_search(ReProg *prog, MouStr text, int64_t from,
                pos + 1);
     int *tmp = cur; cur = nxt; nxt = tmp;
   }
-  mou_scratch_free(cur, sizeof(int) * (size_t)n);
-  mou_scratch_free(nxt, sizeof(int) * (size_t)n);
-  mou_scratch_free(seed_state, sizeof(int) * (size_t)(n + 1));
-  mou_scratch_free(seed_start, sizeof(int) * (size_t)(n + 1));
-  mou_scratch_free(w.heap_state, sizeof(int) * (size_t)(3 * n + 16));
-  mou_scratch_free(w.heap_start, sizeof(int) * (size_t)(3 * n + 16));
-  mou_scratch_free(w.done_stamp, sizeof(int) * (size_t)n);
   if (best_start < 0) return 0;
   *mstart = best_start;
   *mend = best_end;
@@ -4749,8 +5514,27 @@ MouResult mou_re_replace(MouStr text, MouStr pattern, MouStr repl) {
   ReProg prog;
   MouResult r = re_build(pattern, &prog);
   if (!r.ok) return r;
-  StrBuf b = {NULL, 0, 0};
+  /* two passes: exact-size result allocation (a 256-byte StrBuf
+     floor per call dominated long-batch signature counting) */
+  int64_t out_len = 0;
   int64_t pos = 0;
+  while (pos <= text.len) {
+    int64_t ms, me;
+    if (!re_search(&prog, text, pos, &ms, &me)) break;
+    out_len += (ms - pos) + repl.len;
+    if (me == ms) {
+      if (me < text.len) out_len += 1;
+      pos = me + 1;
+      if (me == text.len) break;
+    } else {
+      pos = me;
+    }
+  }
+  if (pos < text.len) out_len += text.len - pos;
+  StrBuf b = {NULL, 0, 0};
+  b.buf = mou_alloc((size_t)out_len + 1);
+  b.cap = (size_t)out_len + 1;
+  pos = 0;
   while (pos <= text.len) {
     int64_t ms, me;
     if (!re_search(&prog, text, pos, &ms, &me)) break;
@@ -4794,17 +5578,51 @@ typedef struct {
   int gen;
   int ncaps;
 } RePike;
+/* Round 6: capture vectors come from a chunk pool reset at each
+   extract call -- per-thread mou_alloc+memset+free-list churn was
+   the bulk of per-line captures cost. Chunks are kept (counted
+   once against mem_mb) and reused; dead vectors are simply
+   abandoned in the pool until the next reset. */
+static char *re_pool_chunks[64];
+static size_t re_pool_caps[64];
+static int re_pool_nchunks, re_pool_cur;
+static size_t re_pool_off;
+static void *re_pool_alloc(size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  for (;;) {
+    if (re_pool_cur < re_pool_nchunks &&
+        re_pool_off + n <= re_pool_caps[re_pool_cur]) {
+      void *r = re_pool_chunks[re_pool_cur] + re_pool_off;
+      re_pool_off += n;
+      return r;
+    }
+    if (re_pool_cur + 1 < re_pool_nchunks) {
+      re_pool_cur++;
+      re_pool_off = 0;
+      continue;
+    }
+    if (re_pool_nchunks >= 64)
+      mou_panic_expected("E_BUDGET", "regex capture pool exhausted",
+                         oom_expected());
+    size_t cap = 65536;
+    while (cap < n) cap *= 2;
+    if (re_pool_nchunks > 0 && cap < re_pool_caps[re_pool_nchunks - 1])
+      cap = re_pool_caps[re_pool_nchunks - 1];
+    re_pool_chunks[re_pool_nchunks] = mou_alloc(cap);
+    re_pool_caps[re_pool_nchunks] = cap;
+    re_pool_cur = re_pool_nchunks;
+    re_pool_nchunks++;
+    re_pool_off = 0;
+  }
+}
 static int64_t *re_caps_copy(RePike *pk, const int64_t *caps) {
-  int64_t *copy = mou_alloc(sizeof(int64_t) * (size_t)pk->ncaps);
+  int64_t *copy = re_pool_alloc(sizeof(int64_t) * (size_t)pk->ncaps);
   memcpy(copy, caps, sizeof(int64_t) * (size_t)pk->ncaps);
   return copy;
 }
 static void re_addthread(RePike *pk, ReThread *list, int *n, int state,
                          int64_t *caps, int64_t pos) {
-  if (pk->visited[state] == pk->gen) {
-    mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
-    return;
-  }
+  if (pk->visited[state] == pk->gen) return; /* caps abandoned in pool */
   pk->visited[state] = pk->gen;
   ReState *st = &pk->prog->st[state];
   switch (st->kind) {
@@ -4816,7 +5634,6 @@ static void re_addthread(RePike *pk, ReThread *list, int *n, int state,
     }
     case RE_SAVE: {
       int64_t *next = re_caps_copy(pk, caps);
-      mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
       next[st->save_slot] = pos;
       re_addthread(pk, list, n, st->out, next, pos);
       return;
@@ -4826,8 +5643,7 @@ static void re_addthread(RePike *pk, ReThread *list, int *n, int state,
         re_addthread(pk, list, n, st->out, caps, pos);
         return;
       }
-      mou_scratch_free(caps, sizeof(int64_t) * (size_t)pk->ncaps);
-      return;
+      return; /* caps abandoned in pool */
     default: /* CHAR / MATCH */
       list[*n].state = state;
       list[*n].caps = caps;
@@ -4839,12 +5655,23 @@ static MouList re_extract_captures(ReProg *prog, MouStr text,
                                    int64_t ms, int64_t me) {
   int ncaps = 2 * (prog->ngroups + 1);
   RePike pk = {prog, text, NULL, 0, ncaps};
-  pk.visited = mou_alloc(sizeof(int) * (size_t)prog->n);
+  static int *visited_buf;
+  static ReThread *clist_buf, *nlist_buf;
+  static size_t cap_visited, cap_clist, cap_nlist;
+  visited_buf = mou_scratch_grow(visited_buf, &cap_visited,
+                                 sizeof(int) * (size_t)prog->n);
+  clist_buf = mou_scratch_grow(clist_buf, &cap_clist,
+                               sizeof(ReThread) * (size_t)prog->n);
+  nlist_buf = mou_scratch_grow(nlist_buf, &cap_nlist,
+                               sizeof(ReThread) * (size_t)prog->n);
+  pk.visited = visited_buf;
   memset(pk.visited, 0, sizeof(int) * (size_t)prog->n);
-  ReThread *clist = mou_alloc(sizeof(ReThread) * (size_t)prog->n);
-  ReThread *nlist = mou_alloc(sizeof(ReThread) * (size_t)prog->n);
+  ReThread *clist = clist_buf;
+  ReThread *nlist = nlist_buf;
+  re_pool_cur = 0;
+  re_pool_off = 0;
   int cn = 0, nn = 0;
-  int64_t *caps0 = mou_alloc(sizeof(int64_t) * (size_t)ncaps);
+  int64_t *caps0 = re_pool_alloc(sizeof(int64_t) * (size_t)ncaps);
   for (int i = 0; i < ncaps; i++) caps0[i] = -1;
   caps0[0] = ms;
   caps0[1] = me;
@@ -4868,10 +5695,7 @@ static MouList re_extract_captures(ReProg *prog, MouStr text,
       ReState *st = &prog->st[clist[i].state];
       if (st->kind == RE_CHAR && re_get_bit(st->set, c)) {
         re_addthread(&pk, nlist, &nn, st->out, clist[i].caps, pos + 1);
-      } else {
-        mou_scratch_free(clist[i].caps,
-                         sizeof(int64_t) * (size_t)ncaps);
-      }
+      } /* dead caps abandoned in pool */
     }
     ReThread *tmp = clist;
     clist = nlist;
@@ -4879,21 +5703,16 @@ static MouList re_extract_captures(ReProg *prog, MouStr text,
     cn = nn;
     if ((pos & 4095) == 0) mou_budget_checkpoint();
   }
-  for (int i = 0; i < cn; i++)
-    if (clist[i].caps)
-      mou_scratch_free(clist[i].caps, sizeof(int64_t) * (size_t)ncaps);
-  mou_scratch_free(pk.visited, sizeof(int) * (size_t)prog->n);
-  mou_scratch_free(clist, sizeof(ReThread) * (size_t)prog->n);
-  mou_scratch_free(nlist, sizeof(ReThread) * (size_t)prog->n);
   MouList out = mou_list_new();
-  out = mou_list_push(out, mou_box_str(mou_str_slice(text, ms, me)));
+  out.items = mou_alloc(sizeof(MouVal) * (size_t)(prog->ngroups + 1));
+  out.cap = prog->ngroups + 1;
+  out.items[out.len++] = mou_box_str(mou_str_slice(text, ms, me));
   for (int g = 1; g <= prog->ngroups; g++) {
     MouStr part = mou_str_lit("", 0);
     if (best && best[2 * g] >= 0 && best[2 * g + 1] >= best[2 * g])
       part = mou_str_slice(text, best[2 * g], best[2 * g + 1]);
-    out = mou_list_push(out, mou_box_str(part));
+    out.items[out.len++] = mou_box_str(part);
   }
-  if (best) mou_scratch_free(best, sizeof(int64_t) * (size_t)ncaps);
   return out;
 }
 MouResult mou_re_captures(MouStr text, MouStr pattern) {
@@ -5095,6 +5914,59 @@ MouMap mou_map_bump(MouMap m, MouStr key, int64_t by) {
   MouOption cur = mou_map_get(m, key);
   int64_t next = (cur.has ? cur.val.i : 0) + by;
   return mou_map_put(m, key, mou_box_int(next));
+}
+/* Round 6 in-place accumulator update. Persistent put/bump
+   path-copy O(log n) treap nodes per update; at 1M log lines with
+   three counters that was ~1KB/line of arena growth and the
+   dominant memory cost of batch aggregation (SCENARIOS.md round
+   6 attribution). put_in_place/bump_in_place mutate the treap:
+   updating an existing key allocates nothing, inserting copies
+   the key once (so a borrowed stream-line slice is a safe key).
+   The price is aliasing: older headers of the same map may
+   observe the update and must be treated as invalid after an
+   in-place operation. Use only for a threaded accumulator whose
+   old value is not retained (counts = map.bump_in_place(counts,
+   k, 1)); put/bump keep full value semantics. */
+static MouMapNode *map_put_in_place_rec(MouMapNode *n, MouStr key,
+                                        MouVal v, uint64_t prio,
+                                        int *added) {
+  if (!n) {
+    MouMapNode *c = mou_alloc(sizeof(MouMapNode));
+    c->key = mou_str_copy(key);
+    c->val = v;
+    c->prio = prio;
+    *added = 1;
+    return c;
+  }
+  int cmp = mou_str_cmp(key, n->key);
+  if (cmp == 0) {
+    n->val = v;
+    return n;
+  }
+  if (cmp < 0) {
+    n->l = map_put_in_place_rec(n->l, key, v, prio, added);
+    if (n->l->prio > n->prio) return map_rotate_r(n);
+  } else {
+    n->r = map_put_in_place_rec(n->r, key, v, prio, added);
+    if (n->r->prio > n->prio) return map_rotate_l(n);
+  }
+  return n;
+}
+MouMap mou_map_put_in_place(MouMap m, MouStr key, MouVal v) {
+  int added = 0;
+  MouMap r;
+  r.root = map_put_in_place_rec((MouMapNode *)m.root, key, v,
+                                mou_key_hash(key), &added);
+  r.len = m.len + added;
+  return r;
+}
+MouMap mou_map_bump_in_place(MouMap m, MouStr key, int64_t by) {
+  MouMapNode *n = map_find((MouMapNode *)m.root, key);
+  if (n) {
+    n->val = mou_box_int(n->val.i + by);
+    return m;
+  }
+  return mou_map_put_in_place(m, key, mou_box_int(by));
 }
 static int map_values_cb(MouStr key, MouVal v, void *ctx) {
   (void)key;
@@ -5599,6 +6471,7 @@ MouStr mou_html_strip_tags(MouStr s) {
 
 /* ---------- entry ---------- */
 int mou_main_result(MouResult r) {
+  mou_handles_cleanup();
   if (r.ok) return 0;
   if (r.errv.tag == MOU_TAG_ERR) {
     MouStr code = r.errv.err.code;
@@ -6316,6 +7189,149 @@ void mou_asm_re_find_captures(MouVal *out, MouVal *text,
                               MouVal *pat) {
   MouStr x = text->s, p = pat->s;
   *out = mou_box_result(mou_re_find_captures(x, p));
+}
+
+/* round 6 asm helpers: streaming/atomic/lock + in-place map + copy */
+void mou_asm_str_copy(MouVal *out, MouVal *s) {
+  MouStr x = s->s;
+  *out = mou_box_str(mou_str_copy(x));
+}
+void mou_asm_map_put_in_place(MouVal *out, MouVal *m, MouVal *key,
+                              MouVal *v) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  MouVal val = *v;
+  /* in-place contract: the old header is invalid after the call,
+     so reuse its box instead of allocating a header per update */
+  *(MouMap *)m->ptr = mou_map_put_in_place(map, k, val);
+  *out = *m;
+}
+void mou_asm_map_bump_in_place(MouVal *out, MouVal *m, MouVal *key,
+                               MouVal *by) {
+  MouMap map = *(MouMap *)m->ptr;
+  MouStr k = key->s;
+  int64_t d = by->i;
+  *(MouMap *)m->ptr = mou_map_bump_in_place(map, k, d);
+  *out = *m;
+}
+void mou_asm_cap_io_open_reader(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_open_reader(c));
+}
+void mou_asm_cap_io_read_dir_open_reader(MouVal *out, MouVal *cap,
+                                         MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_read_dir_open_reader(c, p));
+}
+void mou_asm_cap_reader_next_line(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_reader_next_line(c));
+}
+void mou_asm_cap_reader_read_chunk(MouVal *out, MouVal *cap,
+                                   MouVal *max_bytes) {
+  MouCap c = cap->cap;
+  int64_t n = max_bytes->i;
+  *out = mou_box_result(mou_cap_reader_read_chunk(c, n));
+}
+void mou_asm_cap_reader_close(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_reader_close(c));
+}
+void mou_asm_cap_io_open_writer(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_open_writer(c));
+}
+void mou_asm_cap_io_open_appender(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_open_appender(c));
+}
+void mou_asm_cap_io_open_atomic(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_open_atomic(c));
+}
+void mou_asm_cap_io_write_dir_open_writer(MouVal *out, MouVal *cap,
+                                          MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_open_writer(c, p));
+}
+void mou_asm_cap_io_write_dir_open_appender(MouVal *out, MouVal *cap,
+                                            MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_open_appender(c, p));
+}
+void mou_asm_cap_io_write_dir_open_atomic(MouVal *out, MouVal *cap,
+                                          MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_open_atomic(c, p));
+}
+void mou_asm_cap_writer_write(MouVal *out, MouVal *cap, MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr t = text->s;
+  *out = mou_box_result(mou_cap_writer_write(c, t));
+}
+void mou_asm_cap_reader_next_lines(MouVal *out, MouVal *cap,
+                                   MouVal *max_lines) {
+  MouCap c = cap->cap;
+  int64_t n = max_lines->i;
+  *out = mou_box_result(mou_cap_reader_next_lines(c, n));
+}
+void mou_asm_cap_writer_write_lines(MouVal *out, MouVal *cap,
+                                    MouVal *lines) {
+  MouCap c = cap->cap;
+  MouList xs = *(MouList *)lines->ptr;
+  *out = mou_box_result(mou_cap_writer_write_lines(c, xs));
+}
+void mou_asm_cap_writer_close(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_writer_close(c));
+}
+void mou_asm_cap_atomic_commit(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_atomic_commit(c));
+}
+void mou_asm_cap_atomic_abort(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_atomic_abort(c));
+}
+void mou_asm_cap_io_write_atomic(MouVal *out, MouVal *cap,
+                                 MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr t = text->s;
+  *out = mou_box_result(mou_cap_io_write_atomic(c, t));
+}
+void mou_asm_cap_io_write_dir_write_atomic(MouVal *out, MouVal *cap,
+                                           MouVal *path, MouVal *text) {
+  MouCap c = cap->cap;
+  MouStr p = path->s, t = text->s;
+  *out = mou_box_result(mou_cap_io_write_dir_write_atomic(c, p, t));
+}
+void mou_asm_cap_io_lock(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_lock(c));
+}
+void mou_asm_cap_io_try_lock(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_io_try_lock(c));
+}
+void mou_asm_cap_io_write_dir_lock(MouVal *out, MouVal *cap,
+                                   MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_lock(c, p));
+}
+void mou_asm_cap_io_write_dir_try_lock(MouVal *out, MouVal *cap,
+                                       MouVal *path) {
+  MouCap c = cap->cap;
+  MouStr p = path->s;
+  *out = mou_box_result(mou_cap_io_write_dir_try_lock(c, p));
+}
+void mou_asm_cap_lock_release(MouVal *out, MouVal *cap) {
+  MouCap c = cap->cap;
+  *out = mou_box_result(mou_cap_lock_release(c));
 }
 void mou_asm_deferred_run(int mark, MouVal *result) {
   MouVal r = *result;

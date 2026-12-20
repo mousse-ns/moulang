@@ -1,0 +1,24 @@
+// Round 6 lock holder: take the lock, signal readiness, poll
+// for the release file, release. run_m14.sh checks try_lock
+// from another process while this holds it.
+program m14_lock_hold {
+  budget { cpu_ms: 60000, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let lk = caps.out_dir.lock("hold.lock")?
+  caps.out_dir.write_atomic("ready.txt", "ready\n")?
+  mut spins = 0
+  while !result.is_ok(caps.inp.stat("release.txt")) {
+    spins = spins + 1
+  }
+  lk.release()?
+  caps.out_dir.write_atomic("done.txt", "done\n")?
+  return ok(unit)
+}

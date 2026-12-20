@@ -1,0 +1,88 @@
+// Scenario: same log batch as log_batch, streamed. next_lines
+// chunks + in-place counters keep memory O(chunk) instead of
+// O(file), so the mem budget drops from 64 to 16 MiB and stays
+// flat as input grows; the report lands via write_atomic, so a
+// crash mid-report cannot leave a torn file.
+program stream_log_scenario {
+  budget { cpu_ms: 10000, mem_mb: 16, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("scenarios/fixtures/logs"),
+    out_dir: io.write_dir("scenarios/work"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn counter_section(title: Str, m: Map<Str, Int>) -> Str {
+  mut out = "## " + title + "\n\n"
+  for k in map.keys_by_value(m) {
+    out = out + "- " + k + ": " + option.or(m.get(k), 0).str + "\n"
+  }
+  return out + "\n"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write]
+  requires true
+{
+  mut total = 0
+  mut malformed = 0
+  mut continuation = 0
+  mut files = 0
+  mut levels: Map<Str, Int> = map.empty()
+  mut services: Map<Str, Int> = map.empty()
+  mut hours: Map<Str, Int> = map.empty()
+  mut errors: Map<Str, Int> = map.empty()
+  let line_re = "^(\\d{4}-\\d{2}-\\d{2})T(\\d{2}):\\d{2}:\\d{2} " +
+    "(INFO|WARN|ERROR) (\\S+) (.*)$"
+  for name in caps.inp.list_dir(".")? {
+    if !str.ends_with(name, ".log") { continue }
+    files = files + 1
+    let reader = caps.inp.open_reader(name)?
+    mut done = false
+    while !done {
+      let lines = reader.next_lines(1024)?
+      if lines.len == 0 {
+        done = true
+      } else {
+        for raw in lines {
+          if str.starts_with(raw, " ") {
+            continuation = continuation + 1
+            continue
+          }
+          let line = str.trim(raw)
+          if line.len == 0 { continue }
+          total = total + 1
+          let caps_found = re.captures(line, line_re)?
+          if caps_found.len == 0 {
+            malformed = malformed + 1
+            continue
+          }
+          let level = caps_found[3]
+          levels = map.bump_in_place(levels, level, 1)
+          services = map.bump_in_place(services, caps_found[4], 1)
+          hours = map.bump_in_place(hours, caps_found[2], 1)
+          if level == "ERROR" {
+            errors = map.bump_in_place(errors,
+              re.replace(caps_found[5], "\\d+", "#")?, 1)
+          }
+        }
+      }
+    }
+    reader.close()?
+  }
+  let parsed = total - malformed
+  let rate = int.to_float(option.or(levels.get("ERROR"), 0)) /
+    int.to_float(parsed) * 100.0
+  mut report = str.format(
+    "# Log batch report\n\nfiles: {}\nlines: {}\nmalformed: {}\n" +
+    "continuation: {}\nerror_rate: {}%\n\n",
+    [files.str, total.str, malformed.str, continuation.str,
+     float.format_fixed(rate, 1)])
+  report = report + counter_section("By level", levels)
+  report = report + counter_section("By service", services)
+  report = report + counter_section("By hour", hours)
+  report = report + counter_section("Top error signatures", errors)
+  caps.out_dir.write_atomic("stream_log.md", report)?
+  caps.stdout.write(report)?
+  return ok(unit)
+}

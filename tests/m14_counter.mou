@@ -1,0 +1,24 @@
+// Round 6 multi-process check: lock + read + atomic write +
+// release. run_m14.sh runs many copies concurrently; the final
+// count must equal the number of runs (no lost updates, no torn
+// file). Files are in the cwd scratch dir.
+program m14_counter {
+  budget { cpu_ms: 30000, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let lk = caps.out_dir.lock("counter.lock")?
+  mut n = 0
+  if result.is_ok(caps.inp.stat("counter.txt")) {
+    n = str.to_int(str.trim(caps.inp.read("counter.txt")?))?
+  }
+  caps.out_dir.write_atomic("counter.txt", (n + 1).str + "\n")?
+  lk.release()?
+  return ok(unit)
+}

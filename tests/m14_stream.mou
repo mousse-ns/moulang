@@ -1,0 +1,180 @@
+// Round 6 streaming: Reader/Writer handles, borrowed lines,
+// str.copy, slice views, in-place map accumulation.
+// Run in a scratch cwd (Makefile / run_m14.sh); fixtures link_in.txt
+// (symlink to in.txt) and link_out.txt (symlink outside) are set up
+// by the harness when present.
+program m14_stream {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    single_in: io.read("single.txt"),
+    single_out: io.write("single.txt"),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+fn err_code(r: Result<Unit, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+  // writer: truncate, buffered pieces, close flushes
+  let w = caps.out_dir.open_writer("data.txt")?
+  w.write("alpha\nbeta\r\n")?
+  w.write("\n")?
+  w.write("gamma")?
+  w.close()?
+  w.close()?
+  f = check(f, err_code(w.write("x")) == "E_IO_002", "write-after-close")
+  // reader: CRLF stripped, blank line kept, no trailing newline ok
+  let r = caps.inp.open_reader("data.txt")?
+  mut got: List<Str> = []
+  mut done = false
+  while !done {
+    let opt = r.next_line()?
+    if option.is_none(opt) {
+      done = true
+    } else {
+      got = list.push(got, str.copy(option.or(opt, "?")))
+    }
+  }
+  f = check(f, got.len == 4 && got[0] == "alpha" && got[1] == "beta" &&
+    got[2] == "" && got[3] == "gamma", "lines")
+  f = check(f, option.is_none(r.next_line()?), "eof-repeat")
+  r.close()?
+  r.close()?
+  f = check(f, !result.is_ok(r.next_line()), "read-after-close")
+  // long line across the 64KiB chunk buffer
+  let big = str.repeat("x", 70000)
+  caps.out_dir.write_atomic("big.txt", big + "\nshort\n")?
+  let r2 = caps.inp.open_reader("big.txt")?
+  let first = option.or(r2.next_line()?, "")
+  f = check(f, first.len == 70000, "long-line")
+  f = check(f, option.or(r2.next_line()?, "") == "short", "after-long")
+  r2.close()?
+  // read_chunk: exact sizes, then EOF; non-positive size is Err
+  let r3 = caps.inp.open_reader("data.txt")?
+  f = check(f, option.or(r3.read_chunk(5)?, "") == "alpha", "chunk1")
+  f = check(f, option.or(r3.read_chunk(3)?, "") == "\nbe", "chunk2")
+  f = check(f, !result.is_ok(r3.read_chunk(0)), "chunk-zero")
+  mut rest = ""
+  mut cdone = false
+  while !cdone {
+    let opt = r3.read_chunk(4)?
+    if option.is_none(opt) {
+      cdone = true
+    } else {
+      rest = rest + option.or(opt, "")
+    }
+  }
+  f = check(f, rest == "ta\r\n\ngamma", "chunk-rest")
+  r3.close()?
+  // appender appends across opens; writer truncates
+  let a1 = caps.out_dir.open_appender("data.txt")?
+  a1.write("!")?
+  a1.close()?
+  f = check(f, str.ends_with(caps.inp.read("data.txt")?, "gamma!"),
+    "append")
+  let w2 = caps.out_dir.open_writer("data.txt")?
+  w2.write("fresh")?
+  w2.close()?
+  f = check(f, caps.inp.read("data.txt")? == "fresh", "truncate")
+  // single-file caps stream too
+  let sw = caps.single_out.open_writer()?
+  sw.write("s1\ns2\n")?
+  sw.close()?
+  let sr = caps.single_in.open_reader()?
+  f = check(f, option.or(sr.next_line()?, "") == "s1", "single-read")
+  sr.close()?
+  // scope escapes are E_CAP_001 and open nothing
+  f = check(f, !result.is_ok(caps.inp.open_reader("../evil.txt")),
+    "reader-escape")
+  f = check(f, !result.is_ok(caps.inp.open_reader("/etc/passwd")),
+    "reader-absolute")
+  f = check(f, !result.is_ok(caps.out_dir.open_writer("../evil.txt")),
+    "writer-escape")
+  f = check(f, !result.is_ok(caps.out_dir.open_appender("/tmp/evil")),
+    "appender-escape")
+  // symlink fixtures (harness): inside link readable, outside
+  // link refused for reader, writer and one-shot write/append
+  if result.is_ok(caps.inp.stat("link_in.txt")) {
+    let lr = caps.inp.open_reader("link_in.txt")?
+    f = check(f, option.or(lr.next_line()?, "") == "inside",
+      "symlink-in-read")
+    lr.close()?
+  }
+  if result.is_ok(caps.inp.stat("link_out.txt")) {
+    f = check(f, !result.is_ok(caps.inp.open_reader("link_out.txt")),
+      "symlink-out-read")
+    f = check(f, !result.is_ok(caps.out_dir.open_writer("link_out.txt")),
+      "symlink-out-writer")
+    f = check(f, err_code(caps.out_dir.write("link_out.txt", "x")) ==
+      "E_CAP_001", "symlink-out-write")
+    f = check(f, err_code(caps.out_dir.append("link_out.txt", "x")) ==
+      "E_CAP_001", "symlink-out-append")
+  }
+  // slice/trim are views with identical value semantics
+  f = check(f, str.slice("hello", 1, 4) == "ell", "slice-view")
+  f = check(f, str.trim("  hi \n") == "hi", "trim-view")
+  f = check(f, str.copy("abc") == "abc", "str-copy")
+  // in-place accumulation: existing key, new key from borrowed
+  // slice (key is copied on insert, survives buffer reuse)
+  caps.out_dir.write_atomic("keys.txt", "level=INFO x\nlevel=WARN y\n")?
+  let kr = caps.inp.open_reader("keys.txt")?
+  mut counts: Map<Str, Int> = map.empty()
+  mut kdone = false
+  while !kdone {
+    let opt = kr.next_line()?
+    if option.is_none(opt) {
+      kdone = true
+    } else {
+      let line = option.or(opt, "")
+      counts = map.bump_in_place(counts, str.slice(line, 6, 10), 1)
+    }
+  }
+  kr.close()?
+  f = check(f, option.or(counts.get("INFO"), 0) == 1 &&
+    option.or(counts.get("WARN"), 0) == 1, "bump-in-place-keys")
+  counts = map.bump_in_place(counts, "INFO", 4)
+  f = check(f, option.or(counts.get("INFO"), 0) == 5, "bump-in-place")
+  mut vals: Map<Str, Int> = map.empty()
+  vals = map.put_in_place(vals, "a", 1)
+  vals = map.put_in_place(vals, "a", 2)
+  f = check(f, vals.len == 1 && option.or(vals.get("a"), 0) == 2,
+    "put-in-place")
+  // persistent bump still leaves the old header unchanged
+  mut base: Map<Str, Int> = map.empty()
+  base = map.bump(base, "k", 1)
+  let grown = map.bump(base, "k", 10)
+  f = check(f, option.or(base.get("k"), 0) == 1 &&
+    option.or(grown.get("k"), 0) == 11, "bump-persistent")
+  // next_lines chunk + write_lines transform, borrowed chunk
+  caps.out_dir.write_atomic("chunk.txt", "a\r\nb\n\nc")?
+  let cr = caps.inp.open_reader("chunk.txt")?
+  let chunk1 = cr.next_lines(2)?
+  f = check(f, chunk1.len == 2 && chunk1[0] == "a" && chunk1[1] == "b",
+    "next-lines-1")
+  f = check(f, !result.is_ok(cr.next_line()), "mix-modes")
+  let chunk2 = cr.next_lines(2)?
+  f = check(f, chunk2.len == 2 && chunk2[0] == "" && chunk2[1] == "c",
+    "next-lines-2")
+  f = check(f, cr.next_lines(2)?.len == 0, "next-lines-eof")
+  f = check(f, !result.is_ok(cr.next_lines(0)), "next-lines-zero")
+  cr.close()?
+  let cw = caps.out_dir.open_writer("chunk_out.txt")?
+  cw.write_lines(["x", "yy"])?
+  cw.write_lines([])?
+  cw.close()?
+  f = check(f, caps.inp.read("chunk_out.txt")? == "x\nyy\n",
+    "write-lines")
+  caps.stdout.write("m14_stream failures=[" + f + "]\n")?
+  return ok(unit)
+}

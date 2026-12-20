@@ -112,7 +112,11 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
   `Clock.now` 需 `clock`，`Rand.int` 需 `rand`，`Proc.run` 需 `proc`，
   `Args.list` 需 `args`，`Sys.*` 需 `sys`，
   `IoReadDir.realpath/stat/stat_size/stat_mtime` 需 `io.read`，
-  `IoWriteDir.mkdir/append/rename/remove` 与 `IoWrite.append/remove` 需 `io.write`）。
+  `IoWriteDir.mkdir/append/rename/remove` 与 `IoWrite.append/remove` 需 `io.write`；
+  第 6 轮句柄：`open_reader/Reader.*` 需 `io.read`，
+  `open_writer/open_appender/open_atomic/write_atomic/lock/try_lock` 与
+  `Writer/AtomicWriter/Lock.*` 需 `io.write`；每句柄操作各扣一次 `@limit`
+  （`next_line` 逐行扣、`next_lines` 逐 chunk 扣，写长批处理时留意）。
   违反报 E_SEMA_004 并给出传播链。
 - **`@limit=N` 语义**：该函数**每次调用（激活）期间**，该效应的原始操作
   （能力方法调用，含被调用函数里发生的）至多 N 次；每次新调用重新计数，
@@ -148,6 +152,8 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 
 基础：`Int` `Float` `Bool` `Str` `Bytes` `Unit`、`Json`（M8：json.parse 的树值，见内置模块）。复合：`List<T>`、`Map<Str, T>`（键只能 Str）、
 `Option<T>`、`Result<T, E>`、用户 `struct`、能力类型 `Net/IoRead/IoWrite/IoReadDir/IoWriteDir/Clock/Rand/Proc/Args/Sys`、
+流式/原子/锁句柄类型 `Reader/Writer/AtomicWriter/Lock`（第 6 轮，只能由能力方法
+打开、不可伪造，见运行时行为）、
 `Caps`（caps 集合，须先在 program 块声明 caps）、`Err`（`.code: Str`、`.message: Str`）、
 `Response`（`.body: Str`、`.status: Int`、`.headers: Str` 原始响应头块）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
@@ -234,7 +240,9 @@ total = total + 1  // 只有 mut 可赋值
     的唯一入口，不用切片再找。
   - `str.slice(s, start, end)`→`Str`：字节区间 [start, end)，两端 clamp 到 [0, len]，
     start>end 得 `""`，永不 panic。切 UTF-8 多字节字符中间会得到非法 UTF-8 字节串，
-    按字节处理时自负其责。
+    按字节处理时自负其责。第 6 轮起 slice/trim/char_slice 与 split 字段、re 捕获组
+    都是**视图**（不拷贝，值语义不变）；唯一新可观测是与借用行同寿命（见下）。
+  - `str.copy(s)`→`Str`（第 6 轮）：显式 owned 拷贝，保留借用行/视图时用。
   - `str.byte_at(s, i)`→`Int`：第 i 字节（0..255），越界 -1。lexer 按字节遍历用它
     （配合 `.len`），没有 chars 迭代器。
   - `str.intern(s)`→`Str`：驻留，内容相等的串共享一份规范副本（符号表用）；
@@ -307,6 +315,10 @@ total = total + 1  // 只有 mut 可赋值
   - `map.keys(m)`→`List<Str>`：键升序——唯一的确定性迭代序（Map 本身无迭代语法）。
     第 3 轮 Counter helper：`map.bump(m, key, by)`→
     `Map<Str, Int>`（计数加 by，缺键从 0 起，须赋值回去）、
+    第 6 轮原地版 `map.put_in_place(m, k, v)` / `map.bump_in_place(m, k, by)`：
+    变异 treap、已有键零分配、新键插入时拷贝 key 一次（借用行 slice 做 key 安全），
+    长批处理计数器用它。**代价是别名**：调用后旧表头视为无效（可能观察到更新），
+    只用于不保留旧值的线程化累加器；`put/bump` 保持完整值语义、旧表头不变、
     `map.values(m)`→`List<T>`（键升序，与 keys 配对）、
     `map.remove(m, key)`→新 Map（缺键不变、原表不变）、
     `map.keys_by_value(m: Map<Str, Int>)`→`List<Str>`（值降序、
@@ -440,18 +452,21 @@ total = total + 1  // 只有 mut 可赋值
 | 字段 | 计量 | 检查点 | 超限行为 |
 |---|---|---|---|
 | `cpu_ms` | 本进程 CPU 时间（CLOCK_PROCESS_CPUTIME_ID，不含子进程） | 函数入口、每轮 while 循环、长读循环 | 结构化 panic `E_BUDGET`，退出 3 |
-| `mem_mb` | 运行时堆分配累计字节（arena 不回收，累计≈驻留；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲） | 每次分配前 | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
+| `mem_mb` | arena 驻留字节（第 6 轮口径：scratch 复用不重复计数，程序值分配永不回收仍累计；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲峰值） | 每次 arena 增长前 | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
 | `net_bytes` | `net.get` 响应 body 字节累计（不含响应头） | 每次响应；下载中途已确定超限即杀 curl | 该次 `net.get` 返回 Err `E_BUDGET`，body 丢弃不截断 |
 
 cpu 检查摊销（M8）：检查点每 1024 次才读一次时钟（首次必查，
 `cpu_ms: 0` 仍立即失败），超限检出延迟至多 1023 个检查点；超限仍
 panic `E_BUDGET`，预算语义不变，只是精度放宽到该粒度。
-**`mem_mb` 按累计分配计、arena 不回收（v1.0 定版语义）**：计量的是
-进程全程运行时堆分配的累计字节，不是存活峰值——分配过的值不回收
-（运行时内部 scratch 缓冲的复用也按每次请求计数）。写预算时按
-累计量估：长批处理（如逐行/逐文件循环处理）把每轮分配量乘以轮数
-再加余量，不要按单轮峰值估，否则会在中途撞 `E_BUDGET`；日志类
-任务的 RSS 高于 Python 也是同一模型（见 BENCH.md M9 节）。
+**`mem_mb` 按 arena 驻留计（第 6 轮口径变更，CHANGELOG 明示）**：
+程序值分配永不回收、仍按累计计；运行时内部 scratch 缓冲（流式
+chunk、re 工作区、句柄缓冲等）复用时不重复计数，只计峰值增长。
+写预算时：整文件读+split、逐行 `re.captures`、持久化 `map.bump`
+这类每轮产生新值的写法仍按累计量估（每轮分配×轮数）；流式
+`next_lines` + 视图 slice + `bump_in_place` 的稳态成本是 O(chunk)，
+预算可按 chunk 大小估（1M 行日志实测 mem_mb 16 通过，见 BENCH.md
+第 6 轮节）。`next_line` 每行仍有 Result/Option 装箱分配（asm 后端
+约 96B/行），长批处理优先 `next_lines`。
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
@@ -609,6 +624,50 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   树内 `a/../b.txt` 合法。写语义同 io.write（首次截断、后续追加，按解析后完整路径计）。
   编译器自举用法：`io.read_dir("src")` 读多文件源码、`io.write_dir("build")` 写生成代码。
   旧单文件作用域不变。列目录用 `list_dir`（M8，见能力方法），同样受作用域复查。
+  第 6 轮收紧：目录写（`write/append/open_writer/open_appender`）末段是符号链接时，
+  其目标 realpath 必须在作用域内，否则 `E_CAP_001`（此前只查父目录、fopen 跟随
+  末段链接可写出作用域，已修复）；`rename/remove` 作用于链接本身不变。
+- **流式句柄（第 6 轮）**：`IoRead.open_reader()` / `IoReadDir.open_reader(rel)`
+  → `Result<Reader, Err>`（效应 `io.read`，开句柄时按声明 scope 复查，同 one-shot）。
+  `Reader.next_line()`→`Result<Option<Str>, Err>`：去 `\n` 与前导 `\r`（CRLF），
+  末行无换行也返回，空行返回 `some("")`，读完返回 `none()` 且可重复。
+  `Reader.read_chunk(max)`→`Result<Option<Str>, Err>`：至多 max 字节（max≤0 报
+  `E_IO_002`，clamp 64MiB），EOF 返回 `none()`；与 `next_line` 共享位置可混用。
+  `Reader.next_lines(max)`→`Result<List<Str>, Err>`：至多 max 行（max≤0 报
+  `E_IO_002`，clamp 8192），EOF 返回空表——长批处理入口，稳态 O(chunk)。
+  一个 reader 只用一种模式：`next_lines` 与 `next_line/read_chunk` 混用报 `E_IO_002`。
+  **借用寿命（唯一故意的值语义例外）**：`next_line/read_chunk` 返回的 Str 与
+  `next_lines` 的表及其行都是指向 reader 复用缓冲的视图，有效期到同一 reader
+  下一次读或 `close`；其 slice 同寿命。保留用 `str.copy`/`str.intern`；
+  `bump_in_place/put_in_place` 新键自动拷贝 key。长行缓冲无界增长（mem 预算计峰值）。
+  `Reader.close()`→`Result<Unit, Err>` 幂等，close 后读报 `E_IO_002`，缓冲归还复用。
+- **流式写（第 6 轮）**：`IoWrite.open_writer()/open_appender()`、
+  `IoWriteDir.open_writer(rel)/open_appender(rel)`→`Result<Writer, Err>`
+  （效应 `io.write`，scope 复查同 one-shot 写，含末段符号链接收紧）。
+  `open_writer` 立即截断（崩溃留部分文件——要原子用下面），`open_appender` 追加。
+  `Writer.write(s)` 64KB 缓冲、`Writer.write_lines(lines: List<Str>)` 逐行加 `\n`
+  直写（借用 chunk 可直接喂，流式变换零逐行分配）、`Writer.close()` 刷盘并检查
+  返回值、幂等；close 后写报 `E_IO_002`。EPIPE 返回 Err 不杀进程。
+- **原子写（第 6 轮）**：`IoWrite.write_atomic(s)` / `IoWriteDir.write_atomic(rel, s)`
+  一次性；或 `open_atomic([rel])`→`Result<AtomicWriter, Err>` 后
+  `write/write_lines`、`commit()`、`abort()`。临时文件在同目录
+  `.<basename>.mou-tmp-<pid>-<counter>`（O_EXCL、0600，目标存在则复制其 mode，
+  否则 0644）；`commit` = flush+fsync 临时文件+rename+fsync 父目录，
+  `abort` = 关+删临时；两者幂等，commit/abort 后写报 `E_IO_002`。
+  未 commit 就退出（正常/Err/panic/`sys.exit`）自动 abort；SIGKILL 可能留孤儿
+  临时文件，但目标永不部分。rename 替换末段符号链接本身、永不跟随其目标；
+  所有权/xattr 不保留。
+- **文件锁（第 6 轮）**：`IoWrite.lock()/try_lock()`（锁 scope 文件本身）、
+  `IoWriteDir.lock(rel)/try_lock(rel)`→`Result<Lock, Err>` /
+  `Result<Option<Lock>, Err>`（效应 `io.write`）。flock 排他语义：`lock` 阻塞等，
+  `try_lock` 被占返回 `none()`；`Lock.release()` 幂等，进程死亡自动释放。
+  锁文件 O_RDWR|O_CREAT|O_NOFOLLOW，末段符号链接拒绝 `E_CAP_001`；
+  release 后锁文件保留不删（删锁文件有竞态）。同进程二次 lock 同一文件经不同
+  打开描述冲突：`try_lock` 返回 `none()`，阻塞版自死锁——别在已持锁时再 `lock`。
+  典型多进程形态：`lock` → 读 → `write_atomic` → `release`。
+- **句柄退出清理（第 6 轮）**：正常返回、Err 返回、panic、契约 panic、`sys.exit`
+  时统一清理：reader/lock 关闭、plain writer flush+close、未 commit 的
+  AtomicWriter abort。句柄不可伪造（注册表成员校验），fork 子进程不清理父句柄。
 - `json.int/str/float/bool` 是最小键查找解析：键缺失 E_JSON_001，类型不符 E_JSON_002；
   树形数据用 `json.parse` 一组（M8，见内置模块）。
 - 预算强制与 `@limit` 扣费见上文；契约运行时检查见「契约」节。
@@ -635,9 +694,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   权威（argv 本可给任意路径）。超时仍 120 秒不可调、无并行。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
 - 内存不回收（块式 arena，M8 起 4MiB 块 bump 分配；运行时内部 scratch
-  缓冲走 free list 复用，程序值仍不回收）。`mem_mb` 因此按累计分配
-  计，估算方法见「预算强制」节；内存回收排 1.1+，届时计量口径
-  变化会在 CHANGELOG 明示。
+  缓冲走 free list 复用，程序值仍不回收）。`mem_mb` 计 arena 驻留
+  （第 6 轮起 scratch 复用不重复计数），估算方法见「预算强制」节；
+  通用内存回收仍未做，流式+视图+原地更新是长批处理的现行答案。
 - **asm 后端值表示（M8）**：运行时装箱模型 `MouVal` 缩为 40 字节
   （tag+union payload），复杂值占 48 字节栈槽、按指针传参；
   Int/Float/Bool 局部/参数拆箱为 8 字节槽，算术与比较、短路逻辑、
@@ -668,6 +727,11 @@ asm 后端栈帧仍比 C 后端大（复杂值 48 字节槽），局部变量很
 `err(e)` 的成功类型靠上下文匹配；深相等递归深度随嵌套深度（极深嵌套可能爆栈）；
 cpu/mem 预算不含子进程（curl/proc 由各自超时/输出上限约束）；
 未声明 budget 字段无上限（写程序时应显式声明）；
+流式借用视图寿命靠文档约束、无编译期检查（保留借用行须 str.copy）；
+next_line 逐行装箱分配仍在（长批处理用 next_lines）；re.captures
+逐行仍贵（捕获表每行分配，1M 行实测见 BENCH 第 6 轮节）；
+文件锁是 flock 咨询锁（不配合的进程可绕过），无超时/公平性保证；
+原子写不保留所有权/xattr，SIGKILL 可留孤儿临时文件。
 net 代理出口（第 5 轮已补，见运行时行为）：只支持 http/https
 代理（无 socks/PAC/代理链），代理认证只靠 URL userinfo（Basic/
 curl 默认协商），无客户端证书/mTLS；代理模式下目标解析信任

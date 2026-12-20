@@ -47,6 +47,7 @@ run_pair() {
 
 run_pair fetch_report 0
 run_pair log_batch 0
+run_pair stream_log 0
 run_pair api_merge 0
 run_pair file_organize 0
 # side effects: both moved every file out of the inbox

@@ -723,3 +723,36 @@ Moulang 侧只给 SPEC_FOR_AI.md，Python 侧老办法）：
 下一步优先级：内存回收/流式 API > 字符串插值 >
 record update > glob/哈希编码。版本：新能力按 minor
 记为未发布 1.1，Release 待决定。
+
+## 通用性打磨第 6 轮决议：流式读写 + 原子写/文件锁（2026-12-20）
+
+场景证据先行（探针不进仓库，结论进 SCENARIOS.md 第 6 轮）：
+1M 行日志整文件版 C 后端 17.5s、峰值 RSS 2130MiB（Python
+逐行版 2.62s/13.2MiB）；200k 行归因：split 本身 93ms/73MiB，
+slice+持久化 bump 约 1KB/行（treap 路径拷贝是内存大头），
+re.captures 约 12.6µs/行（时间大头）。只加流式 reader 治
+不了——逐行分配在 bump 与 re。报告崩溃探针：先截断再逐行
+append，SIGKILL 后旧报告消失只剩部分文件；两进程同写一
+文件交错撕裂丢行。附带发现权限洞：目录 write 经作用域内
+符号链接写出作用域成功（只查父目录 realpath）。
+
+决议（通解）：句柄类型 Reader/Writer/AtomicWriter/Lock
+（注册表防伪造、开句柄按声明 scope 复查、每操作扣效应
+@limit）；借用行/chunk 视图为唯一值语义寿命例外（文档
+明写，str.copy 保留）；next_lines chunk 为长批处理入口
+（next_line 装箱成本明示）；slice/trim/split/re 捕获视图
+化；map 原地更新（别名代价明示，持久化版保留）；scratch
+计量改为驻留口径；原子写同目录临时+fsync+rename、未
+commit 退出清理（显式调用点，无 atexit——asm 后端无
+crtbegin）；flock 锁、锁文件不删、末段符号链接拒绝；
+目录写末段符号链接收紧（行为变更，CHANGELOG 明示）。
+不加并发/异步/长驻/GUI。
+
+复测（BENCH.md 第 6 轮节）：1M 行同数据同输出，流式固定
+列版 asm 1.44s/24.1MiB、C 0.89s/12.3MiB、mem_mb 16 通过，
+Python 2.85s/13.0MiB——长批处理从「不愿意替代」移到
+「愿意替代（固定列/分块形态）」；逐行 re.captures 形态仍
+输（12.5s/375MiB），下一步若治是 captures 借用/复用而非
+流式。剩余不愿意替代：生态库、交互探索、并行/长驻。
+版本记未发布 1.2（1.1 内容已在 master 未发版，发版决定
+不在本轮）。

@@ -39,6 +39,8 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m5_stdlib.mou tests/m5_io_dir.mou tests/m5_io_escape.mou \
 	         tests/m5_mod/main.mou tests/m6_sys.mou tests/m8_stdlib.mou \
          tests/m11_stdlib.mou tests/m12_stdlib.mou tests/m12_proc.mou tests/m11_io.mou tests/m11_net.mou tests/m11_for.mou \
+	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
+	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -178,6 +180,7 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	else echo "FAIL m11 io"; cat "$$TMP/m11io/out.txt" "$$TMP/m11io/err.txt" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_m11_net.sh > "$$TMP/m11net.log" 2>&1; then cat "$$TMP/m11net.log"; else cat "$$TMP/m11net.log"; echo "FAIL m11 net suite"; fail=1; fi; \
 	if sh tests/run_m13_net_proxy.sh > "$$TMP/m13proxy.log" 2>&1; then cat "$$TMP/m13proxy.log"; else cat "$$TMP/m13proxy.log"; echo "FAIL m13 net proxy suite"; fail=1; fi; \
+	if sh tests/run_m14.sh > "$$TMP/m14.log" 2>&1; then cat "$$TMP/m14.log"; else cat "$$TMP/m14.log"; echo "FAIL m14 suite"; fail=1; fi; \
 	if ./mouc build tests/m13_stdlib.mou -o build/m13_stdlib 2>"$$TMP/err" && \
 	   ./build/m13_stdlib > "$$TMP/out" 2>"$$TMP/err" && \
 	   grep -q 'm13 failures=\[\]' "$$TMP/out" && \
