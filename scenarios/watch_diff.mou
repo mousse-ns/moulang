@@ -63,12 +63,10 @@ fn main(caps: Caps) -> Result<Unit, Err>
       }
     }
   }
-  report = report + "\nalerts: " + alerts.str + "\n"
+  report = report + f"\nalerts: {alerts}\n"
   caps.out_dir.write("watch_state.json", new_body)?
   caps.out_dir.append("watch_history_mou.log",
-    "checked_at=" +
-    time.format(caps.clock.now(), "%Y-%m-%dT%H:%M:%SZ") +
-    " alerts=" + alerts.str + "\n")?
+    f"checked_at={time.format(caps.clock.now(), "%Y-%m-%dT%H:%M:%SZ")} alerts={alerts}\n")?
   caps.stdout.write(report)?
   if alerts > 0 { caps.sys.exit(2) }
   return ok(unit)

@@ -53,15 +53,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.2.1）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.3.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.2.1-linux-x86_64.tar.gz`）：
+`moulang-1.3.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.2.1-linux-x86_64/
+moulang-1.3.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -77,6 +77,12 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.3.0（2026-12-21）：字符串插值 `f"...{expr}..."`
+（标量限定，lexer 脱糖）+ record update `{ ..s, field: v }`
+（基值求值一次），治行数比与结构体线程化 diff：场景
+621→614 行（2.05×），bench logstats 改需求 diff
+2.75×→2.0×。验收 make test 419 PASS、make selfhost
+607 PASS A/B 逐字节一致。
 v1.2.1（2026-12-21）：合并 PR #1 Tier 1 性能优化
 （runtime 正则/分配/IO + selfhost 编译器），1M 行逐行
 re.captures 时间与 Python 同量级（内存仍输），自编译

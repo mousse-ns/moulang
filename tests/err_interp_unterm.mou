@@ -1,0 +1,4 @@
+fn main() -> Str {
+  let x = 1
+  return f"value {x"
+}

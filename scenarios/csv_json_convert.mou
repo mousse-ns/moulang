@@ -42,13 +42,11 @@ fn main(caps: Caps) -> Result<Unit, Err>
     out = out + "{" + str.join(fields, ", ") + "}\n"
   }
   let sum = list.sum(amounts)
-  out = out + str.format(
-    "# rows={} amount_sum={} amount_avg={} amount_min={} " +
-    "amount_max={}\n",
-    [(rows.len - 1).str, float.format_fixed(sum, 2),
-     float.format_fixed(sum / int.to_float(amounts.len), 2),
-     float.format_fixed(list.min(amounts), 2),
-     float.format_fixed(list.max(amounts), 2)])
+  out = out + f"# rows={rows.len - 1} " +
+    f"amount_sum={float.format_fixed(sum, 2)} " +
+    f"amount_avg={float.format_fixed(sum / int.to_float(amounts.len), 2)} " +
+    f"amount_min={float.format_fixed(list.min(amounts), 2)} " +
+    f"amount_max={float.format_fixed(list.max(amounts), 2)}\n"
   caps.out_dir.write("data.jsonl", out)?
   caps.stdout.write(out)?
   return ok(unit)

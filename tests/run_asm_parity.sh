@@ -70,6 +70,7 @@ parity_case m11_for tests/m11_for.mou
 parity_case m5_io_dir tests/m5_io_dir.mou
 parity_case m5_io_escape tests/m5_io_escape.mou
 parity_case m5_mod tests/m5_mod/main.mou
+parity_case m17_interp_update tests/m17_interp_update.mou
 
 # cpu budget: exit code and error code must match; the "used" figure in
 # the message is timing-dependent even between two runs of one backend

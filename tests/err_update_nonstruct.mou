@@ -1,0 +1,4 @@
+fn main() -> Int {
+  let s = { ..5, x: 1 }
+  return s.x
+}

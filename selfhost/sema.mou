@@ -608,10 +608,17 @@ fn sm_check_member(caps: Caps, nodes: List<Node>, ss: SS,
     return CR { ss: cur, ty: 1 }
   }
   if field == "str" && (sm_is_numeric(cur.types, bt) ||
-     cur.types[bt].kind == 3) {
+     cur.types[bt].kind == 3 || cur.types[bt].kind == 4) {
     return CR { ss: cur, ty: 4 }
   }
   let bs = sm_type_str(cur.types, bt, 160)
+  if field == "str" {
+    cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", node,
+      "Int, Float, Bool, or Str",
+      ".str and f-string interpolation cover scalars only; format this value explicitly",
+      "[]", "", 0, "type " + bs + " has no member 'str'")
+    return CR { ss: cur, ty: 0 }
+  }
   cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006", node,
     "known member", "check the member name for this type", "[]", "", 0,
     "type " + bs + " has no member '" + field + "'")
@@ -2045,6 +2052,66 @@ fn sm_check_expr_inner(caps: Caps, nodes: List<Node>, ss: SS,
       j = j + 1
     }
     return sm_named_ty(cur, n.text)
+  }
+  if n.kind == 33 {
+    // record update: type from the base struct value
+    let br = sm_check_expr(caps, nodes, ss, n.kids[0])
+    mut cur = br.ss
+    mut si = -1
+    if cur.types[br.ty].kind == 11 {
+      si = sm_find_struct(cur, cur.types[br.ty].name)
+    }
+    if si < 0 {
+      mut i = 1
+      while i < n.kids.len {
+        let r = sm_check_expr(caps, nodes, cur,
+                              nodes[n.kids[i]].kids[0])
+        cur = r.ss
+        i = i + 1
+      }
+      if cur.types[br.ty].kind != 0 {
+        let bs = sm_type_str(cur.types, br.ty, 160)
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_010", node,
+          "struct value", "spread a struct value: { ..s, field: v }",
+          "[]", "", 0,
+          "record update base must be a struct, found " + bs)
+      }
+      return CR { ss: cur, ty: 0 }
+    }
+    let st = cur.prog.structs[si]
+    mut seen: List<Int> = []
+    mut i = 1
+    while i < n.kids.len {
+      let f = nodes[n.kids[i]]
+      let gr = sm_check_expr(caps, nodes, cur, f.kids[0])
+      cur = gr.ss
+      mut idx = -1
+      mut j = 0
+      while j < st.fnames.len {
+        if st.fnames[j] == f.text { idx = j }
+        j = j + 1
+      }
+      if idx < 0 {
+        cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_006",
+          n.kids[i], "struct field",
+          "use a field declared in the struct",
+          sm_candidates(f.text, st.fnames), "", 0,
+          "struct " + st.name + " has no field '" + f.text + "'")
+      } else {
+        if cm_contains_int(seen, idx) {
+          cur = sm_diag(caps, nodes, cur, "error", "E_SEMA_008",
+            n.kids[i], "each field once", "remove the duplicate field",
+            "[]", "", 0,
+            "duplicate field '" + f.text + "' in record update")
+        }
+        seen = list.push(seen, idx)
+        cur = sm_expect_type(caps, nodes, cur, n.kids[i],
+                             st.ftypes[idx], gr.ty,
+                             "field " + st.name + "." + f.text)
+      }
+      i = i + 1
+    }
+    return sm_named_ty(cur, st.name)
   }
   if n.kind == 25 { return sm_check_member(caps, nodes, ss, node) }
   if n.kind == 24 { return sm_check_call(caps, nodes, ss, node) }

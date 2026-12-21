@@ -53,7 +53,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
       [name, cat, target])
     moved = moved + 1
   }
-  report = report + "\nfiles: " + moved.str + "\n"
+  report = report + f"\nfiles: {moved}\n"
   caps.stdout.write(report)?
   return ok(unit)
 }

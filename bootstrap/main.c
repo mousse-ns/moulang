@@ -101,6 +101,187 @@ static void push_token(TokKind k, char *text, int line, int col) {
   tokens[ntokens++] = (Token){k, text, line, col, cur_file};
 }
 
+/* f-string desugaring (lexer level, no new token kind):
+   f"a{x}b" -> ( "a" + ( x ).str + "b" ).  The interpolation body is
+   scanned for its matching '}' (balanced braces; plain strings and
+   nested f-strings skipped whole; // comment = unterminated), then
+   lexed recursively with newline/space padding so diagnostics keep
+   their original line/col. */
+static void lex(const char *src);
+static int scan_interp_body(const char **pp, int *pcol);
+static int skip_plain_string(const char **pp, int *pcol) {
+  const char *p = *pp; int col = *pcol; /* p at opening quote */
+  p++; col++;
+  while (*p && *p != '"' && *p != '\n') {
+    if (*p == '\\' && p[1] && p[1] != '\n') { p += 2; col += 2; }
+    else { p++; col++; }
+  }
+  if (*p != '"') return 0;
+  p++; col++;
+  *pp = p; *pcol = col;
+  return 1;
+}
+static int skip_fstring(const char **pp, int *pcol) {
+  const char *p = *pp; int col = *pcol; /* p at 'f', p[1] == '"' */
+  p += 2; col += 2;
+  for (;;) {
+    char c = *p;
+    if (!c || c == '\n') return 0;
+    if (c == '"') { p++; col++; *pp = p; *pcol = col; return 1; }
+    if (c == '\\') {
+      if (p[1] && p[1] != '\n') { p += 2; col += 2; }
+      else { p++; col++; }
+      continue;
+    }
+    if (c == '{') {
+      if (p[1] == '{') { p += 2; col += 2; continue; }
+      p++; col++;
+      if (!scan_interp_body(&p, &col)) return 0;
+      continue;
+    }
+    if (c == '}' && p[1] == '}') { p += 2; col += 2; continue; }
+    p++; col++; /* lone '}' included: recursive lex diagnoses it */
+  }
+}
+/* p just past the interpolation '{'; consume through matching '}' */
+static int scan_interp_body(const char **pp, int *pcol) {
+  const char *p = *pp; int col = *pcol;
+  int depth = 1;
+  for (;;) {
+    char c = *p;
+    if (!c || c == '\n') return 0;
+    if (c == '/' && p[1] == '/') return 0; /* comment eats the rest */
+    if (c == '"') {
+      if (!skip_plain_string(&p, &col)) return 0;
+      continue;
+    }
+    if (c == 'f' && p[1] == '"' &&
+        !(isalpha((unsigned char)p[-1]) || p[-1] == '_')) {
+      if (!skip_fstring(&p, &col)) return 0;
+      continue;
+    }
+    if (c == '{') { depth++; p++; col++; continue; }
+    if (c == '}') {
+      depth--; p++; col++;
+      if (depth == 0) { *pp = p; *pcol = col; return 1; }
+      continue;
+    }
+    p++; col++;
+  }
+}
+static void lex_fstring(const char **pp, int *pcol, int line, int fcol) {
+  const char *p = *pp; int col = *pcol; /* p at opening quote */
+  p++; col++;
+  push_token(T_LPAREN, arena_strndup("(", 1), line, fcol);
+  int nparts = 0;
+  size_t bufcap = 256; int n = 0;
+  char *buf = malloc(bufcap);
+  if (!buf) exit(2);
+  int litcol = col;
+  for (;;) {
+    char c = *p;
+    if (c == '"') {
+      if (n > 0) {
+        if (nparts > 0) push_token(T_PLUS, arena_strndup("+", 1), line, litcol);
+        push_token(T_STR, arena_strndup(buf, n), line, litcol);
+        nparts++; n = 0;
+      }
+      if (nparts == 0)
+        push_token(T_STR, arena_strndup("", 0), line, fcol + 1);
+      push_token(T_RPAREN, arena_strndup(")", 1), line, col);
+      p++; col++;
+      break;
+    }
+    if (c == '\n')
+      diag("E_LEX_002", line, fcol, "closing quote on same line",
+           "escape the newline as \\n", "unterminated string literal");
+    if (!c)
+      diag("E_LEX_002", line, fcol, "closing quote",
+           "add a closing double quote", "unterminated string literal");
+    if (c == '{' && p[1] != '{') {
+      /* interpolation */
+      if (n > 0) {
+        if (nparts > 0) push_token(T_PLUS, arena_strndup("+", 1), line, litcol);
+        push_token(T_STR, arena_strndup(buf, n), line, litcol);
+        nparts++; n = 0;
+      }
+      int bracecol = col;
+      const char *seg = p + 1;
+      const char *q = seg; int qcol = col + 1;
+      if (!scan_interp_body(&q, &qcol))
+        diag("E_LEX_005", line, bracecol, "'}' closing the interpolation",
+             "close the interpolation with '}'",
+             "unterminated interpolation in f-string");
+      const char *segend = q - 1; /* matching '}' */
+      int empty = 1;
+      for (const char *s = seg; s < segend; s++)
+        if (!isspace((unsigned char)*s)) { empty = 0; break; }
+      if (empty)
+        diag("E_LEX_005", line, bracecol, "expression inside { }",
+             "write a value to interpolate, e.g. f\"{name}\"",
+             "empty interpolation in f-string");
+      if (nparts > 0) push_token(T_PLUS, arena_strndup("+", 1), line, bracecol);
+      push_token(T_LPAREN, arena_strndup("(", 1), line, bracecol);
+      int segcol = bracecol + 1;
+      size_t seglen = (size_t)(segend - seg);
+      size_t pad = (size_t)(line - 1) + (size_t)(segcol - 1);
+      char *padded = malloc(pad + seglen + 1);
+      if (!padded) exit(2);
+      memset(padded, '\n', (size_t)(line - 1));
+      memset(padded + (line - 1), ' ', (size_t)(segcol - 1));
+      memcpy(padded + pad, seg, seglen);
+      padded[pad + seglen] = 0;
+      lex(padded); /* appends tokens; drop its EOF */
+      ntokens--;
+      free(padded);
+      push_token(T_RPAREN, arena_strndup(")", 1), line, bracecol);
+      push_token(T_DOT, arena_strndup(".", 1), line, bracecol);
+      push_token(T_IDENT, arena_strndup("str", 3), line, bracecol);
+      nparts++;
+      p = q; col = qcol;
+      litcol = col;
+      continue;
+    }
+    if (c == '}' && p[1] != '}')
+      diag("E_LEX_005", line, col, "{{ or }} for a literal brace",
+           "write }} for a literal '}' in an f-string",
+           "lone '}' in f-string");
+    /* literal character: plain, escape, {{ or }} */
+    if (n == 0) litcol = col;
+    char ch = c;
+    if (c == '\\') {
+      p++; col++;
+      switch (*p) {
+        case 'n': ch = '\n'; break;
+        case 't': ch = '\t'; break;
+        case 'r': ch = '\r'; break;
+        case '"': ch = '"'; break;
+        case '\\': ch = '\\'; break;
+        case '0':
+          diag("E_LEX_004", line, col, "no embedded NUL in Str",
+               "Str cannot contain NUL bytes; use Bytes or split the string",
+               "\\0 escape is not supported in Str literals");
+        default:
+          diag("E_LEX_003", line, col, "one of \\n \\t \\r \\\" \\\\",
+               "use a supported escape sequence", "unknown escape '\\%c'", *p ? *p : '?');
+      }
+      p++; col++;
+    } else if ((c == '{' && p[1] == '{') || (c == '}' && p[1] == '}')) {
+      p += 2; col += 2;
+    } else {
+      p++; col++;
+    }
+    if ((size_t)n + 2 > bufcap) {
+      bufcap *= 2;
+      buf = realloc(buf, bufcap);
+      if (!buf) exit(2);
+    }
+    buf[n++] = ch;
+  }
+  free(buf);
+  *pp = p; *pcol = col;
+}
+
 static void lex(const char *src) {
   int line = 1, col = 1;
   const char *p = src;
@@ -114,6 +295,10 @@ static void lex(const char *src) {
       const char *start = p;
       while (isalnum((unsigned char)*p) || *p == '_') { p++; col++; }
       char *word = arena_strndup(start, p - start);
+      if (!strcmp(word, "f") && *p == '"') {
+        lex_fstring(&p, &col, line, scol);
+        continue;
+      }
       TokKind k = T_IDENT;
       for (int i = 0; KEYWORDS[i].word; i++)
         if (!strcmp(word, KEYWORDS[i].word)) { k = KEYWORDS[i].kind; break; }
@@ -207,7 +392,7 @@ typedef enum {
   N_LET, N_RETURN, N_REQUIRE, N_ENSURE, N_IF, N_WHILE, N_ASSIGN, N_EXPR_STMT,
   N_INT, N_FLOAT, N_STR, N_BOOL, N_IDENT, N_BINARY, N_UNARY,
   N_CALL, N_MEMBER, N_INDEX, N_TRY, N_LIST, N_STRUCT_LIT, N_IMPORT,
-  N_BREAK, N_CONTINUE
+  N_BREAK, N_CONTINUE, N_RECORD_UPDATE
 } NodeKind;
 
 typedef struct Node Node;
@@ -251,7 +436,8 @@ static const char *tok_name(TokKind k) {
     case T_INT: return "integer"; case T_FLOAT: return "float";
     case T_STR: return "string"; case T_LBRACE: return "'{'";
     case T_RBRACE: return "'}'"; case T_LPAREN: return "'('";
-    case T_RPAREN: return "')'"; case T_LBRACKET: return "'['";
+    case T_RPAREN: return "')'"; case T_DOT: return "'.'";
+    case T_LBRACKET: return "'['";
     case T_RBRACKET: return "']'"; case T_COMMA: return "','";
     case T_COLON: return "':'"; case T_ARROW: return "'->'";
     case T_ASSIGN: return "'='"; case T_GT: return "'>'";
@@ -551,6 +737,24 @@ static Node *parse_primary(void) {
     expect(T_RBRACKET, "close the list literal with ']'");
     return n;
   }
+  if (check(T_LBRACE)) {
+    /* record update { ..base, field: value, ... } */
+    advance();
+    Node *n = node(N_RECORD_UPDATE, NULL, t);
+    expect(T_DOT, "write '..' before the base value: { ..s, field: v }");
+    expect(T_DOT, "write '..' before the base value: { ..s, field: v }");
+    add(n, parse_expr());
+    while (match(T_COMMA)) {
+      if (check(T_RBRACE)) break;
+      Token *name = expect(T_IDENT, "write a field name");
+      Node *f = node(N_FIELD, name->text, name);
+      expect(T_COLON, "separate field name and value with ':'");
+      add(f, parse_expr());
+      add(n, f);
+    }
+    expect(T_RBRACE, "close the record update with '}'");
+    return n;
+  }
   if (check(T_IDENT) || check(T_CAPS) || check(T_BUDGET)) {
     advance();
     if (check(T_LBRACE) && isupper((unsigned char)t->text[0])) {
@@ -689,7 +893,7 @@ static const char *kind_name(NodeKind k) {
     "field","type","let","return","require","ensure","if","while",
     "assign","expr_stmt","int","float","str","bool","ident","binary",
     "unary","call","member","index","try","list","struct_lit","import",
-    "break","continue"
+    "break","continue","record_update"
   };
   return names[k];
 }
@@ -1127,11 +1331,19 @@ static Type *check_member(Node *n) {
   if (!strcmp(field, "len") &&
       (bt->kind == TY_STR || bt->kind == TY_BYTES || bt->kind == TY_LIST ||
        bt->kind == TY_MAP)) return &ty_int;
-  if (!strcmp(field, "str") && (is_numeric(bt) || bt->kind == TY_BOOL)) return &ty_str;
+  if (!strcmp(field, "str") &&
+      (is_numeric(bt) || bt->kind == TY_BOOL || bt->kind == TY_STR))
+    return &ty_str;
   char bs[160]; type_str(bt, bs, sizeof bs);
-  sema_diag("error", "E_SEMA_006", n, "known member",
-    "check the member name for this type", NULL, NULL,
-    "type %s has no member '%s'", bs, field);
+  if (!strcmp(field, "str"))
+    sema_diag("error", "E_SEMA_006", n, "Int, Float, Bool, or Str",
+      ".str and f-string interpolation cover scalars only; "
+      "format this value explicitly", NULL, NULL,
+      "type %s has no member '%s'", bs, field);
+  else
+    sema_diag("error", "E_SEMA_006", n, "known member",
+      "check the member name for this type", NULL, NULL,
+      "type %s has no member '%s'", bs, field);
   return &ty_unknown;
 }
 
@@ -2412,6 +2624,46 @@ static Type *check_expr_inner(Node *n) {
           sema_diag("error", "E_SEMA_006", n, "all struct fields",
             "provide every declared field; there are no defaults",
             NULL, NULL, "missing field '%s' in %s literal", s->fnames[j], name);
+      return ty_make(TY_NAMED, name, NULL, NULL);
+    }
+    case N_RECORD_UPDATE: {
+      Type *bt = check_expr(n->kids[0]);
+      StructInfo *s = bt->kind == TY_NAMED ? find_struct(bt->name) : NULL;
+      if (!s) {
+        for (int i = 1; i < n->nkids; i++) check_expr(n->kids[i]->kids[0]);
+        if (bt->kind != TY_UNKNOWN) {
+          char bs[160]; type_str(bt, bs, sizeof bs);
+          sema_diag("error", "E_SEMA_010", n, "struct value",
+            "spread a struct value: { ..s, field: v }", NULL, NULL,
+            "record update base must be a struct, found %s", bs);
+        }
+        return &ty_unknown;
+      }
+      const char *name = bt->name;
+      int *seen = arena_alloc(sizeof(int) * (s->nfields ? s->nfields : 1));
+      for (int i = 1; i < n->nkids; i++) {
+        Node *f = n->kids[i];
+        const char *fname = intern(f->text);
+        Type *got = check_expr(f->kids[0]);
+        int idx = -1;
+        for (int j = 0; j < s->nfields; j++) if (s->fnames[j] == fname) idx = j;
+        if (idx < 0) {
+          char cand[512];
+          candidates_json(fname, s->fnames, s->nfields, cand, sizeof cand);
+          sema_diag("error", "E_SEMA_006", f, "struct field",
+            "use a field declared in the struct", cand, NULL,
+            "struct %s has no field '%s'", name, fname);
+        } else {
+          if (seen[idx])
+            sema_diag("error", "E_SEMA_008", f, "each field once",
+              "remove the duplicate field", NULL, NULL,
+              "duplicate field '%s' in record update", fname);
+          seen[idx] = 1;
+          char what[128];
+          snprintf(what, sizeof what, "field %s.%s", name, fname);
+          expect_type(f, s->ftypes[idx], got, what);
+        }
+      }
       return ty_make(TY_NAMED, name, NULL, NULL);
     }
     case N_MEMBER: return check_member(n);
@@ -3729,6 +3981,19 @@ static void gen_expr(Node *n) {
       fputc('}', out);
       return;
     }
+    case N_RECORD_UPDATE: {
+      int id = tmp_counter++;
+      fprintf(out, "({ Mou_%s _ru%d = ", n->ty->name, id);
+      gen_expr(n->kids[0]);
+      fputc(';', out);
+      for (int i = 1; i < n->nkids; i++) {
+        fprintf(out, " _ru%d.mou_f_%s = ", id, n->kids[i]->text);
+        gen_expr(n->kids[i]->kids[0]);
+        fputc(';', out);
+      }
+      fprintf(out, " _ru%d; })", id);
+      return;
+    }
     case N_MEMBER: {
       Node *base = n->kids[0];
       Type *bt = base->ty;
@@ -3743,7 +4008,13 @@ static void gen_expr(Node *n) {
         fputc('(', out); gen_expr(base); fputs(").len", out);
         return;
       }
-      if (!strcmp(n->text, "str") && bt) {
+      if (!strcmp(n->text, "str") && bt &&
+          (bt->kind == TY_INT || bt->kind == TY_FLOAT ||
+           bt->kind == TY_BOOL || bt->kind == TY_STR)) {
+        if (bt->kind == TY_STR) {
+          fputc('(', out); gen_expr(base); fputc(')', out);
+          return;
+        }
         if (bt->kind == TY_FLOAT) fputs("mou_float_str(", out);
         else if (bt->kind == TY_BOOL) fputs("mou_bool_str(", out);
         else fputs("mou_int_str(", out);
@@ -4767,17 +5038,25 @@ static void asm_gen_member(Node *n, int dest) {
     asm_emit("    movq %d(%%rbp), %%rax\n", asm_disp(boff, ASM_F_PTR));
     asm_emit("    movq %d(%%rax), %%r10\n", 8);
     asm_store_int(dest, ASM_TAG_INT);
-  } else if (!strcmp(n->text, "str") && bt) {
-    if (bt->kind == TY_FLOAT) {
-      asm_emit("    movsd %d(%%rbp), %%xmm0\n", asm_disp(boff, ASM_F_F));
-      asm_call("mou_float_str");
+  } else if (!strcmp(n->text, "str") && bt &&
+             (bt->kind == TY_INT || bt->kind == TY_FLOAT ||
+              bt->kind == TY_BOOL || bt->kind == TY_STR)) {
+    if (bt->kind == TY_STR) {
+      asm_emit("    movq %d(%%rbp), %%r10\n", asm_disp(boff, ASM_F_S_DATA));
+      asm_emit("    movq %d(%%rbp), %%r11\n", asm_disp(boff, ASM_F_S_LEN));
+      asm_store_str(dest);
     } else {
-      asm_emit("    movq %d(%%rbp), %%rdi\n", asm_disp(boff, ASM_F_I));
-      asm_call(bt->kind == TY_BOOL ? "mou_bool_str" : "mou_int_str");
+      if (bt->kind == TY_FLOAT) {
+        asm_emit("    movsd %d(%%rbp), %%xmm0\n", asm_disp(boff, ASM_F_F));
+        asm_call("mou_float_str");
+      } else {
+        asm_emit("    movq %d(%%rbp), %%rdi\n", asm_disp(boff, ASM_F_I));
+        asm_call(bt->kind == TY_BOOL ? "mou_bool_str" : "mou_int_str");
+      }
+      asm_emit("    movq %%rax, %%r10\n");
+      asm_emit("    movq %%rdx, %%r11\n");
+      asm_store_str(dest);
     }
-    asm_emit("    movq %%rax, %%r10\n");
-    asm_emit("    movq %%rdx, %%r11\n");
-    asm_store_str(dest);
   } else if (bt && bt->kind == TY_NAMED && !strcmp(bt->name, "Response")) {
     if (!strcmp(n->text, "status")) {
       asm_emit("    movq %d(%%rbp), %%r10\n",
@@ -5104,6 +5383,50 @@ static void asm_gen_expr(Node *n, int dest) {
       asm_emit("    movabsq $0x8000000000000000, %%rax\n");
       asm_emit("    orq %%rax, %d(%%rbp)\n", asm_disp(dest, ASM_F_SIZE));
       asm_temp_release(nfields);
+      return;
+    }
+    case N_RECORD_UPDATE: {
+      StructInfo *s = find_struct(intern(n->ty->name));
+      int nover = n->nkids - 1;
+      int t = asm_temp_claim(1 + nover);
+      asm_gen_expr(n->kids[0], asm_temp_off(t));
+      for (int i = 0; i < nover; i++)
+        asm_gen_expr(n->kids[1 + i]->kids[0], asm_temp_off(t + 1 + i));
+      int csize = s ? asm_struct_field_off(s, s->nfields) : 0;
+      asm_emit("    movq $%d, %%rdi\n", 16 + csize);
+      asm_call("mou_alloc");
+      asm_emit("    movq %%rax, %%r10\n");
+      asm_emit("    leaq .Lstructdesc_%s(%%rip), %%rax\n", n->ty->name);
+      asm_emit("    movq %%rax, 0(%%r10)\n");
+      asm_emit("    leaq 16(%%r10), %%r10\n");
+      asm_emit("    movq %d(%%rbp), %%r11\n",
+               asm_disp(asm_temp_off(t), ASM_F_PTR));
+      for (int q = 0; q * 8 < csize; q++) {
+        asm_emit("    movq %d(%%r11), %%rax\n", q * 8);
+        asm_emit("    movq %%rax, %d(%%r10)\n", q * 8);
+      }
+      for (int i = 0; i < nover; i++) {
+        int idx = -1;
+        for (int j = 0; s && j < s->nfields; j++)
+          if (!strcmp(s->fnames[j], n->kids[1 + i]->text)) idx = j;
+        int fkind = asm_field_kind(s->ftypes[idx]);
+        int foff = asm_struct_field_off(s, idx);
+        int toff = asm_temp_off(t + 1 + i);
+        for (int q = 0; q * 8 < asm_field_size(fkind); q++) {
+          int srcoff = fkind == 15 ? q * 8 : 8 + q * 8;
+          asm_emit("    movq %d(%%rbp), %%rax\n",
+                   asm_disp(toff, srcoff));
+          asm_emit("    movq %%rax, %d(%%r10)\n", foff + q * 8);
+        }
+      }
+      asm_emit("    movq $%d, %d(%%rbp)\n", ASM_TAG_STRUCT,
+               asm_disp(dest, ASM_F_TAG));
+      asm_emit("    movq %%r10, %d(%%rbp)\n", asm_disp(dest, ASM_F_PTR));
+      asm_emit("    movq $%d, %d(%%rbp)\n", csize,
+               asm_disp(dest, ASM_F_SIZE));
+      asm_emit("    movabsq $0x8000000000000000, %%rax\n");
+      asm_emit("    orq %%rax, %d(%%rbp)\n", asm_disp(dest, ASM_F_SIZE));
+      asm_temp_release(1 + nover);
       return;
     }
     case N_MEMBER: asm_gen_member(n, dest); return;

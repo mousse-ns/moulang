@@ -875,3 +875,39 @@ re.captures 仍输 12.5s」的时间结论过时，现同量级；
 不变。自编译 1.14–1.21s/272MiB（此前 432MiB），
 256MiB 目标仍未达。验收：make test 382 PASS、
 make selfhost 551 PASS A/B 逐字节一致、CI 绿。
+
+## v1.3.0（2026-12-21 每日进化）：字符串插值 + record update
+
+扩张路线近程头号项（行数比压不下 2× 的主因、日志改需求
+diff 2.75× 的根因结构体线程化）。政策口径按 2026-12-21
+凌晨拍板：插值 `f"...{expr}..."` 只许标量、record update
+`{..r, field: v}`。
+
+决议（通解）：插值在 lexer 层脱糖为 `"lit" + (expr).str`
+拼接链（for-in 的 parser 脱糖同先例），parser/sema/codegen
+零新节点；`.str` 扩到 Str 恒等（结构体名为 str/len 的字段
+优先，顺手修 asm/C codegen 对 struct str 字段误发
+mou_int_str 的存量 bug）。插值段递归 lex 并以空白前缀对齐
+位置，诊断指向 `{`；`{{`/`}}` 字面花括号，孤 `}`/空
+`{}`/未闭合新码 E_LEX_005；无格式规格，插值内字符串引号
+不转义。非标量插值 E_SEMA_006 且 fix_hint 明说标量限定。
+record update 是新 AST 节点（kind 33）：类型由基值决定、
+基值只求值一次（C statement-expression 临时量 / asm 盒
+拷贝 + override 字段 store）、override 书写序求值；未知/
+重复/类型诊断与 struct_lit 同码同形，基值非结构体
+E_SEMA_010。selfhost 与 bootstrap 双写镜像，A/B/boot
+逐字节对等不破（对等契约放宽决议本次未启用——双写成本
+可控时保持强保证）。
+
+证据：tests/m17_interp_update.mou 双后端自检（标量/转义/
+嵌套/字段 str/record 拷贝-覆盖-链/嵌套结构体/10 字段/
+基值求值一次标记行精确比对）+ 8 个 err 文件进 make
+test 与自举 AST 对等；场景 9 程序报告拼装改插值，
+621→614 行（2.07×→2.05×，同输出对 Python 不变）；
+bench logstats 改 record update 线程化 + 插值报告，
+warn 改需求 diff +10/-3（11）→+6/-2（8），对 Python
++4/-0 由 2.75× 降到 2.0×（bench --quick 等价断言全过；
+仍输：struct 声明与初始化两处显式字段表是语言的审计面，
+不为 diff 让步）。验收：make test 419 PASS、make
+selfhost 607 PASS A/B 逐字节一致。下一步仍按路线：
+内存回收（mem_peak_mb 双口径）> moufmt > LSP。

@@ -5,6 +5,31 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.3.0 — 2026-12-21（字符串插值 + record update）
+
+每日进化第一期，扩张路线近程头号项。新增字符串插值
+`f"total={n} ok={flag}"`（`f` 与引号紧邻；`{expr}` 完整
+表达式、可嵌套 f-string；只许标量 Int/Float/Bool/Str，
+等价 `(expr).str` 拼接，lexer 层脱糖；`{{`/`}}` 字面
+花括号；孤 `}`/空 `{}`/插值未闭合新错误码 `E_LEX_005`；
+无格式规格）与 record update `{ ..s, warns: s.warns + 1 }`
+（类型由基值决定、基值只求值一次、override 书写序；
+未知字段 E_SEMA_006、重复 E_SEMA_008、基值非结构体
+E_SEMA_010）。配套：`.str` 扩到 Str 恒等；结构体名为
+`str`/`len` 的字段优先于内置成员（修复此前 struct str
+字段在双后端误发整数转换的 bug）；非标量 `.str`/插值的
+E_SEMA_006 fix_hint 明说标量限定。selfhost 与 bootstrap
+双写镜像，诊断/AST/生成代码逐字节对等保持。
+
+证据：`tests/m17_interp_update.mou` 双后端自检（基值
+求值一次以标记行精确比对）+ 8 个 err 文件；9 场景报告
+拼装改插值 621→614 行（2.07×→2.05×，同输出不变）；
+bench logstats 改 record update 线程化，warn 改需求
+diff +10/-3→+6/-2（对 Python 2.75×→2.0×，--quick
+等价全过）。验收：make test 419 PASS、make selfhost
+607 PASS A/B 逐字节一致、CI 绿（发布时确认）。
+平台仍仅 Linux x86-64；1.0 兼容承诺内（新错误码只增）。
+
 ## v1.2.1 — 2026-12-21（PR #1 Tier 1 性能优化）
 
 合并 NineStars-H 的 PR #1：runtime 正则引擎（元数据预计算、

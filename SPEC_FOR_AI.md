@@ -162,8 +162,9 @@ fn fetch_price(net: Net, sku: Str) -> Result<Int, Err> effects [net @limit=10]
 `Response`（`.body: Str`、`.status: Int`、`.headers: Str` 原始响应头块）、
 `ProcResult`（`.exit_code: Int`、`.stdout: Str`、`.stderr: Str`）。
 
-**无隐式转换。** 正例 `"price=" + price.str`；反例 `"price=" + price`（E_SEMA_002）。
-`.str` 可用于 Int/Float/Bool。`.len` 可用于 Str/Bytes/List/Map，返回 Int（Json 用 `json.len`）。
+**无隐式转换。** 正例 `"price=" + price.str`、`f"price={price}"`；反例 `"price=" + price`（E_SEMA_002）。
+`.str` 可用于 Int/Float/Bool/Str（Str 上是恒等）；结构体字段名为 `str`/`len` 时字段优先。
+`.len` 可用于 Str/Bytes/List/Map，返回 Int（Json 用 `json.len`）。
 
 结构体：
 
@@ -174,6 +175,11 @@ fn g() -> Point { return Point { x: 1, y: 2 } }
 ```
 
 字面量必须给全所有字段、无重复、无未知字段（E_SEMA_006/008）。字段不可赋值。结构体名必须大写开头。
+**record update**（v1.3）：`{ ..p, x: 3 }` 以已有结构体值为基、只写改动的字段，
+类型由基值决定（不写类型名）；基值只求值一次，override 按书写序求值；
+`{ ..p }` 是拷贝。未知字段 E_SEMA_006、重复 E_SEMA_008、基值非结构体
+E_SEMA_010。累加器线程化用它代替逐字段重写：
+`stats = { ..stats, warns: stats.warns + 1 }`。
 
 ## 变量与语句
 
@@ -200,8 +206,16 @@ total = total + 1  // 只有 mut 可赋值
 
 ## 表达式
 
-- 字面量：整数、浮点、`"字符串"`（转义 `\n \t \r \" \\ \0`）、`true`、`false`、`unit`、
-  列表 `[1, 2, 3]`（元素同型，E_SEMA_002）。
+- 字面量：整数、浮点、`"字符串"`（转义 `\n \t \r \" \\`；`\0` 报 E_LEX_004）、
+  `true`、`false`、`unit`、列表 `[1, 2, 3]`（元素同型，E_SEMA_002）。
+- **字符串插值**（v1.3）：`f"total={n} ok={flag} name={name}"`，`f` 与引号紧邻。
+  `{expr}` 内是完整表达式（可嵌套 f-string、结构体字面量、含 `}` 的字符串字面量），
+  只许标量 Int/Float/Bool/Str（等价 `(expr).str` 拼接；List/Map/结构体等报
+  E_SEMA_006，先显式格式化，如 `{float.format_fixed(x, 2)}`）。
+  `{{`/`}}` 是字面花括号；孤 `}`、空 `{}`、插值未闭合报 E_LEX_005。
+  插值内字符串的引号不转义：`f"{str.replace(x, "a", "b")}"` 形（同 Python 3.12）。
+  无格式规格（`{x:.2f}` 不支持）；插值内不能写 `//` 注释（单行字符串）。
+  求值序与 `+` 拼接链相同（asm 左到右；C 后端由 cc 决定，见已知差异）。
 - 运算：`+ - * / %`（% 仅 Int）、比较 `< <= > >=`（同型数字或两 Str）、
   `== !=`（同型）、`&& ||`（Bool）、一元 `-`（数字）、`!`（Bool）。
   `Str + Str` 是拼接；`Int + Float` 是错误（E_SEMA_002），先显式转换（`int.to_float`/`float.to_int`，M8）。
@@ -274,8 +288,8 @@ total = total + 1  // 只有 mut 可赋值
     `str.repeat(s, n)`→`Str`（n≤0 得 `""`，超大 panic
     `E_STR_002`）、`str.format(template, args: List<Str>)`→`Str`
     （`{}` 顺序替换、`{{`/`}}` 字面花括号；占位与参数数不匹配
-    或孤花括号 panic `E_STR_002`；无插值语法，数字先 `.str`/
-    format_fixed 再传入）。
+    或孤花括号 panic `E_STR_002`；模板复用/运行时拼模板用它，
+    固定文案优先 f-string 插值）。
     码点视图（第 5 轮）：`str.char_len(s)`→`Int`、
     `str.char_slice(s, start, end)`→`Str` 按 Unicode 码点计数/切片
     （中文「字数」、不切碎字符的截断用它；clamp 语义同 `str.slice`，
@@ -585,6 +599,7 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_LEX_002 | 字符串未闭合 |
 | E_LEX_003 | 未知转义 |
 | E_LEX_004 | Str 含 NUL（\0 转义或源码含 NUL 字节） |
+| E_LEX_005 | f-string 插值非法（孤 `}` / 空 `{}` / 插值未闭合；v1.3） |
 | E_PARSE_001 | 期望某 token |
 | E_PARSE_002 | 块未闭合 |
 | E_PARSE_003 | program 块内容非法 |

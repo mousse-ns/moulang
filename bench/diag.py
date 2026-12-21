@@ -153,20 +153,16 @@ MODS = {
         "mou": [
             ("struct Stats { total: Int, errors: Int, counts: Map<Str, Int> }",
              "struct Stats { total: Int, errors: Int, warn: Int, counts: Map<Str, Int> }"),
-            ("  mut errors = stats.errors\n",
-             "  mut errors = stats.errors\n  mut warn = stats.warn\n"),
             ('      if str.contains(line, "level=ERROR") {',
              '      if str.contains(line, "level=WARN") {\n'
-             '        warn = warn + 1\n'
+             '        s = { ..s, warn: s.warn + 1 }\n'
              '      }\n'
              '      if str.contains(line, "level=ERROR") {'),
-            ("return Stats { total: total, errors: errors, counts: counts }",
-             "return Stats { total: total, errors: errors, warn: warn, counts: counts }"),
             ("mut stats = Stats { total: 0, errors: 0, counts: empty }",
              "mut stats = Stats { total: 0, errors: 0, warn: 0, counts: empty }"),
-            ('report = report + "error_lines: " + stats.errors.str + "\\n"',
-             'report = report + "error_lines: " + stats.errors.str + "\\n"\n'
-             '  report = report + "warn_lines: " + stats.warn.str + "\\n"'),
+            ('    f"total_lines: {stats.total}\\nerror_lines: {stats.errors}\\n" +',
+             '    f"total_lines: {stats.total}\\nerror_lines: {stats.errors}\\n" +\n'
+             '    f"warn_lines: {stats.warn}\\n" +'),
         ],
         "py": [
             ("    errors = 0\n", "    errors = 0\n    warn = 0\n"),

@@ -566,3 +566,14 @@ selfhost/main.mou）：1.14–1.21s / 272MiB，此前
 1.79s / 432MiB（PR 自述同机口径）；仍高于 256MiB 目标，
 差距收窄。验收：make test 382 PASS、make selfhost
 551 PASS A/B 逐字节一致、CI 绿。
+
+## v1.3.0：logstats 改 record update + 插值（2026-12-21）
+
+bench/tasks/logstats/task.mou 改为 record update 线程化
+（`s = { ..s, total: s.total + 1 }`）+ f-string 报告，
+diag.py 的 warn 改需求补丁同步。`sh bench/run_bench.sh
+--quick`：三任务 stdout/report 等价断言全过；mod diff
+logstats mou +6/-2（此前 +10/-3）对 py +4/-0，2.75×→
+2.0×。logstats 40k 行 asm 中位 38.5ms、C 后端 24.2ms、
+Python 59.5ms（--quick 3 轮，同机；与历史轮次数据量级
+一致，record update 盒拷贝未见可测回归）。

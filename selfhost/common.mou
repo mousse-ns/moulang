@@ -30,7 +30,7 @@ struct Ctx { nodes: List<Node>, types: List<Ty>, fns: List<FnI>,
 // 7 field 8 type 9 let 10 return 11 require 12 ensure 13 if 14 while
 // 15 assign 16 expr_stmt 17 int 18 float 19 str 20 bool 21 ident
 // 22 binary 23 unary 24 call 25 member 26 index 27 try 28 list
-// 29 struct_lit 30 import 31 break 32 continue
+// 29 struct_lit 30 import 31 break 32 continue 33 record_update
 fn cm_kind_name(k: Int) -> Str {
   if k < 16 {
     if k < 8 {
@@ -72,6 +72,7 @@ fn cm_kind_name(k: Int) -> Str {
       if k == 30 { return "import" }
       if k == 31 { return "break" }
       if k == 32 { return "continue" }
+      if k == 33 { return "record_update" }
     }
   }
   return ""

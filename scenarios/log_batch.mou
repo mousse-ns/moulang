@@ -11,9 +11,9 @@ program log_batch_scenario {
 }
 
 fn counter_section(title: Str, m: Map<Str, Int>) -> Str {
-  mut out = "## " + title + "\n\n"
+  mut out = f"## {title}\n\n"
   for k in map.keys_by_value(m) {
-    out = out + "- " + k + ": " + option.or(m.get(k), 0).str + "\n"
+    out = out + f"- {k}: {option.or(m.get(k), 0)}\n"
   }
   return out + "\n"
 }
@@ -61,11 +61,10 @@ fn main(caps: Caps) -> Result<Unit, Err>
   let parsed = total - malformed
   let rate = int.to_float(option.or(levels.get("ERROR"), 0)) /
     int.to_float(parsed) * 100.0
-  mut report = str.format(
-    "# Log batch report\n\nfiles: {}\nlines: {}\nmalformed: {}\n" +
-    "continuation: {}\nerror_rate: {}%\n\n",
-    [files.str, total.str, malformed.str, continuation.str,
-     float.format_fixed(rate, 1)])
+  mut report = f"# Log batch report\n\nfiles: {files}\n" +
+    f"lines: {total}\nmalformed: {malformed}\n" +
+    f"continuation: {continuation}\n" +
+    f"error_rate: {float.format_fixed(rate, 1)}%\n\n"
   report = report + counter_section("By level", levels)
   report = report + counter_section("By service", services)
   report = report + counter_section("By hour", hours)

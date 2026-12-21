@@ -760,6 +760,23 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     }
     return cg_emit(cur, "}")
   }
+  if n.kind == 33 {
+    let tr = cg_tmp(cs)
+    let tid = tr.id.str
+    let name = ctx.types[ctx.ty_of[node]].name
+    mut cur = cg_emit(tr.cs, "({ Mou_" + name + " _ru" + tid + " = ")
+    cur = cg_expr(ctx, cur, n.kids[0])
+    cur = cg_emit(cur, ";")
+    mut i = 1
+    while i < n.kids.len {
+      let f = ctx.nodes[n.kids[i]]
+      cur = cg_emit(cur, " _ru" + tid + ".mou_f_" + f.text + " = ")
+      cur = cg_expr(ctx, cur, f.kids[0])
+      cur = cg_emit(cur, ";")
+      i = i + 1
+    }
+    return cg_emit(cur, " _ru" + tid + "; })")
+  }
   if n.kind == 25 {
     let base = n.kids[0]
     let bt = ctx.ty_of[base]
@@ -776,7 +793,13 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       cur = cg_expr(ctx, cur, base)
       return cg_emit(cur, ").len")
     }
-    if n.text == "str" {
+    if n.text == "str" && (bkind == 1 || bkind == 2 || bkind == 3 ||
+       bkind == 4) {
+      if bkind == 4 {
+        mut cur = cg_emit(cs, "(")
+        cur = cg_expr(ctx, cur, base)
+        return cg_emit(cur, ")")
+      }
       mut fnname = "mou_int_str("
       if bkind == 2 { fnname = "mou_float_str(" }
       if bkind == 3 { fnname = "mou_bool_str(" }

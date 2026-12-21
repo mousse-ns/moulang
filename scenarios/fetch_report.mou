@@ -41,17 +41,16 @@ fn main(caps: Caps) -> Result<Unit, Err>
     keys = list.push(keys, 0 - float.to_int(r.cur * 100.0))
   }
   rows = list.sort_by(rows, keys)
-  mut report = "# Table report\n\nrows: " + rows.len.str + "\n\n" +
+  mut report = f"# Table report\n\nrows: {rows.len}\n\n" +
     "| Item | Current | Previous | Change |\n|---|---|---|---|\n"
   mut alerts = ""
   for r in rows {
     let pct = (r.cur - r.prev) / r.prev * 100.0
     let pct_text = float.format_signed(pct, 1) + "%"
-    report = report + str.format("| {} | {} | {} | {} |\n",
-      [r.name, float.format_fixed(r.cur, 2),
-       float.format_fixed(r.prev, 2), pct_text])
+    report = report + f"| {r.name} | {float.format_fixed(r.cur, 2)}" +
+      f" | {float.format_fixed(r.prev, 2)} | {pct_text} |\n"
     if float.abs(pct) >= 10.0 {
-      alerts = alerts + "- " + r.name + ": " + pct_text + "\n"
+      alerts = alerts + f"- {r.name}: {pct_text}\n"
     }
   }
   if alerts.len == 0 { alerts = "- none\n" }

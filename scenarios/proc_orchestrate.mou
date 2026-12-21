@@ -31,7 +31,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     let wc = caps.wc.run_with(["-l"], body, [], "")?
     if wc.exit_code != 0 {
       return err(err.make("E_SCENARIO",
-        "wc failed for " + name + ": " + wc.stderr))
+        f"wc failed for {name}: {wc.stderr}"))
     }
     let lines = str.to_int(first_field(wc.stdout))?
     let grep = caps.grep.run_with(["-c", "TODO"], body, [], "")?
@@ -43,7 +43,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     let sha = caps.sha.run_with([], body, [], "")?
     if sha.exit_code != 0 {
       return err(err.make("E_SCENARIO",
-        "sha256sum failed for " + name + ": " + sha.stderr))
+        f"sha256sum failed for {name}: {sha.stderr}"))
     }
     let digest = str.slice(first_field(sha.stdout), 0, 12)
     report = report + str.format(

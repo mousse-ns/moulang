@@ -638,3 +638,13 @@ watch_diff 历史 append 断言均过。第 6–8 轮新能力
 与 BENCH.md 第 6 轮节，不进 fixture 对照矩阵。
 仍输项与愿意/不愿意替代结论见 DESIGN.md
 「v1.2.0 收尾评估」。
+
+## v1.3.0 复测（2026-12-21）
+
+字符串插值落地后 9 场景报告拼装改 f-string（同输入
+同输出对 Python 不变，run_scenarios 全过）：621→614 行，
+2.07×→2.05×。行数收益小是因为报告段此前已用
+str.format；插值的主要收益是可读性与少一层参数表。
+record update 的证据在 bench logstats（改需求 diff
+2.75×→2.0×，见 DESIGN.md v1.3.0 节）与
+tests/m17_interp_update.mou。

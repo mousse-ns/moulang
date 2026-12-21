@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.2.1
+VERSION ?= 1.3.0
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 
@@ -42,7 +42,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
 	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         tests/m15_net_session.mou tests/m15_net_bytes.mou \
-         tests/m16_stdlib.mou tests/m16_walk.mou \
+         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -62,6 +62,14 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	check_err tests/err_for_nonlist.mou E_SEMA_002; \
 	check_err tests/err_type.mou E_SEMA_002; \
 	check_err tests/err_concat.mou E_SEMA_002; \
+	check_err tests/err_interp_list.mou E_SEMA_006; \
+	check_err tests/err_interp_lone.mou E_LEX_005; \
+	check_err tests/err_interp_empty.mou E_LEX_005; \
+	check_err tests/err_interp_unterm.mou E_LEX_005; \
+	check_err tests/err_update_nonstruct.mou E_SEMA_010; \
+	check_err tests/err_update_field.mou E_SEMA_006; \
+	check_err tests/err_update_dup.mou E_SEMA_008; \
+	check_err tests/err_update_type.mou E_SEMA_002; \
 	check_err tests/err_effect.mou E_SEMA_004; \
 	check_err tests/err_immutable.mou E_SEMA_007; \
 	check_err tests/err_arity.mou E_SEMA_003; \
@@ -193,6 +201,12 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	   grep -q 'm13 failures=\[\]' "$$TMP/out"; then \
 	  echo "PASS m13 stdlib round5 (both backends)"; \
 	else echo "FAIL m13 stdlib"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m17_interp_update.mou -o build/m17_interp_update 2>"$$TMP/err" && \
+	   [ "$$(./build/m17_interp_update)" = "$$(printf 'base\no1\no2\nm17 failures=[]')" ] && \
+	   ./mouc build --backend=asm tests/m17_interp_update.mou -o build/m17_interp_update_asm 2>"$$TMP/err" && \
+	   [ "$$(./build/m17_interp_update_asm)" = "$$(printf 'base\no1\no2\nm17 failures=[]')" ]; then \
+	  echo "PASS m17 interpolation/record-update (both backends, eval-once)"; \
+	else echo "FAIL m17 interpolation/record-update"; cat "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \

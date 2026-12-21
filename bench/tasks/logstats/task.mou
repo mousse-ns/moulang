@@ -1,4 +1,5 @@
-// Bench task B: batch log analysis (M8 version; M7 data in BENCH.md).
+// Bench task B: batch log analysis (v1.3: record update +
+// interpolation; M7/M8 data in BENCH.md).
 // Same input/output as task.py: list bench/work/logstats/input via
 // io.list_dir, split lines, rank error codes with list.sort_by.
 // Run: task_mou [n_files] [top_n]  (defaults 20 5) from repo root.
@@ -16,28 +17,25 @@ program logstats_bench {
 struct Stats { total: Int, errors: Int, counts: Map<Str, Int> }
 
 fn count_body(body: Str, stats: Stats) -> Stats {
-  mut total = stats.total
-  mut errors = stats.errors
-  mut counts = stats.counts
+  mut s = stats
   let lines = str.split(body, "\n")
   mut i = 0
   while i < lines.len {
     let line = lines[i]
     if line.len > 0 {
-      total = total + 1
+      s = { ..s, total: s.total + 1 }
       if str.contains(line, "level=ERROR") {
-        errors = errors + 1
+        s = { ..s, errors: s.errors + 1 }
         let fields = str.split(line, "code=")
         if fields.len > 1 {
           let code = str.split(fields[1], " ")[0]
-          counts = map.put(counts, code,
-                           option.or(counts.get(code), 0) + 1)
+          s = { ..s, counts: map.bump(s.counts, code, 1) }
         }
       }
     }
     i = i + 1
   }
-  return Stats { total: total, errors: errors, counts: counts }
+  return s
 }
 
 fn main(caps: Caps) -> Result<Unit, Err>
@@ -70,12 +68,9 @@ fn main(caps: Caps) -> Result<Unit, Err>
     i = i + 1
   }
   let counts = stats.counts
-  mut report = "# Log summary\n\n"
-  report = report + "files: " + n_files.str + "\n"
-  report = report + "total_lines: " + stats.total.str + "\n"
-  report = report + "error_lines: " + stats.errors.str + "\n"
-  report = report + "distinct_codes: " + counts.len.str + "\n\n"
-  report = report + "## Top " + top_n.str + " error codes\n\n"
+  mut report = f"# Log summary\n\nfiles: {n_files}\n" +
+    f"total_lines: {stats.total}\nerror_lines: {stats.errors}\n" +
+    f"distinct_codes: {counts.len}\n\n## Top {top_n} error codes\n\n"
   // keys asc + stable sort_by(negated counts): count desc, code asc
   let keys = map.keys(counts)
   mut neg: List<Int> = []
@@ -88,8 +83,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   mut rank = 0
   while rank < top_n && rank < ranked.len {
     let code = ranked[rank]
-    report = report + "- " + code + ": " +
-      option.or(counts.get(code), 0).str + "\n"
+    report = report + f"- {code}: {option.or(counts.get(code), 0)}\n"
     rank = rank + 1
   }
   caps.out_dir.write("summary.md", report)?

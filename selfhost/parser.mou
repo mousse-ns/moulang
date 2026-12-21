@@ -35,6 +35,7 @@ fn ps_tok_name(kind: Int) -> Str {
   if kind == 29 { return "']'" }
   if kind == 30 { return "','" }
   if kind == 31 { return "':'" }
+  if kind == 33 { return "'.'" }
   if kind == 35 { return "'->'" }
   if kind == 37 { return "'='" }
   if kind == 42 { return "'>'" }
@@ -597,6 +598,46 @@ fn ps_primary(caps: Caps, toks: List<Tok>, ps: PS) -> PR
                        "close the list literal with ']'")
     cur = er.ps
     return ps_node(cur, 28, "", 0, t, kids)
+  }
+  if t.kind == 24 {
+    // record update { ..base, field: value, ... }: type comes from
+    // the base value; base is evaluated once (codegen temp)
+    mut cur = ps_advance(ps)
+    let fix = "write '..' before the base value: { ..s, field: v }"
+    let d1 = ps_expect(caps, toks, cur, 33, fix)
+    cur = d1.ps
+    let d2 = ps_expect(caps, toks, cur, 33, fix)
+    cur = d2.ps
+    let r = ps_expr(caps, toks, cur)
+    cur = r.ps
+    mut kids = [r.node]
+    mut more = true
+    while more {
+      let m = ps_match(toks, cur, 30)
+      cur = m.ps
+      if m.hit == 0 {
+        more = false
+      } else {
+        if ps_check(toks, cur, 25) {
+          more = false
+        } else {
+          let fe = ps_expect(caps, toks, cur, 1, "write a field name")
+          cur = fe.ps
+          let fe2 = ps_expect(caps, toks, cur, 31,
+                              "separate field name and value with ':'")
+          cur = fe2.ps
+          let vr = ps_expr(caps, toks, cur)
+          cur = vr.ps
+          let fr = ps_node(cur, 7, fe.tok.text, 1, fe.tok, [vr.node])
+          cur = fr.ps
+          kids = list.push(kids, fr.node)
+        }
+      }
+    }
+    let er = ps_expect(caps, toks, cur, 25,
+                       "close the record update with '}'")
+    cur = er.ps
+    return ps_node(cur, 33, "", 0, t, kids)
   }
   if t.kind == 1 || t.kind == 7 || t.kind == 6 {
     mut cur = ps_advance(ps)

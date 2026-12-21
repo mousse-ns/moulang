@@ -17,8 +17,8 @@ fn rstrip_dot(s: Str) -> Str {
 }
 
 fn section(title: Str, items: List<Str>) -> Str {
-  mut out = str.format("## {} ({})\n\n", [title, items.len.str])
-  for item in items { out = out + "- " + item + "\n" }
+  mut out = f"## {title} ({items.len})\n\n"
+  for item in items { out = out + f"- {item}\n" }
   return out + "\n"
 }
 
@@ -45,7 +45,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   }
   mut todos: List<Str> = []
   for t in re.find_captures(body, "TODO:[ \t]*\\[(P\\d)\\][ \t]*(.*)")? {
-    todos = list.push(todos, t[1] + " " + t[2])
+    todos = list.push(todos, f"{t[1]} {t[2]}")
   }
   mut report = "# Text extract\n\n"
   report = report + section("Emails", list.sort(list.unique(emails)))
