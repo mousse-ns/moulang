@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.3.0
+VERSION ?= 1.4.0
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 
@@ -42,7 +42,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
 	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         tests/m15_net_session.mou tests/m15_net_bytes.mou \
-         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou \
+         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -207,6 +207,16 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	   [ "$$(./build/m17_interp_update_asm)" = "$$(printf 'base\no1\no2\nm17 failures=[]')" ]; then \
 	  echo "PASS m17 interpolation/record-update (both backends, eval-once)"; \
 	else echo "FAIL m17 interpolation/record-update"; cat "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m18_gc_churn.mou -o build/m18_gc_churn 2>"$$TMP/err" && \
+	   ./build/m18_gc_churn > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm18 failures=\[\]' "$$TMP/out" && \
+	   MOU_GC_THRESHOLD_KB=64 ./build/m18_gc_churn > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm18 failures=\[\]' "$$TMP/out" && \
+	   ./mouc build --backend=asm tests/m18_gc_churn.mou -o build/m18_gc_churn_asm 2>"$$TMP/err" && \
+	   MOU_GC_THRESHOLD_KB=64 ./build/m18_gc_churn_asm > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm18 failures=\[\]' "$$TMP/out"; then \
+	  echo "PASS m18 gc churn (both backends, forced collection)"; \
+	else echo "FAIL m18 gc churn"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \

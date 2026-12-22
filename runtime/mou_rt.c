@@ -314,90 +314,151 @@ void mou_deferred_run(int mark, MouVal result) {
   free(entries);
 }
 
-/* M8 block arena: bump-allocate from 4MiB blocks instead of a
-   calloc per allocation (2.7M callocs when the compiler compiles
-   itself). Allocations are 16-byte aligned and zero-filled, as
-   calloc guaranteed. Values are never freed (arena semantics:
-   older headers may still reference any allocation), except
-   internal scratch buffers no value can reference (sort temp,
-   growing read/proc buffers), which go through mou_scratch_free
-   into a size-classed free list for reuse. mem budget counts
-   arena-resident bytes: a fresh bump counts its request, reusing
-   a scratch block counts nothing (the block was counted when it
-   was first bumped and reuse does not grow resident memory).
-   Round 6 (streaming): before this, scratch reuse counted every
-   request, so per-line regex work buffers alone could exhaust
-   mem_mb on a long batch even though RSS stayed flat -- the
-   budget now bounds resident arena size, which is what mem_mb
-   is declared against. Value allocations are never freed, so
-   they still count cumulatively. */
+/* M8 block arena + v1.4 conservative mark-sweep GC.
+   Bump-allocate from 4MiB blocks instead of a calloc per allocation
+   (2.7M callocs when the compiler compiles itself). Allocations are
+   16-byte aligned and zero-filled, as calloc guaranteed. Every
+   allocation carries a 16-byte header: capacity, then GC state
+   (0 = unmarked, 1 = marked, 2 = on a free list).
+   Until v1.3 values were never freed, so a long batch that churned
+   per-line captures grew resident memory without bound (1M lines of
+   re.captures: 308MiB RSS) and mem_mb, which counts arena-resident
+   bytes, eventually panicked on work whose live set was tiny.
+   v1.4 collects: when resident bytes cross a threshold (or a bump
+   would exceed mem_mb), mark from the stack, registers (setjmp),
+   writable globals and the malloc'd deferred/limit registries,
+   scanning live payloads word by word; unmarked allocations go to
+   size-classed free lists for reuse and wholly-dead blocks return
+   to the OS. Conservative scanning is sound here because values are
+   immutable, pointers are never hidden (no xor/offset encoding;
+   interior pointers from str.slice views mark their allocation),
+   there are no threads, and every long-lived registry is either a
+   global or scanned explicitly. False positives only retain.
+   mem_mb keeps its round-6 meaning -- arena-resident bytes -- so a
+   churn loop now passes a small budget when its live set is small;
+   reuse of a freed block counts nothing, releasing a dead block
+   subtracts what its bumps counted. Internal scratch buffers keep
+   their explicit free path (mou_scratch_free) into the same lists.
+   MOU_GC=off disables collection (operator escape hatch, for A/B
+   measurement); MOU_GC_THRESHOLD_KB pins a small threshold so tests
+   can force frequent collection. Under AddressSanitizer collection
+   is off: scanning stack redzones would trip the sanitizer. */
 #define MOU_ARENA_BLOCK (4u * 1024u * 1024u)
+#define MOU_GC_CLASSES 160 /* 4 classes per octave from 16 bytes */
 static char *arena_cur, *arena_end;
-static void *scratch_free_list[24]; /* by log2 size class */
-static int scratch_class(size_t n) {
-  int c = 0;
-  size_t m = 16;
-  while (m < n && c < 23) { m <<= 1; c++; }
-  return c;
+static void *gc_free_list[MOU_GC_CLASSES];
+typedef struct GcBlock {
+  char *base;
+  size_t size;    /* block bytes from malloc */
+  size_t used;    /* bump high-water (current block: arena_cur-base) */
+  int64_t counted; /* mem_bytes_used charged by bumps in this block */
+  struct GcBlock *next;
+} GcBlock;
+static GcBlock *gc_blocks, *gc_cur_block;
+static int gc_in_progress;
+static int64_t gc_threshold = 8 * 1024 * 1024;
+static int gc_env_checked, gc_disabled, gc_threshold_pinned, gc_stats;
+static int64_t gc_collections;
+/* size class of a capacity/request: ranges [16,20) [20,24) ... four
+   per octave, so a block from the next class up always fits */
+static int gc_class(size_t n) {
+  if (n <= 16) return 0;
+  int e = 63 - __builtin_clzll((unsigned long long)n); /* floor log2 */
+  size_t step = (size_t)1 << (e - 2);
+  int c = (e - 4) * 4 + (int)((n - ((size_t)1 << e)) / step);
+  return c < MOU_GC_CLASSES ? c : MOU_GC_CLASSES - 1;
 }
-static void *arena_bump(size_t n) {
+static void gc_free_push(void *p) {
+  size_t cap = *(size_t *)((char *)p - 16);
+  *(size_t *)((char *)p - 8) = 2;
+  int c = gc_class(cap);
+  *(void **)p = gc_free_list[c];
+  gc_free_list[c] = p;
+}
+static void *gc_free_pop(size_t want) {
+  int c = gc_class(want);
+  void **link = &gc_free_list[c];
+  int scanned = 0;
+  while (*link && scanned++ < 64) {
+    size_t cap = *(size_t *)((char *)*link - 16);
+    if (cap >= want) {
+      void *p = *link;
+      *link = *(void **)p;
+      *(size_t *)((char *)p - 8) = 0;
+      return p;
+    }
+    link = (void **)*link;
+  }
+  for (int up = c + 1; up < MOU_GC_CLASSES && up <= c + 8; up++) {
+    if (gc_free_list[up]) {
+      void *p = gc_free_list[up];
+      gc_free_list[up] = *(void **)p;
+      *(size_t *)((char *)p - 8) = 0;
+      return p;
+    }
+  }
+  return NULL;
+}
+static char *arena_bump(size_t n) {
   size_t want = (n + 15) & ~(size_t)15;
   if (want > (size_t)(arena_end - arena_cur)) {
     size_t block = want > MOU_ARENA_BLOCK ? want : MOU_ARENA_BLOCK;
     char *b = malloc(block);
     if (!b) return NULL;
+    GcBlock *gb = malloc(sizeof(GcBlock));
+    if (!gb) { free(b); return NULL; }
+    if (gc_cur_block) gc_cur_block->used = (size_t)(arena_cur - gc_cur_block->base);
+    *gb = (GcBlock){b, block, 0, 0, gc_blocks};
+    gc_blocks = gb;
+    gc_cur_block = gb;
     arena_cur = b;
     arena_end = b + block;
   }
-  void *p = arena_cur;
+  char *p = arena_cur;
   arena_cur += want;
   return p;
 }
+static void mou_gc_collect(void); /* below, after the allocator */
 static void *mou_alloc_uninit(size_t n) {
-  /* every allocation carries its capacity in the 16 bytes before
-     the returned pointer, so a scratch block is only reused when
-     it actually fits (size classes alone would let a 520-byte
-     block serve a 1000-byte request and corrupt the next arena
-     allocation) */
   size_t want = n ? n : 1;
-  void *p = NULL;
-  if (want <= (size_t)1 << 20) {
-    int c = scratch_class(want);
-    void **link = &scratch_free_list[c];
-    while (*link) {
-      size_t cap = *(size_t *)((char *)*link - 16);
-      if (cap >= want) {
-        p = *link;
-        *link = *(void **)p;
-        break;
-      }
-      link = (void **)*link;
-    }
-  }
-  if (p) { /* scratch reuse: resident bytes already counted */
-    return p;
+  void *p = gc_free_pop(want);
+  if (p) return p; /* reuse: resident bytes already counted */
+  if (!gc_in_progress && mou_budget.mem_bytes_used >= gc_threshold) {
+    mou_gc_collect();
+    p = gc_free_pop(want);
+    if (p) return p;
   }
   if (mou_budget.mem_mb_limit >= 0) {
     int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
       ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
     if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
-      char msg[256], exp[64];
-      snprintf(msg, sizeof msg,
-               "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
-               "requested %zu bytes",
-               (long long)mou_budget.mem_mb_limit,
-               (long long)mou_budget.mem_bytes_used, n);
-      snprintf(exp, sizeof exp, "mem_mb <= %lld",
-               (long long)mou_budget.mem_mb_limit);
-      mou_panic_expected("E_BUDGET", msg, exp);
+      /* last chance: collect, then retry reuse before panicking */
+      if (!gc_in_progress) {
+        mou_gc_collect();
+        p = gc_free_pop(want);
+        if (p) return p;
+      }
+      if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
+        char msg[256], exp[64];
+        snprintf(msg, sizeof msg,
+                 "mem budget exceeded: mem_mb limit %lld, used %lld bytes, "
+                 "requested %zu bytes",
+                 (long long)mou_budget.mem_mb_limit,
+                 (long long)mou_budget.mem_bytes_used, n);
+        snprintf(exp, sizeof exp, "mem_mb <= %lld",
+                 (long long)mou_budget.mem_mb_limit);
+        mou_panic_expected("E_BUDGET", msg, exp);
+      }
     }
   }
   size_t actual_cap = (want + 15) & ~(size_t)15;
   char *base = arena_bump(actual_cap + 16);
   if (!base) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   *(size_t *)base = actual_cap;
+  *(size_t *)(base + 8) = 0;
   p = base + 16;
   mou_budget.mem_bytes_used += (int64_t)n;
+  if (gc_cur_block) gc_cur_block->counted += (int64_t)n;
   return p;
 }
 void *mou_alloc(size_t n) {
@@ -412,11 +473,7 @@ void *mou_alloc(size_t n) {
 static void mou_scratch_free(void *p, size_t n) {
   (void)n;
   if (!p) return;
-  size_t cap = *(size_t *)((char *)p - 16);
-  if (cap > (size_t)1 << 20) return;
-  int c = scratch_class(cap);
-  *(void **)p = scratch_free_list[c];
-  scratch_free_list[c] = p;
+  gc_free_push(p);
 }
 void *mou_dup(const void *p, size_t n) {
   void *q = mou_alloc_uninit(n);
@@ -434,6 +491,210 @@ static void *mou_scratch_grow(void *old, size_t *cap, size_t need) {
   if (old) mou_scratch_free(old, *cap);
   *cap = ncap;
   return nb;
+}
+
+/* ---------- conservative mark-sweep collector ---------- */
+#include <setjmp.h>
+#include <pthread.h>
+extern char __data_start, _end; /* writable globals + bss (GNU ld) */
+typedef struct { char *start; size_t cap; } GcAlloc;
+static GcAlloc *gc_index;      /* every allocation, sorted by start */
+static size_t gc_index_len;
+static uintptr_t *gc_start_hash; /* open-address set of alloc starts */
+static size_t gc_hash_mask;
+static uintptr_t gc_heap_lo, gc_heap_hi;
+static char **gc_worklist;
+static size_t gc_work_len, gc_work_cap;
+static int64_t gc_live_bytes;
+static void gc_mark_alloc(char *start, size_t cap) {
+  size_t *state = (size_t *)(start + 8);
+  if (*state != 0) return; /* marked, or free (stale pointer) */
+  *state = 1;
+  gc_live_bytes += (int64_t)(cap + 16);
+  if (gc_work_len == gc_work_cap) {
+    gc_work_cap = gc_work_cap ? gc_work_cap * 2 : 4096;
+    gc_worklist = realloc(gc_worklist, gc_work_cap * sizeof(char *));
+    if (!gc_worklist) return; /* OOM: leak this cycle, never corrupt */
+  }
+  gc_worklist[gc_work_len++] = start;
+}
+static void gc_mark_candidate(uintptr_t cand) {
+  if (cand < gc_heap_lo || cand >= gc_heap_hi) return;
+  /* fast path: most pointers are exact payload starts (header+16) */
+  uintptr_t want = cand - 16;
+  size_t h = (size_t)((want >> 4) * 0x9E3779B97F4A7C15ULL >> 32) & gc_hash_mask;
+  while (gc_start_hash[h]) {
+    if (gc_start_hash[h] == want) {
+      gc_mark_alloc((char *)want, *(size_t *)want);
+      return;
+    }
+    h = (h + 1) & gc_hash_mask;
+  }
+  /* interior pointer (str.slice view): binary search the index */
+  size_t lo = 0, hi = gc_index_len;
+  while (lo < hi) { /* largest start <= cand */
+    size_t mid = lo + (hi - lo) / 2;
+    if ((uintptr_t)gc_index[mid].start <= cand) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == 0) return;
+  GcAlloc *a = &gc_index[lo - 1];
+  if (cand >= (uintptr_t)a->start + 16 + a->cap) return;
+  gc_mark_alloc(a->start, a->cap);
+}
+static void gc_scan_range(const char *begin, const char *end) {
+  uintptr_t p = ((uintptr_t)begin + 7) & ~(uintptr_t)7;
+  for (; p + 8 <= (uintptr_t)end; p += 8)
+    gc_mark_candidate(*(uintptr_t *)p);
+}
+static int gc_block_cmp(const void *a, const void *b) {
+  const GcBlock *ba = *(GcBlock *const *)a, *bb = *(GcBlock *const *)b;
+  return ba->base < bb->base ? -1 : ba->base > bb->base;
+}
+static void mou_gc_collect(void) {
+  if (gc_in_progress) return;
+#if defined(__SANITIZE_ADDRESS__)
+  return;
+#endif
+  if (!gc_env_checked) {
+    gc_env_checked = 1;
+    if (getenv("MOU_GC_STATS")) gc_stats = 1;
+    const char *off = getenv("MOU_GC");
+    if (off && !strcmp(off, "off")) gc_disabled = 1;
+    const char *th = getenv("MOU_GC_THRESHOLD_KB");
+    if (th) {
+      long kb = strtol(th, NULL, 10);
+      if (kb > 0) { gc_threshold = kb * 1024; gc_threshold_pinned = 1; }
+    }
+  }
+  if (gc_disabled || !gc_blocks) return;
+  gc_in_progress = 1;
+  if (gc_cur_block) gc_cur_block->used = (size_t)(arena_cur - gc_cur_block->base);
+  /* index every allocation, blocks in address order */
+  size_t nblocks = 0;
+  for (GcBlock *b = gc_blocks; b; b = b->next) nblocks++;
+  GcBlock **sorted = malloc(nblocks * sizeof(GcBlock *));
+  size_t index_cap = 1 << 16;
+  gc_index = malloc(index_cap * sizeof(GcAlloc));
+  if (!sorted || !gc_index) { free(sorted); free(gc_index); gc_index = NULL;
+                              gc_in_progress = 0; return; }
+  size_t bi = 0;
+  for (GcBlock *b = gc_blocks; b; b = b->next) sorted[bi++] = b;
+  qsort(sorted, nblocks, sizeof(GcBlock *), gc_block_cmp);
+  gc_index_len = 0;
+  gc_heap_lo = (uintptr_t)sorted[0]->base;
+  gc_heap_hi = 0;
+  size_t *block_first = malloc(nblocks * sizeof(size_t));
+  if (!block_first) { free(sorted); free(gc_index); gc_index = NULL;
+                      gc_in_progress = 0; return; }
+  for (size_t i = 0; i < nblocks; i++) {
+    GcBlock *b = sorted[i];
+    block_first[i] = gc_index_len;
+    if ((uintptr_t)(b->base + b->used) > gc_heap_hi)
+      gc_heap_hi = (uintptr_t)(b->base + b->used);
+    for (size_t off = 0; off + 16 <= b->used;) {
+      size_t cap = *(size_t *)(b->base + off);
+      if (gc_index_len == index_cap) {
+        index_cap *= 2;
+        GcAlloc *ni = realloc(gc_index, index_cap * sizeof(GcAlloc));
+        if (!ni) { free(sorted); free(block_first); free(gc_index);
+                   gc_index = NULL; gc_index_len = 0;
+                   gc_in_progress = 0; return; }
+        gc_index = ni;
+      }
+      gc_index[gc_index_len++] = (GcAlloc){b->base + off, cap};
+      off += 16 + cap;
+    }
+  }
+  size_t hash_cap = 1024;
+  while (hash_cap < gc_index_len * 2) hash_cap *= 2;
+  gc_start_hash = calloc(hash_cap, sizeof(uintptr_t));
+  if (!gc_start_hash) { free(sorted); free(block_first); free(gc_index);
+                        gc_index = NULL; gc_index_len = 0;
+                        gc_in_progress = 0; return; }
+  gc_hash_mask = hash_cap - 1;
+  for (size_t i = 0; i < gc_index_len; i++) {
+    uintptr_t start = (uintptr_t)gc_index[i].start;
+    size_t h = (size_t)((start >> 4) * 0x9E3779B97F4A7C15ULL >> 32)
+               & gc_hash_mask;
+    while (gc_start_hash[h]) h = (h + 1) & gc_hash_mask;
+    gc_start_hash[h] = start;
+  }
+  /* roots: registers, stack, globals, malloc'd registries */
+  gc_live_bytes = 0;
+  gc_work_len = 0;
+  jmp_buf regs;
+  (void)setjmp(regs);
+  gc_scan_range((const char *)regs, (const char *)regs + sizeof regs);
+  pthread_attr_t attr;
+  void *stack_base = NULL;
+  size_t stack_size = 0;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    pthread_attr_getstack(&attr, &stack_base, &stack_size);
+    pthread_attr_destroy(&attr);
+  }
+  if (stack_base) {
+    char *rsp = (char *)__builtin_frame_address(0) - 8192;
+    if (rsp < (char *)stack_base) rsp = (char *)stack_base;
+    gc_scan_range(rsp, (char *)stack_base + stack_size);
+  }
+  gc_scan_range(&__data_start, &_end);
+  if (deferred) gc_scan_range((const char *)deferred,
+                              (const char *)(deferred + ndeferred));
+  if (limit_frames) gc_scan_range((const char *)limit_frames,
+                                  (const char *)(limit_frames + nlimit_frames));
+  /* mark: traverse live payloads */
+  while (gc_work_len) {
+    char *start = gc_worklist[--gc_work_len];
+    size_t cap = *(size_t *)start;
+    gc_scan_range(start + 16, start + 16 + cap);
+  }
+  /* sweep: rebuild free lists; release wholly-dead non-current blocks */
+  memset(gc_free_list, 0, sizeof gc_free_list);
+  gc_blocks = NULL;
+  for (size_t i = 0; i < nblocks; i++) {
+    GcBlock *b = sorted[i];
+    size_t first = block_first[i];
+    size_t last = i + 1 < nblocks ? block_first[i + 1] : gc_index_len;
+    int any_live = 0;
+    for (size_t k = first; k < last; k++)
+      if (*(size_t *)(gc_index[k].start + 8) == 1) { any_live = 1; break; }
+    if (!any_live && b != gc_cur_block) {
+      mou_budget.mem_bytes_used -= b->counted;
+      free(b->base);
+      free(b);
+      continue;
+    }
+    for (size_t k = first; k < last; k++) {
+      char *start = gc_index[k].start;
+      if (*(size_t *)(start + 8) == 1) *(size_t *)(start + 8) = 0;
+      else gc_free_push(start + 16);
+    }
+    b->next = gc_blocks;
+    gc_blocks = b;
+  }
+  free(sorted);
+  free(block_first);
+  free(gc_start_hash);
+  gc_start_hash = NULL;
+  free(gc_index);
+  gc_index = NULL;
+  gc_index_len = 0;
+  if (!gc_threshold_pinned) {
+    /* grow by half the live set (at least 8MiB) before collecting
+       again: a large live set (the compiler compiling itself) must
+       not pay a full mark for every few MiB of churn */
+    int64_t grow = gc_live_bytes / 2;
+    if (grow < 8 * 1024 * 1024) grow = 8 * 1024 * 1024;
+    gc_threshold = mou_budget.mem_bytes_used + grow;
+  }
+  gc_collections++;
+  if (gc_stats)
+    fprintf(stderr, "gc #%lld live=%lldKiB resident=%lldKiB threshold=%lldKiB\n",
+            (long long)gc_collections, (long long)(gc_live_bytes / 1024),
+            (long long)(mou_budget.mem_bytes_used / 1024),
+            (long long)(gc_threshold / 1024));
+  gc_in_progress = 0;
 }
 
 /* ---------- Str ---------- */

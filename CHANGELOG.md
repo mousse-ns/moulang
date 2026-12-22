@@ -5,6 +5,29 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.4.0 — 2026-12-22（保守式 mark-sweep GC）
+
+每日进化第二期，路线头号项内存回收。运行时新增保守式
+mark-sweep GC：根为寄存器（setjmp）+ 栈 + 可写全局 +
+malloc 注册表（deferred/limit），内部指针（str.slice 视图）
+保活整分配，精确指针走起点哈希快路径；死分配进
+size-class free list 复用（与 scratch 共用），整块死亡
+归还 OS。触发：驻留越阈值（初始 8MiB，之后按活集增长）
+或 bump 将超 mem_mb 时先回收再判。语言面零变化：无新
+语法/错误码，权限模型不动；mem_mb 口径仍为 arena 驻留，
+只是驻留随回收下降、预算改按峰值活集估（先前拟新增的
+mem_peak_mb 因此不做，理由见 DESIGN.md v1.4 节）。宿主
+逃生口 MOU_GC=off / MOU_GC_THRESHOLD_KB / MOU_GC_STATS；
+ASan 构建自动关回收。
+
+证据：30 万次 re.captures churn（累计约 190MiB 分配）
+mem_mb 32 双后端通过，RSS 197→41–55MiB，时间与关 GC
+同量级；自编译 RSS 283→221MiB（破 256MiB 目标），时间
+1.26→2.22s（+76%，活集大时回收代价，如实记为输项）。
+回归 tests/m18_gc_churn.mou 双后端 + 小阈值强压，活结构
+（map/list/struct/slice 视图）穿过回收完整。验收：make
+test 422 PASS、make selfhost 613 PASS A/B 逐字节一致。平台仍仅 Linux x86-64；1.0 兼容承诺内。
+
 ## v1.3.0 — 2026-12-21（字符串插值 + record update）
 
 每日进化第一期，扩张路线近程头号项。新增字符串插值

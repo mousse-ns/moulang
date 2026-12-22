@@ -911,3 +911,30 @@ warn 改需求 diff +10/-3（11）→+6/-2（8），对 Python
 不为 diff 让步）。验收：make test 419 PASS、make
 selfhost 607 PASS A/B 逐字节一致。下一步仍按路线：
 内存回收（mem_peak_mb 双口径）> moufmt > LSP。
+
+## v1.4.0（2026-12-22 每日进化）：保守式 mark-sweep GC
+
+路线头号项「内存回收」落地，运行时层实现，语言面零变化
+（无新语法/错误码，权限模型不动）。决议：保守式 mark-sweep
+而非引用计数/精确 GC——值不可变、指针不隐藏（无 xor/偏移
+编码）、无线程、长驻注册表要么是全局要么显式扫描
+（deferred/limit 的 malloc 数组），保守扫描在此 sound，
+假阳性只保留。根：setjmp 寄存器 + 栈（pthread 栈界）+
+可写全局（__data_start.._end，含句柄链表头、written_paths、
+interned 表）+ 上述注册表；内部指针（str.slice 视图）经
+分配索引二分查找保活整块，精确载荷指针走起点哈希快路径。
+每分配 16B 头（容量 + GC 状态）；死分配进 4 类/倍频程
+size-class free list（与 scratch 共用），整块死亡归还 OS。
+触发：驻留越阈值（初始 8MiB，之后驻留 + max(8MiB, 活集/2)）
+或 bump 将超 mem_mb 时先回收再判。mem_mb 口径不变（arena
+驻留），只是驻留现在会真的降：复用不计数、归还扣减——
+2026-12-21 拍的「mem_mb 累计不动 + 新增 mem_peak_mb」因此
+不再需要：mem_mb 本身已是峰值驻留口径，不新增字段（此为
+对先前政策的修订，理由在此明示）。宿主逃生口 MOU_GC=off /
+MOU_GC_THRESHOLD_KB / MOU_GC_STATS；ASan 构建自动关回收
+（栈 redzone 不可扫）。证据与输项（自编译时间 +76%、
+RSS 283→221MiB 破 256 目标；churn RSS 197→41–55MiB、
+mem_mb 32 通过）见 BENCH.md v1.4 节；回归
+tests/m18_gc_churn.mou 双后端 + 小阈值强压。下一步仍按
+路线：moufmt > LSP；增量/分代回收治自编译时间代价，
+排在 moufmt 之后评估。

@@ -95,8 +95,9 @@ void mou_depth_exit(void);
 void mou_limit_push(const char *fn, const char *effect, int64_t limit);
 void mou_limit_pop(int count);
 
-/* allocation (counted against mem budget; block arena, never freed
-   except internal scratch via the free list; see mou_rt.c) */
+/* allocation (counted against mem budget as arena-resident bytes;
+   block arena + conservative mark-sweep GC since v1.4, internal
+   scratch via the same free lists; see mou_rt.c) */
 void *mou_alloc(size_t n);
 void *mou_dup(const void *p, size_t n);
 

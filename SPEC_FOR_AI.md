@@ -550,21 +550,28 @@ total = total + 1  // 只有 mut 可赋值
 | 字段 | 计量 | 检查点 | 超限行为 |
 |---|---|---|---|
 | `cpu_ms` | 本进程 CPU 时间（CLOCK_PROCESS_CPUTIME_ID，不含子进程） | 函数入口、每轮 while 循环、长读循环 | 结构化 panic `E_BUDGET`，退出 3 |
-| `mem_mb` | arena 驻留字节（第 6 轮口径：scratch 复用不重复计数，程序值分配永不回收仍累计；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲峰值） | 每次 arena 增长前 | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
+| `mem_mb` | arena 驻留字节（第 6 轮口径，v1.4 起含 GC 回收：scratch/GC 复用不重复计数，整块死亡归还后扣减；含字符串拼接、容器装箱、响应/文件/proc 输出缓冲峰值） | 每次 arena 增长前（超限前先回收一次再判） | 结构化 panic `E_BUDGET`，退出 3（分配不发生） |
 | `net_bytes` | `net.get` 响应 body 字节累计（不含响应头） | 每次响应；下载中途已确定超限即杀 curl | 该次 `net.get` 返回 Err `E_BUDGET`，body 丢弃不截断 |
 
 cpu 检查摊销（M8）：检查点每 1024 次才读一次时钟（首次必查，
 `cpu_ms: 0` 仍立即失败），超限检出延迟至多 1023 个检查点；超限仍
 panic `E_BUDGET`，预算语义不变，只是精度放宽到该粒度。
-**`mem_mb` 按 arena 驻留计（第 6 轮口径变更，CHANGELOG 明示）**：
-程序值分配永不回收、仍按累计计；运行时内部 scratch 缓冲（流式
-chunk、re 工作区、句柄缓冲等）复用时不重复计数，只计峰值增长。
-写预算时：整文件读+split、逐行 `re.captures`、持久化 `map.bump`
-这类每轮产生新值的写法仍按累计量估（每轮分配×轮数）；流式
-`next_lines` + 视图 slice + `bump_in_place` 的稳态成本是 O(chunk)，
-预算可按 chunk 大小估（1M 行日志实测 mem_mb 16 通过，见 BENCH.md
-第 6 轮节）。`next_line` 每行仍有 Result/Option 装箱分配（asm 后端
-约 96B/行），长批处理优先 `next_lines`。
+**`mem_mb` 按 arena 驻留计（第 6 轮口径，v1.4 起 GC 回收，
+CHANGELOG 明示）**：运行时带保守式 mark-sweep GC（栈/寄存器/
+全局为根，内部指针如 `str.slice` 视图也保活其分配），驻留越过
+阈值（初始 8MiB，之后按活集增长）或 bump 将超 `mem_mb` 时回收：
+死分配进 size-class free list 复用（不重复计数），整块死亡归还
+OS 并扣减计数。所以预算按**峰值驻留/活集**估，不再按累计分配
+估：逐行 `re.captures` 这类每轮产生新值但不保留的写法，活集小
+即可用小预算跑长批处理（30 万次 captures、累计约 190MiB 分配，
+`mem_mb: 32` 双后端通过，见 BENCH.md v1.4 节）；真正保留下来的
+数据（整文件读+split 后全保留、持久化 `map.bump` 累积）仍按其
+实际大小估。流式 `next_lines` + 视图 slice + `bump_in_place`
+稳态仍是 O(chunk)，预算可按 chunk 大小估。`next_line` 每行仍有
+Result/Option 装箱分配（asm 后端约 96B/行），长批处理优先
+`next_lines`。宿主侧逃生口（非程序能力）：`MOU_GC=off` 关回收、
+`MOU_GC_THRESHOLD_KB` 钉阈值、`MOU_GC_STATS=1` 向 stderr 打每轮
+回收的活集/驻留；AddressSanitizer 构建下回收自动关闭。
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
@@ -849,10 +856,12 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   否则须为已存在目录（fork 前检查，E_PROC_001）；cwd 不扩大
   权威（argv 本可给任意路径）。超时仍 120 秒不可调、无并行。
 - `args.list()` 返回 argv[1..] 的 `List<Str>`；argv 只经 Args 能力可达。
-- 内存不回收（块式 arena，M8 起 4MiB 块 bump 分配；运行时内部 scratch
-  缓冲走 free list 复用，程序值仍不回收）。`mem_mb` 计 arena 驻留
-  （第 6 轮起 scratch 复用不重复计数），估算方法见「预算强制」节；
-  通用内存回收仍未做，流式+视图+原地更新是长批处理的现行答案。
+- 内存回收（v1.4）：块式 arena（4MiB 块 bump 分配）+ 保守式
+  mark-sweep GC，死分配 size-class 复用、整块死亡归还 OS；
+  运行时内部 scratch 缓冲走同一 free list。`mem_mb` 计 arena
+  驻留（复用不重复计数、归还扣减），按峰值活集估，见「预算
+  强制」节。保守扫描的假阳性只保留不误放；活集本身大的程序
+  （如编译器自编译）回收有时间代价，数据见 BENCH.md v1.4 节。
 - **asm 后端值表示（M8）**：运行时装箱模型 `MouVal` 缩为 40 字节
   （tag+union payload），复杂值占 48 字节栈槽、按指针传参；
   Int/Float/Bool 局部/参数拆箱为 8 字节槽，算术与比较、短路逻辑、
@@ -862,7 +871,7 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   （C 后端的实参求值顺序由 cc 决定、未规定；不要依赖副作用顺序）。
 - **二进制瘦身（M8）**：两后端链接均 `--gc-sections` + strip；
   任务二进制实测 27–60KB（见 BENCH.md M8 节）。
-- **mem 预算计量两后端可差**：`mem_mb` 计运行时堆分配累计；asm 后端
+- **mem 预算计量两后端可差**：`mem_mb` 计 arena 驻留（GC 后峰值）；asm 后端
   的装箱分配次数/大小与 C 后端不完全相同（如 Result/Option 构造在
   asm 后端有一次堆装箱），所以恰好卡在边界的程序超限时点可能不同。
   cpu/net_bytes/@limit 计量两后端一致。

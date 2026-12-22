@@ -577,3 +577,25 @@ logstats mou +6/-2（此前 +10/-3）对 py +4/-0，2.75×→
 2.0×。logstats 40k 行 asm 中位 38.5ms、C 后端 24.2ms、
 Python 59.5ms（--quick 3 轮，同机；与历史轮次数据量级
 一致，record update 盒拷贝未见可测回归）。
+
+## v1.4.0：保守式 GC（2026-12-22）
+
+验收场景（合成 churn：30 万次逐行 `re.captures` + 插值拼行，
+只保留计数，累计分配约 190MiB；3 轮中位，RSS 为 wait4
+ru_maxrss，同机）：
+
+| 形态 | 墙钟 | 峰值 RSS | 预算 |
+|---|---|---|---|
+| C 后端 GC 开 | 0.97s | 41–54MiB | mem_mb 32 通过 |
+| asm 后端 GC 开 | 1.09s | 41–55MiB | mem_mb 32 通过 |
+| C 后端 GC 关（MOU_GC=off） | 0.96s | 197MiB | 需 mem_mb 512；mem_mb 32 在约 11 万次时 E_BUDGET |
+
+churn 形态回收几乎免费（活集约 100KiB），RSS 降到约四分之一，
+剩余峰值是阈值内驻留 + 块粒度 + 保守扫描假阳性（ASLR 相关，
+故给区间）。自编译（asm 后端编 selfhost/main.mou，活集大）：
+GC 开 2.22s / 221MiB，GC 关 1.26s / 283MiB——RSS 首次低于
+256MiB 目标，但时间 +76%：8 次回收、每次全量 mark 活集
+（末次活集 143MiB）。这是如实记录的输项：活集占堆大头的
+程序回收买内存付时间；增量/分代回收是后续方向，未做。
+`tests/m18_gc_churn.mou`（mem_mb 16、20 万次 churn、活结构
+穿过回收验完整）双后端 + MOU_GC_THRESHOLD_KB=64 强压通过。
