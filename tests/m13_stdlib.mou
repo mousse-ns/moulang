@@ -49,7 +49,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     off = off + 45
   }
   f = check(f, !result.is_ok(
-    time.parse_offset("2023-02-29 00:00:00", fmt, 480)),
+      time.parse_offset("2023-02-29 00:00:00", fmt, 480)),
     "parse-offset-invalid-day")
   // str.char_len / char_slice: code points, byte view unchanged
   let s = "price_table_abc"

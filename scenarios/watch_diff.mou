@@ -59,7 +59,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
         report = report + str.format(
           "- changed {}: {} -> {} ({}%){}\n",
           [key, before.str, after.str,
-           float.format_signed(pct, 1), mark])
+            float.format_signed(pct, 1), mark])
       }
     }
   }

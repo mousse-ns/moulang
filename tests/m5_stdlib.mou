@@ -25,8 +25,10 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
   log = log + (str.intern("sym") == str.intern("sy" + "m")).str + "\n"
   log = log + str.to_int("385")?.str + ","
   log = log + str.to_int("-42")?.str + ","
-  log = log + (str.to_int("12x") == err(err.make("E_STR_001", "str.to_int: not a plain integer"))).str
-  log = log + (str.to_int("") == str.to_int("99999999999999999999999")).str + "\n"
+  log = log + (str.to_int("12x") == err(err.make("E_STR_001",
+    "str.to_int: not a plain integer"))).str
+  log = log + (str.to_int("") == str.to_int("99999999999999999999999")).str +
+    "\n"
   // list.push / sort (original unchanged, stable, Str too)
   mut xs: List<Int> = []
   xs = list.push(xs, 30)
@@ -54,7 +56,8 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
   m2 = map.put(m2, "beta", 22)
   log = log + (m == m2).str
   let pairs = [Pair { name: "a", value: 1 }, Pair { name: "b", value: 2 }]
-  log = log + (pairs == [Pair { name: "a", value: 1 }, Pair { name: "b", value: 2 }]).str
+  log = log + (pairs == [Pair { name: "a", value: 1 }, Pair { name: "b",
+    value: 2 }]).str
   log = log + (pairs[1].name == "b").str
   log = log + (some(pairs[0]) == some(Pair { name: "a", value: 1 })).str
   log = log + (ok(pairs) == ok(pairs)).str + "\n"

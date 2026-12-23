@@ -1,0 +1,683 @@
+// Formatter (moufmt, v1.5): `mouc fmt [--check] [-w] file...`.
+//
+// Design: token-stream reflow, not AST printing. The compiler lexer
+// desugars f-strings into concatenation and drops comments, so an
+// AST printer would lose both; instead fmt scans the raw source
+// into verbatim tokens (comments and f-strings are single atomic
+// tokens, string/number/identifier text is never rewritten) and
+// only changes whitespace between tokens. Token sequence equality
+// with the input is therefore true by construction, and the test
+// suite still verifies it (plus idempotence and AST equality) over
+// every .mou file in the repository.
+//
+// Before formatting, the file is lexed and parsed with the real
+// lexer/parser (no import resolution, no sema), so a syntactically
+// invalid file fails with the compiler's own diagnostics instead of
+// being reformatted. Semantic errors do not block formatting.
+//
+// Layout rules (style sampled from this repository, see DESIGN.md
+// v1.5 section): 2-space indent per block level, continuation lines
+// one extra level, `} else {` on one line, canonical spacing around
+// operators/commas/colons, at most one blank line, no trailing
+// whitespace, final newline, lines wrapped at 80 columns (bytes)
+// after commas inside brackets or after a top-level binary
+// operator. Author line breaks are otherwise preserved: inline
+// blocks are not exploded and wrapped lines are not rejoined.
+
+struct FT { text: Str, kind: Int, line: Int, blank: Int }
+// FT kinds: 0 ident 1 keyword 2 int 3 float 4 string/f-string
+//           5 comment 6 punctuation
+// Roles: 0 none 1 binary op 2 unary minus 3 generic < 4 generic >
+
+fn fm_is_kw(word: Str) -> Bool {
+  return word == "program" || word == "budget" || word == "caps" ||
+    word == "fn" || word == "let" || word == "mut" ||
+    word == "return" || word == "require" || word == "ensure" ||
+    word == "requires" || word == "ensures" || word == "effects" ||
+    word == "if" || word == "else" || word == "while" ||
+    word == "true" || word == "false" || word == "struct" ||
+    word == "import" || word == "for" || word == "in" ||
+    word == "break" || word == "continue"
+}
+
+fn fm_rtrim(s: Str) -> Str {
+  mut end = s.len
+  while end > 0 {
+    let c = str.byte_at(s, end - 1)
+    if c == 32 || c == 9 || c == 13 {
+      end = end - 1
+    } else {
+      return str.slice(s, 0, end)
+    }
+  }
+  return ""
+}
+
+// Raw scan. The source has already passed lx_lex/ps_file, so string
+// and f-string spans are well-formed; lx_skip_string and
+// lx_skip_fstring from lexer.mou find their ends.
+fn fm_tokenize(caps: Caps, src: Str, file: Str) -> List<FT>
+  effects [io.write, sys]
+  requires true
+{
+  mut toks: List<FT> = []
+  mut i = 0
+  mut line = 1
+  mut last_line = 0
+  let n = src.len
+  while i < n {
+    let c = str.byte_at(src, i)
+    if c == 10 {
+      line = line + 1
+      i = i + 1
+    } else {
+      if cm_is_space(c) {
+        i = i + 1
+      } else {
+        mut blank = 0
+        if last_line > 0 && line - last_line >= 2 { blank = 1 }
+        let tline = line
+        if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 47 {
+          mut j = i
+          while j < n && str.byte_at(src, j) != 10 { j = j + 1 }
+          toks = list.push(toks, FT {
+              text: fm_rtrim(str.slice(src, i, j)), kind: 5,
+              line: tline, blank: blank })
+          i = j
+        } else {
+          if c == 34 {
+            let j = lx_skip_string(src, i)
+            toks = list.push(toks, FT {
+                text: str.slice(src, i, j), kind: 4, line: tline,
+                blank: blank })
+            i = j
+          } else {
+            if cm_is_alpha(c) || c == 95 {
+              mut j = i
+              while j < n && (cm_is_alnum(str.byte_at(src, j)) ||
+                str.byte_at(src, j) == 95) {
+                j = j + 1
+              }
+              let word = str.slice(src, i, j)
+              if word == "f" && j < n && str.byte_at(src, j) == 34 {
+                let k = lx_skip_fstring(src, i)
+                toks = list.push(toks, FT {
+                    text: str.slice(src, i, k), kind: 4, line: tline,
+                    blank: blank })
+                i = k
+              } else {
+                mut kind = 0
+                if fm_is_kw(word) { kind = 1 }
+                toks = list.push(toks, FT { text: word, kind: kind,
+                  line: tline, blank: blank })
+                i = j
+              }
+            } else {
+              if cm_is_digit(c) {
+                mut j = i
+                while j < n && (cm_is_digit(str.byte_at(src, j)) ||
+                  str.byte_at(src, j) == 95) {
+                  j = j + 1
+                }
+                mut kind = 2
+                if j < n && str.byte_at(src, j) == 46 && j + 1 < n &&
+                  cm_is_digit(str.byte_at(src, j + 1)) {
+                  kind = 3
+                  j = j + 1
+                  while j < n && cm_is_digit(str.byte_at(src, j)) {
+                    j = j + 1
+                  }
+                }
+                toks = list.push(toks, FT {
+                    text: str.slice(src, i, j), kind: kind,
+                    line: tline, blank: blank })
+                i = j
+              } else {
+                mut plen = 1
+                if i + 1 < n {
+                  let two = str.slice(src, i, i + 2)
+                  if two == "->" || two == "==" || two == "!=" ||
+                    two == "<=" || two == ">=" || two == "&&" ||
+                    two == "||" || two == ".." {
+                    plen = 2
+                  }
+                }
+                let text = str.slice(src, i, i + plen)
+                if plen == 1 && !(text == "{" || text == "}" ||
+                  text == "(" || text == ")" || text == "[" ||
+                  text == "]" || text == "," || text == ":" ||
+                  text == ";" || text == "." || text == "?" ||
+                  text == "@" || text == "=" || text == "<" ||
+                  text == ">" || text == "+" || text == "-" ||
+                  text == "*" || text == "/" || text == "%" ||
+                  text == "!") {
+                  dg_fatal(caps, "E_LEX_001", file, tline, 1,
+                    "valid token", "remove or replace this character",
+                    "unexpected character '" + text + "'")
+                }
+                toks = list.push(toks, FT { text: text, kind: 6,
+                  line: tline, blank: blank })
+                i = i + plen
+              }
+            }
+          }
+        }
+        last_line = tline
+      }
+    }
+  }
+  return toks
+}
+
+fn fm_roles(toks: List<FT>) -> List<Int> {
+  mut roles: List<Int> = []
+  mut gdepth = 0
+  mut i = 0
+  while i < toks.len {
+    let t = toks[i]
+    mut role = 0
+    if t.text == "<" {
+      mut generic = false
+      if i > 0 {
+        let prev = toks[i - 1]
+        if prev.kind == 0 && prev.text.len > 0 &&
+          cm_is_upper(str.byte_at(prev.text, 0)) {
+          generic = true
+        }
+        if prev.text == ">" { generic = true }
+      }
+      if generic {
+        role = 3
+        gdepth = gdepth + 1
+      } else {
+        role = 1
+      }
+    } else {
+      if t.text == ">" {
+        if gdepth > 0 {
+          role = 4
+          gdepth = gdepth - 1
+        } else {
+          role = 1
+        }
+      } else {
+        if t.text == "-" {
+          mut unary = false
+          if i == 0 {
+            unary = true
+          } else {
+            let p = toks[i - 1].text
+            if p == "(" || p == "[" || p == "{" || p == "," ||
+              p == "=" || p == "==" || p == "!=" || p == "<" ||
+              p == ">" || p == "<=" || p == ">=" || p == "+" ||
+              p == "-" || p == "*" || p == "/" || p == "%" ||
+              p == "&&" || p == "||" || p == "!" || p == "?" ||
+              p == ":" || p == "->" || p == "return" || p == ".." {
+              unary = true
+            }
+          }
+          if unary { role = 2 } else { role = 1 }
+        } else {
+          if t.text == "==" || t.text == "!=" || t.text == "<=" ||
+            t.text == ">=" || t.text == "&&" || t.text == "||" ||
+            t.text == "+" || t.text == "*" || t.text == "/" ||
+            t.text == "%" || t.text == "=" || t.text == "->" {
+            role = 1
+          }
+        }
+      }
+    }
+    roles = list.push(roles, role)
+    i = i + 1
+  }
+  return roles
+}
+
+// Space before toks[i] when it shares a line with toks[i - 1]?
+fn fm_space(toks: List<FT>, roles: List<Int>, i: Int) -> Bool {
+  let prev = toks[i - 1]
+  let cur = toks[i]
+  if cur.kind == 5 { return true }
+  if prev.kind == 5 { return false }
+  if prev.text == "{" && cur.text != "}" { return true }
+  if cur.text == "," || cur.text == ")" || cur.text == "]" ||
+    cur.text == "?" || cur.text == "." || cur.text == ".." ||
+    cur.text == ";" || cur.text == ":" {
+    return false
+  }
+  if prev.text == "(" || prev.text == "[" || prev.text == "." ||
+    prev.text == ".." || prev.text == "@" || prev.text == "!" {
+    return false
+  }
+  if cur.text == "(" || cur.text == "[" {
+    if prev.kind == 0 || prev.text == ")" || prev.text == "]" ||
+      prev.text == "?" {
+      return false
+    }
+    return true
+  }
+  if roles[i - 1] == 2 { return false }
+  if roles[i] == 3 || roles[i] == 4 { return false }
+  if roles[i - 1] == 3 { return false }
+  if cur.text == "{" {
+    if prev.text == "(" || prev.text == "[" || prev.text == "," {
+      return false
+    }
+    return true
+  }
+  if cur.text == "}" { return true }
+  if prev.text == "}" { return true }
+  // @limit=10 stays tight
+  if cur.text == "=" && i >= 2 && toks[i - 2].text == "@" {
+    return false
+  }
+  if prev.text == "=" && i >= 3 && toks[i - 3].text == "@" {
+    return false
+  }
+  return true
+}
+
+fn fm_render(toks: List<FT>, roles: List<Int>, idxs: List<Int>,
+  indent: Int) -> Str {
+  mut chunks: List<Str> = [str.repeat(" ", indent)]
+  mut k = 0
+  while k < idxs.len {
+    let ti = idxs[k]
+    if k > 0 && fm_space(toks, roles, ti) {
+      chunks = list.push(chunks, " ")
+    }
+    chunks = list.push(chunks, toks[ti].text)
+    k = k + 1
+  }
+  return cm_join(chunks)
+}
+
+struct FInd { indents: List<Int>, conts: List<Int>, bases: List<Int> }
+
+// Indent per line. A bracket that is the last token of its line is
+// a block bracket (its contents indent one level); any other open
+// bracket makes following lines continuations (one extra level
+// over the enclosing block). A line after a binary operator, or an
+// effects/requires/ensures header line, is also a continuation.
+fn fm_indents(toks: List<FT>, roles: List<Int>,
+  lines: List<List<Int>>) -> FInd {
+  mut indents: List<Int> = []
+  mut conts: List<Int> = []
+  mut bases: List<Int> = []
+  mut stack_block: List<Int> = []
+  mut prev_last = -1
+  mut li = 0
+  while li < lines.len {
+    let idxs = lines[li]
+    let first = toks[idxs[0]]
+    mut depth = stack_block.len
+    if (first.text == "}" || first.text == ")" ||
+      first.text == "]") && depth > 0 {
+      depth = depth - 1
+    }
+    mut block_depth = 0
+    mut open_cont = false
+    mut si = 0
+    while si < depth {
+      if stack_block[si] == 1 {
+        block_depth = block_depth + 1
+      } else {
+        open_cont = true
+      }
+      si = si + 1
+    }
+    mut cont = open_cont
+    if prev_last >= 0 {
+      let pt = toks[prev_last]
+      if pt.text == "&&" || pt.text == "||" || pt.text == "+" ||
+        pt.text == "*" || pt.text == "/" || pt.text == "%" ||
+        pt.text == "==" || pt.text == "!=" || pt.text == "<" ||
+        pt.text == ">" || pt.text == "<=" || pt.text == ">=" ||
+        pt.text == "=" || pt.text == "->" || pt.text == "." ||
+        roles[prev_last] == 1 {
+        cont = true
+      }
+      if (first.text == "effects" || first.text == "requires" ||
+        first.text == "ensures") && block_depth == 0 {
+        cont = true
+      }
+    }
+    if roles[idxs[0]] == 1 { cont = true }
+    if first.text == "{" && block_depth == 0 && !open_cont {
+      cont = false
+    }
+    if first.kind == 5 && !open_cont { cont = false }
+    mut indent = block_depth * 2
+    if cont { indent = indent + 2 }
+    indents = list.push(indents, indent)
+    conts = list.push(conts, block_depth * 2 + 2)
+    bases = list.push(bases, stack_block.len)
+    mut k = 0
+    while k < idxs.len {
+      let tt = toks[idxs[k]].text
+      if tt == "{" || tt == "(" || tt == "[" {
+        mut is_block = 0
+        if k == idxs.len - 1 { is_block = 1 }
+        stack_block = list.push(stack_block, is_block)
+      } else {
+        if tt == "}" || tt == ")" || tt == "]" {
+          if stack_block.len > 0 {
+            stack_block = list.slice(stack_block, 0,
+              stack_block.len - 1)
+          }
+        }
+      }
+      k = k + 1
+    }
+    prev_last = idxs[idxs.len - 1]
+    li = li + 1
+  }
+  return FInd { indents: indents, conts: conts, bases: bases }
+}
+
+// Split one overlong line; returns the pieces (token index lists).
+// Break after the rightmost comma inside brackets whose head fits
+// in 80 columns, else after the first such comma, else after the
+// rightmost top-level binary operator whose head fits. A line with
+// no candidate (e.g. one long string literal) is left as is.
+fn fm_wrap(toks: List<FT>, roles: List<Int>, idxs: List<Int>,
+  indent: Int, cont_indent: Int, base: Int)
+  -> List<List<Int>>
+{
+  mut pieces: List<List<Int>> = []
+  mut cur = idxs
+  mut cur_indent = indent
+  mut cur_base = base
+  mut done = false
+  while !done {
+    if cur.len < 2 ||
+      fm_render(toks, roles, cur, cur_indent).len <= 80 {
+      pieces = list.push(pieces, cur)
+      done = true
+    } else {
+      mut depths: List<Int> = []
+      mut dep = cur_base
+      mut k = 0
+      while k < cur.len {
+        depths = list.push(depths, dep)
+        let tt = toks[cur[k]].text
+        if tt == "{" || tt == "(" || tt == "[" {
+          dep = dep + 1
+        } else {
+          if tt == "}" || tt == ")" || tt == "]" {
+            dep = dep - 1
+          }
+        }
+        k = k + 1
+      }
+      mut best = -1
+      k = 0
+      while k + 1 < cur.len {
+        if toks[cur[k]].text == "," && depths[k] >= 1 {
+          let head = list.slice(cur, 0, k + 1)
+          if fm_render(toks, roles, head, cur_indent).len <= 80 {
+            best = k
+          }
+        }
+        k = k + 1
+      }
+      if best < 0 {
+        k = 0
+        while k + 1 < cur.len && best < 0 {
+          if toks[cur[k]].text == "," && depths[k] >= 1 {
+            best = k
+          }
+          k = k + 1
+        }
+      }
+      if best < 0 {
+        k = 1
+        while k + 1 < cur.len {
+          if roles[cur[k]] == 1 && depths[k] == cur_base {
+            let head = list.slice(cur, 0, k + 1)
+            if fm_render(toks, roles, head, cur_indent).len <= 80 {
+              best = k
+            }
+          }
+          k = k + 1
+        }
+      }
+      if best < 0 {
+        pieces = list.push(pieces, cur)
+        done = true
+      } else {
+        // recurse on both pieces: a head that is still overlong
+        // must split now, or the next fmt pass would split it
+        // differently and break idempotence
+        let head_pieces = fm_wrap(toks, roles,
+          list.slice(cur, 0, best + 1), cur_indent, cont_indent,
+          cur_base)
+        mut hi = 0
+        while hi < head_pieces.len {
+          pieces = list.push(pieces, head_pieces[hi])
+          hi = hi + 1
+        }
+        cur_base = depths[best + 1]
+        cur = list.slice(cur, best + 1, cur.len)
+        cur_indent = cont_indent
+      }
+    }
+  }
+  return pieces
+}
+
+fn fm_format(caps: Caps, src: Str, file: Str) -> Str
+  effects [io.write, sys]
+  requires true
+{
+  // syntax gate: same lexer/parser diagnostics as compilation
+  let lexed = lx_lex(caps, src, file)
+  let parsed = ps_file(caps, lexed, PS { pos: 0, nodes: [], fors: 0 })
+  if parsed.node < 0 { return "" }
+  let toks = fm_tokenize(caps, src, file)
+  if toks.len == 0 { return "" }
+  let roles = fm_roles(toks)
+  // group into lines, preserving author breaks except } else {
+  mut lines: List<List<Int>> = []
+  mut blanks: List<Int> = []
+  mut cur: List<Int> = [0]
+  mut cur_blank = 0
+  mut i = 1
+  while i < toks.len {
+    let prev = toks[i - 1]
+    let t = toks[i]
+    mut brk = false
+    mut blank = 0
+    if prev.kind == 5 {
+      brk = true
+      blank = t.blank
+    } else {
+      if t.kind == 5 && t.line == prev.line {
+        brk = false
+      } else {
+        if t.text == "else" && prev.text == "}" {
+          brk = false
+        } else {
+          if t.text == "{" && prev.text == "else" {
+            brk = false
+          } else {
+            if t.line > prev.line {
+              brk = true
+              blank = t.blank
+              if prev.text == "{" || t.text == "}" { blank = 0 }
+            }
+          }
+        }
+      }
+    }
+    if brk {
+      lines = list.push(lines, cur)
+      blanks = list.push(blanks, cur_blank)
+      cur = [i]
+      cur_blank = blank
+    } else {
+      cur = list.push(cur, i)
+    }
+    i = i + 1
+  }
+  lines = list.push(lines, cur)
+  blanks = list.push(blanks, cur_blank)
+  let ind = fm_indents(toks, roles, lines)
+  mut chunks: List<Str> = []
+  mut li = 0
+  while li < lines.len {
+    if li > 0 && blanks[li] == 1 {
+      chunks = list.push(chunks, "\n")
+    }
+    let pieces = fm_wrap(toks, roles, lines[li], ind.indents[li],
+      ind.conts[li], ind.bases[li])
+    mut pi = 0
+    while pi < pieces.len {
+      mut indent = ind.indents[li]
+      if pi > 0 { indent = ind.conts[li] }
+      chunks = list.push(chunks,
+        fm_render(toks, roles, pieces[pi], indent) + "\n")
+      pi = pi + 1
+    }
+    li = li + 1
+  }
+  return cm_join(chunks)
+}
+
+// ---------- CLI: mouc fmt [--check] [-w|--write] file... ----------
+// "-" reads stdin (formatted to stdout; --check reports by exit
+// code only, -w is a usage error). --check prints each file that
+// would change, one per line, and exits 1 if any. -w rewrites in
+// place through the existing io.write_dir(".") capability, so
+// write-back is confined to the working directory tree with the
+// runtime's per-call containment re-check; no new capability.
+
+fn fm_usage(caps: Caps) effects [io.write, sys] requires true {
+  let prog = caps.sys.prog()
+  let r = caps.stderr.write("usage: " + prog +
+    " fmt [--check] [-w|--write] <file.mou>...\n")
+  if r == ok(unit) { caps.sys.exit(2) }
+  caps.sys.exit(2)
+  return unit
+}
+
+fn fm_read_stdin(caps: Caps) -> Result<Str, Err>
+  effects [io.write, sys, io.read]
+  requires true
+{
+  let rd = caps.in_root.read("dev/stdin")
+  if !result.is_ok(rd) {
+    dg_fatal(caps, "E_IO_001", "<stdin>", 0, 0, "readable stdin",
+      "pipe a .mou source on stdin",
+      "cannot read stdin")
+  }
+  let src = rd?
+  mut i = 0
+  while i < src.len {
+    if str.byte_at(src, i) == 0 {
+      dg_fatal(caps, "E_LEX_004", "<stdin>", 0, 0,
+        "UTF-8 source without NUL bytes",
+        "remove NUL bytes from the source",
+        "stdin contains a NUL byte")
+    }
+    i = i + 1
+  }
+  return ok(src)
+}
+
+// path relative to the working directory, or "" if outside it
+fn fm_rel_to_cwd(caps: Caps, path: Str) -> Result<Str, Err>
+  effects [sys]
+  requires true
+{
+  let norm = cm_normalize(path)
+  if norm.len > 0 && str.byte_at(norm, 0) == 47 {
+    let cwd = caps.sys.cwd()?
+    if cm_starts(norm, cwd + "/") {
+      return ok(str.slice(norm, cwd.len + 1, norm.len))
+    }
+    return ok("")
+  }
+  if norm == ".." || cm_starts(norm, "../") { return ok("") }
+  return ok(norm)
+}
+
+fn fm_main(caps: Caps, argv: List<Str>) -> Result<Unit, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  mut check = 0
+  mut write = 0
+  mut files: List<Str> = []
+  mut i = 1
+  while i < argv.len {
+    let a = argv[i]
+    if a == "--check" {
+      check = 1
+    } else {
+      if a == "-w" || a == "--write" {
+        write = 1
+      } else {
+        if a.len > 1 && str.byte_at(a, 0) == 45 {
+          fm_usage(caps)
+        }
+        files = list.push(files, a)
+      }
+    }
+    i = i + 1
+  }
+  if files.len == 0 || (check == 1 && write == 1) {
+    fm_usage(caps)
+  }
+  mut dirty = 0
+  mut fi = 0
+  while fi < files.len {
+    let path = files[fi]
+    mut src = ""
+    mut display = path
+    if path == "-" {
+      if write == 1 { fm_usage(caps) }
+      display = "<stdin>"
+      src = fm_read_stdin(caps)?
+    } else {
+      display = cm_normalize(path)
+      src = mn_read_source(caps, display, display)?
+    }
+    let formatted = fm_format(caps, src, display)
+    if check == 1 {
+      if formatted != src {
+        dirty = 1
+        if path != "-" {
+          let r = caps.stdout.write(path + "\n")
+          if !result.is_ok(r) { caps.sys.exit(1) }
+        }
+      }
+    } else {
+      if write == 1 {
+        if formatted != src {
+          let rel = fm_rel_to_cwd(caps, path)?
+          if rel.len == 0 {
+            dg_fatal(caps, "E_IO_001", display, 0, 0,
+              "file inside the working directory",
+              "run mouc fmt -w from inside the tree that contains the file; write-back uses the io.write_dir(\".\") capability",
+              "cannot write '" + path +
+              "' outside the working directory")
+          }
+          let wr = caps.out_dir.write(rel, formatted)
+          if !result.is_ok(wr) {
+            dg_fatal(caps, "E_IO_001", display, 0, 0,
+              "writable file",
+              "check the path and permissions",
+              "cannot write '" + path + "'")
+          }
+        }
+      } else {
+        let r = caps.stdout.write(formatted)
+        if !result.is_ok(r) { caps.sys.exit(1) }
+      }
+    }
+    fi = fi + 1
+  }
+  if dirty == 1 { caps.sys.exit(1) }
+  return ok(unit)
+}

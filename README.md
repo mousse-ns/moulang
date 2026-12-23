@@ -50,18 +50,19 @@ make test       # 全量测试（含 ASan/UBSan、双后端 parity、自举对�
 make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ./mouc build examples/hello.mou -o build/hello
 ./mouc build --backend=asm examples/hello.mou -o build/hello  # 只调 as/ld
+./mouc fmt --check selfhost/*.mou   # 格式化检查（-w 原地写回，- 读 stdin）
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.4.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.5.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.4.0-linux-x86_64.tar.gz`）：
+`moulang-1.5.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.4.0-linux-x86_64/
+moulang-1.5.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -77,6 +78,10 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.5.0（2026-12-23）：moufmt——`mouc fmt [--check] [-w]`
+token 流重排，注释/f-string 逐字保留、只改空白；全仓
+115 文件幂等+token+AST 等价验证并 dogfood 格式化 27 文件。
+验收 make test 544 PASS、make selfhost 613 PASS。
 v1.4.0（2026-12-22）：保守式 mark-sweep GC 进运行时，治
 arena 不回收——逐行 re.captures 长批处理不再按累计分配涨
 内存（30 万次 churn RSS 197→41–55MiB、mem_mb 32 通过），

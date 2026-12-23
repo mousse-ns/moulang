@@ -70,4 +70,3 @@ fn row_line(row: PriceRow) -> Str {
     " | " + format_cents(row.low_cents) +
     " | " + format_cents(row.avg_cents) + " |\n"
 }
-

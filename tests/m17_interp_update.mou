@@ -4,13 +4,13 @@ program m17_interp_update {
 }
 
 struct Stats { total: Int, warns: Int, name: Str, ratio: Float,
-               ok: Bool, tags: List<Str> }
+  ok: Bool, tags: List<Str> }
 struct Inner { x: Int, y: Int }
 struct Outer { inner: Inner, label: Str, maybe: Option<Int>,
-               counts: Map<Str, Int> }
+  counts: Map<Str, Int> }
 struct Weird { str: Str, len: Int }
 struct Big { a: Int, b: Int, c: Int, d: Int, e: Int, g: Int,
-             h: Int, i: Int, j: Int, k: Str }
+  h: Int, i: Int, j: Int, k: Str }
 
 fn check(failures: Str, cond: Bool, name: Str) -> Str {
   if cond { return failures }
@@ -20,10 +20,10 @@ fn base_stats(caps: Caps) -> Stats effects [io.write] requires true {
   let r = caps.stdout.write("base\n")
   if r == ok(unit) {
     return Stats { total: 10, warns: 1, name: "log", ratio: 0.5,
-                   ok: true, tags: ["a"] }
+      ok: true, tags: ["a"] }
   }
   return Stats { total: 0, warns: 0, name: "", ratio: 0.0,
-                 ok: false, tags: [] }
+    ok: false, tags: [] }
 }
 fn mark(caps: Caps, tag: Str, v: Int) -> Int
   effects [io.write] requires true
@@ -49,15 +49,15 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, f"a\tb\nc" == "a\tb\nc", "interp-escapes")
   f = check(f, f"sum={1 + 2 * 3}" == "sum=7", "interp-expr")
   f = check(f, f"nested={f"in{9}ner"}" == "nested=in9ner",
-            "interp-nested")
+    "interp-nested")
   f = check(f, f"brace={"}"}" == "brace=}", "interp-string-brace")
   f = check(f, f"fixed={float.format_fixed(3.14159, 2)}" ==
-            "fixed=3.14", "interp-call")
+    "fixed=3.14", "interp-call")
   let xs = [10, 20, 30]
   f = check(f, f"xs[1]={xs[1]} len={xs.len}" == "xs[1]=20 len=3",
-            "interp-index-len")
+    "interp-index-len")
   f = check(f, "pre" + f"-{5}-" + "post" == "pre-5-post",
-            "interp-concat")
+    "interp-concat")
   f = check(f, "hi".str == "hi", "str-identity")
   // struct fields named str/len win over the builtin members
   let w = Weird { str: "field", len: 3 }
@@ -65,41 +65,41 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, f"w={w.str}/{w.len}" == "w=field/3", "interp-field")
   // record update: copy, override, chain, equality with manual form
   let s = Stats { total: 10, warns: 1, name: "log", ratio: 0.5,
-                  ok: true, tags: ["a"] }
+    ok: true, tags: ["a"] }
   let copy = { ..s }
   f = check(f, copy == s, "update-copy")
   let s2 = { ..s, warns: s.warns + 1, name: "log2" }
   f = check(f, s2.warns == 2 && s2.name == "log2" &&
-            s2.total == 10 && s.warns == 1, "update-override")
+    s2.total == 10 && s.warns == 1, "update-override")
   f = check(f, s2 == Stats { total: 10, warns: 2, name: "log2",
-                             ratio: 0.5, ok: true, tags: ["a"] },
-            "update-equals-manual")
+    ratio: 0.5, ok: true, tags: ["a"] },
+    "update-equals-manual")
   let s3 = { ..{ ..s, total: 11 }, total: 12 }
   f = check(f, s3.total == 12, "update-chain")
   f = check(f, f"{s2.name}: total={s2.total} warns={s2.warns}" ==
-            "log2: total=10 warns=2", "interp-update")
+    "log2: total=10 warns=2", "interp-update")
   // nested struct / option / map fields survive an update
   let o = Outer { inner: Inner { x: 1, y: 2 }, label: "o",
-                  maybe: some(3), counts: map.put(map.empty(), "k", 4) }
+    maybe: some(3), counts: map.put(map.empty(), "k", 4) }
   let o2 = { ..o, label: "o2" }
   f = check(f, o2.inner.x == 1 && o2.inner.y == 2 &&
-            o2.label == "o2" && o2.maybe == some(3) &&
-            option.or(o2.counts.get("k"), 0) == 4, "update-nested")
+    o2.label == "o2" && o2.maybe == some(3) &&
+    option.or(o2.counts.get("k"), 0) == 4, "update-nested")
   let o3 = { ..o, inner: { ..o.inner, y: 9 } }
   f = check(f, o3.inner.y == 9 && o.inner.y == 2, "update-inner")
   // more than 8 fields (asm temp discipline)
   let big = Big { a: 1, b: 2, c: 3, d: 4, e: 5, g: 6, h: 7, i: 8,
-                  j: 9, k: "k" }
+    j: 9, k: "k" }
   let big2 = { ..big, j: 90, k: "k2" }
   f = check(f, big2.a == 1 && big2.j == 90 && big2.k == "k2",
-            "update-big")
+    "update-big")
   // base evaluated once, overrides in written order: the three
   // marker lines before the failures line prove it (Makefile
   // compares stdout exactly)
   let s4 = { ..base_stats(caps), total: mark(caps, "o1", 100),
-             warns: mark(caps, "o2", 200) }
+    warns: mark(caps, "o2", 200) }
   f = check(f, s4.total == 100 && s4.warns == 200 &&
-            s4.name == "log", "update-eval-once")
+    s4.name == "log", "update-eval-once")
   caps.stdout.write("m17 failures=[" + f + "]\n")?
   return ok(unit)
 }

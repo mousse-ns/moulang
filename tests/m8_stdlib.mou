@@ -55,7 +55,8 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read]
   let by_name = list.sort_by(scores, names)
   log = log + by_name[0].str + "," + by_name[3].str + "\n"
   // JSON tree: nested object/array, keys sorted, len, extractors
-  let doc = json.parse("{\"b\": [1, 2.5, \"x\", true, null], \"a\": {\"n\": 7}}")?
+  let doc =
+    json.parse("{\"b\": [1, 2.5, \"x\", true, null], \"a\": {\"n\": 7}}")?
   log = log + str.join(json.keys(doc), ",") + ":" + json.len(doc).str + "\n"
   let arr = json.get(doc, "b")?
   log = log + json.len(arr).str + ","
@@ -73,7 +74,8 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read]
   log = log + json.as_int(json.get(dup, "k")?)?.str + ","
   let esc = json.parse("\"a\\nb\\u0041\"")?
   log = log + json.as_str(esc)? + "," + json.len(esc).str + "\n"
-  log = log + (doc == json.parse("{\"a\": {\"n\": 7}, \"b\": [1, 2.5, \"x\", true, null]}")?).str
+  log = log +
+    (doc == json.parse("{\"a\": {\"n\": 7}, \"b\": [1, 2.5, \"x\", true, null]}")?).str
   let wraps = [Wrap { j: doc, n: 1 }, Wrap { j: esc, n: 2 }]
   log = log + (wraps[0].j == doc).str + wraps[1].n.str + "\n"
   log = log + result.is_ok(json.parse("{bad")).str

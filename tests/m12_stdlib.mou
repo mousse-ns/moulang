@@ -18,7 +18,8 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
   mut f = ""
   // csv.parse: quoted comma, doubled quote, embedded newline,
   // empty field, CRLF, blank line, trailing newline
-  let rows = csv.parse("a,b,c\r\n\"x,y\",\"q\"\"z\",\"line1\nline2\"\r\n,,\n\nlast,row,here\n")?
+  let rows =
+    csv.parse("a,b,c\r\n\"x,y\",\"q\"\"z\",\"line1\nline2\"\r\n,,\n\nlast,row,here\n")?
   f = check(f, rows.len == 5, "csv-rows")
   f = check(f, rows[0] == ["a", "b", "c"], "csv-header")
   f = check(f, rows[1] == ["x,y", "q\"z", "line1\nline2"],

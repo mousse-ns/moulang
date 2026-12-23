@@ -31,9 +31,9 @@ fn main(caps: Caps) -> Result<Unit, Err>
     }
     if cells.len == 3 {
       rows = list.push(rows, Row {
-        name: cells[0],
-        cur: str.to_float(str.replace(cells[1], ",", ""))?,
-        prev: str.to_float(str.replace(cells[2], ",", ""))? })
+          name: cells[0],
+          cur: str.to_float(str.replace(cells[1], ",", ""))?,
+          prev: str.to_float(str.replace(cells[2], ",", ""))? })
     }
   }
   mut keys: List<Int> = []

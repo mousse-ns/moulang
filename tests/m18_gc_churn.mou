@@ -51,13 +51,13 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, total > 0, "churn-ran")
   f = check(f, keeper.name == "keeper", "keeper-name")
   f = check(f, option.or(keeper.counts.get("key-0"), -1) == 0,
-            "keeper-map-first")
+    "keeper-map-first")
   f = check(f, option.or(keeper.counts.get("key-199"), -1) == 199,
-            "keeper-map-last")
+    "keeper-map-last")
   f = check(f, keeper.tags.len == 200 &&
-            keeper.tags[0] == "tag-0-padding-padding" &&
-            keeper.tags[199] == "tag-199-padding-padding",
-            "keeper-tags")
+    keeper.tags[0] == "tag-0-padding-padding" &&
+    keeper.tags[199] == "tag-199-padding-padding",
+    "keeper-tags")
   f = check(f, view == "abcdefghij", "slice-view")
   caps.stdout.write(f"m18 failures=[{f}] total={total}\n")?
   return ok(unit)

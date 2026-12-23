@@ -9,21 +9,21 @@
 
 struct Tok { kind: Int, text: Str, line: Int, col: Int, file: Str }
 struct Node { kind: Int, text: Str, has_text: Int, line: Int, col: Int,
-              file: Str, kids: List<Int> }
+  file: Str, kids: List<Int> }
 struct Ty { kind: Int, name: Str, a: Int, b: Int }
 struct FnI { name: Str, node: Int, pnames: List<Str>, ptypes: List<Int>,
-             ret: Int, effs: List<Str>, limits: List<Int>,
-             has_contract: Int }
+  ret: Int, effs: List<Str>, limits: List<Int>,
+  has_contract: Int }
 struct StructI { name: Str, node: Int, fnames: List<Str>, ftypes: List<Int> }
 struct CapI { name: Str, ty: Int, effect: Str, kind: Str, scope: Str }
 struct VarI { name: Str, ty: Int, is_mut: Int, uid: Int, block: Int }
 struct Site { node: Int, fnidx: Int, index: Int }
 struct Pair { a: Int, b: Int }
 struct Ctx { nodes: List<Node>, types: List<Ty>, fns: List<FnI>,
-             structs: List<StructI>, capstab: List<CapI>,
-             ty_of: List<Int>, uid_of: List<Int>, aux_of: List<Int>,
-             budget_cpu: Int, budget_mem: Int, budget_net: Int,
-             root: Int }
+  structs: List<StructI>, capstab: List<CapI>,
+  ty_of: List<Int>, uid_of: List<Int>, aux_of: List<Int>,
+  budget_cpu: Int, budget_mem: Int, budget_net: Int,
+  root: Int }
 
 // Node kinds (same numbering as the C bootstrap compiler).
 // 0 program_decl 1 budget 2 caps 3 fn 4 struct 5 param 6 effect
@@ -162,8 +162,8 @@ fn cm_hex2(v: Int) -> Str {
   return cm_hex_digit(v / 16) + cm_hex_digit(v % 16)
 }
 fn dg_emit(caps: Caps, level: Str, code: Str, file: Str, line: Int,
-           col: Int, msg: Str, expected: Str, fix: Str, candidates: Str,
-           chain: Str, has_chain: Int) effects [io.write]
+  col: Int, msg: Str, expected: Str, fix: Str, candidates: Str,
+  chain: Str, has_chain: Int) effects [io.write]
   requires true
 {
   mut s = "{\"code\":\"" + code + "\",\"level\":\"" + level +
@@ -181,11 +181,11 @@ fn dg_emit(caps: Caps, level: Str, code: Str, file: Str, line: Int,
   return unit
 }
 fn dg_fatal(caps: Caps, code: Str, file: Str, line: Int, col: Int,
-            expected: Str, fix: Str, msg: Str) effects [io.write, sys]
+  expected: Str, fix: Str, msg: Str) effects [io.write, sys]
   requires true
 {
   dg_emit(caps, "error", code, file, line, col, msg, expected, fix, "[]",
-          "", 0)
+    "", 0)
   caps.sys.exit(1)
   return unit
 }
@@ -509,7 +509,8 @@ fn cm_float_bits_hex(text: Str) -> Str {
   while i < intpart.len {
     if !cm_is_digit(str.byte_at(intpart, i)) {
       ddirty = true
-      if i > dstart { dchunks = list.push(dchunks, str.slice(intpart, dstart, i)) }
+      if i > dstart { dchunks = list.push(dchunks, str.slice(intpart, dstart,
+        i)) }
       dstart = i + 1
     }
     i = i + 1
@@ -530,7 +531,7 @@ fn cm_float_bits_hex(text: Str) -> Str {
   if start >= digits.len { return "0" }
   mut end = digits.len
   while k > 0 && end - start > 1 &&
-        str.byte_at(digits, end - 1) == 48 {
+    str.byte_at(digits, end - 1) == 48 {
     end = end - 1
     k = k - 1
   }
@@ -601,13 +602,13 @@ fn df_mentions(ctx: Ctx, node: Int, uid: Int) -> Bool {
   return false
 }
 fn df_captures_rec(ctx: Ctx, node: Int, result_uid: Int,
-                   caps: List<Int>) -> List<Int> {
+  caps: List<Int>) -> List<Int> {
   let n = ctx.nodes[node]
   if n.kind == 21 && ctx.uid_of[node] != 0 &&
-     ctx.uid_of[node] != result_uid && n.text != "unit" {
+    ctx.uid_of[node] != result_uid && n.text != "unit" {
     mut i = 0
     while i < caps.len {
-      if ctx.uid_of[caps[i]] == ctx.uid_of[node] { return caps }
+      if ctx.uid_of[caps [i]] == ctx.uid_of[node] { return caps }
       i = i + 1
     }
     if caps.len < 64 { return list.push(caps, node) }
@@ -629,10 +630,10 @@ fn df_collect_rec(ctx: Ctx, node: Int, fnidx: Int, st: DFR) -> DFR {
   let n = ctx.nodes[node]
   mut cur = st
   if n.kind == 12 && ctx.aux_of[node] != 0 &&
-     df_mentions(ctx, n.kids[0], ctx.aux_of[node]) {
+    df_mentions(ctx, n.kids[0], ctx.aux_of[node]) {
     cur = DFR { sites: list.push(cur.sites,
-                Site { node: node, fnidx: fnidx, index: cur.counter }),
-                counter: cur.counter + 1 }
+      Site { node: node, fnidx: fnidx, index: cur.counter }),
+      counter: cur.counter + 1 }
   }
   mut i = 0
   while i < n.kids.len {
@@ -665,12 +666,12 @@ fn df_collect(caps: Caps, ctx: Ctx, cur_file: Str) -> List<Site>
   while q < sites.len {
     let site = sites[q]
     let caps_list = df_captures(ctx, ctx.nodes[site.node].kids[0],
-                                ctx.aux_of[site.node])
+      ctx.aux_of[site.node])
     if caps_list.len >= 64 {
       dg_fatal(caps, "E_SEMA_010", cur_file, ctx.nodes[site.node].line,
-               ctx.nodes[site.node].col, "fewer captured variables",
-               "split the ensure clause; at most 63 variables can be captured",
-               "ensure captures too many variables")
+        ctx.nodes[site.node].col, "fewer captured variables",
+        "split the ensure clause; at most 63 variables can be captured",
+        "ensure captures too many variables")
     }
     q = q + 1
   }
@@ -707,8 +708,8 @@ fn vm_validate(caps: Caps, ctx: Ctx, srcpath: Str, cur_file: Str) -> Int
   let idx = cx_find_fn(ctx, "main")
   if idx < 0 {
     dg_fatal(caps, "E_BUILD_001", cur_file, 0, 0, "fn main",
-             "define fn main(caps: Caps) -> Result<Unit, Err>",
-             "no main function in '" + srcpath + "'")
+      "define fn main(caps: Caps) -> Result<Unit, Err>",
+      "no main function in '" + srcpath + "'")
     return -1
   }
   let f = ctx.fns[idx]
@@ -720,9 +721,9 @@ fn vm_validate(caps: Caps, ctx: Ctx, srcpath: Str, cur_file: Str) -> Int
   }
   if bad {
     dg_fatal(caps, "E_BUILD_001", cur_file, ctx.nodes[f.node].line,
-             ctx.nodes[f.node].col, "main() or main(caps: Caps)",
-             "main takes no parameter or one Caps parameter",
-             "invalid main signature")
+      ctx.nodes[f.node].col, "main() or main(caps: Caps)",
+      "main takes no parameter or one Caps parameter",
+      "invalid main signature")
     return -1
   }
   return idx

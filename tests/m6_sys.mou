@@ -25,7 +25,8 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write, io.read, sys, args]
     return err(err.make("E_TEST", "empty exe_dir"))
   }
   let home = option.or(caps.sys.env("MOU_TEST_HOME"), "unset")
-  let missing = option.or(caps.sys.env("MOU_TEST_DEFINITELY_UNSET_XYZ"), "unset")
+  let missing = option.or(caps.sys.env("MOU_TEST_DEFINITELY_UNSET_XYZ"),
+    "unset")
   let rp = caps.dir_in.realpath("tests/m6_sys.mou")?
   if str.find(rp, "m6_sys.mou", 0) < 0 {
     return err(err.make("E_TEST", "realpath missing file name"))

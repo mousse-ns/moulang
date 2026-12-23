@@ -125,7 +125,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, !result.is_ok(caps.envproxy.narrow("evil.com")),
     "narrow-widen")
   f = check(f, !result.is_ok(
-    caps.envproxy.narrow("api.example.test@evil.com")),
+      caps.envproxy.narrow("api.example.test@evil.com")),
     "narrow-charset")
   let lit_narrowed = caps.litproxy.narrow("api.example.test")?
   let lnr = lit_narrowed.get("http://api.example.test:18772/echo")?

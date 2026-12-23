@@ -83,7 +83,7 @@ fn main(caps: Caps) -> Result<Unit, Err> effects [io.write]
   f = check(f, time.format(1700000000, "%Y-%m-%dT%H:%M:%SZ") ==
     "2023-11-14T22:13:20Z", "time-format")
   f = check(f, time.parse("2024-02-29", "%Y-%m-%d")? ==
-    time.parse("2024-03-01", "%Y-%m-%d")? - 86400, "time-leap")
+    time.parse("2024-03-01", "%Y-%m-%d")? -86400, "time-leap")
   f = check(f, time.parse(time.format(1700000000, "%Y-%m-%d %H:%M:%S"),
     "%Y-%m-%d %H:%M:%S")? == 1700000000, "time-roundtrip")
   f = check(f, !result.is_ok(time.parse("2023-02-29", "%Y-%m-%d")),

@@ -42,13 +42,14 @@ fn main(caps: Caps) -> Result<Unit, Err>
   // Int arithmetic / comparison / unary
   log = log + (17 + 25).str + "," + (17 - 25).str + "," + (6 * 7).str + ","
   log = log + (17 / 5).str + "," + (17 % 5).str + "," + ((0 - 17) / 5).str + ","
-  log = log + ((0 - 17) % 5).str + "," + (-(3 - 10)).str + "\n"
+  log = log + ((0 - 17) % 5).str + "," + (- (3 - 10)).str + "\n"
   log = log + (3 < 4).str + (4 <= 4).str + (5 > 6).str + (6 >= 6).str
   log = log + (7 == 7).str + (7 != 7).str + (!true).str + "\n"
   // short-circuit: right side would divide by zero if evaluated
   log = log + (false && (1 / 0 == 0)).str + (true || (1 / 0 == 0)).str + "\n"
   // Float arithmetic / comparison / str, inf and NaN
-  log = log + (1.5 + 2.25).str + "," + (2.5 * 4.0).str + "," + (7.0 / 2.0).str + ","
+  log = log + (1.5 + 2.25).str + "," + (2.5 * 4.0).str + "," + (7.0 / 2.0).str +
+    ","
   log = log + (-1.5).str + "," + (1.5 < 2.5).str + (2.5 <= 2.5).str + "\n"
   let inf = 1.0 / 0.0
   let nan = 0.0 / 0.0
@@ -84,7 +85,8 @@ fn main(caps: Caps) -> Result<Unit, Err>
   // json all four types
   let body = "{\"i\": 42, \"s\": \"hi\", \"f\": 2.5, \"b\": true}"
   log = log + json.int(body, "i")?.str + "," + json.str(body, "s")? + ","
-  log = log + json.float(body, "f")?.str + "," + json.bool(body, "b")?.str + "\n"
+  log = log + json.float(body, "f")?.str + "," + json.bool(body,
+    "b")?.str + "\n"
   // control flow: while + if/else + shadowing + mut
   mut total: Int = 0
   mut i: Int = 0

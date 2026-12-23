@@ -2,46 +2,63 @@
 // Output accumulates as chunks in CS and is joined once at the end;
 // tmp_counter allocation points match the C version exactly.
 
-struct CS { chunks: List<Str>, tmp: Int, subst_uid: Int, subst_name: Str, has_subst: Int, gen_fn: Int, sites: List<Site>, emit_log: List<Int> }
+struct CS { chunks: List<Str>, tmp: Int, subst_uid: Int, subst_name: Str,
+  has_subst: Int, gen_fn: Int, sites: List<Site>, emit_log: List<Int> }
 
 fn cg_with_chunks(cs: CS, v: List<Str>) -> CS {
-  return CS { chunks: v, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: v, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: cs.emit_log }
 }
 fn cg_with_tmp(cs: CS, v: Int) -> CS {
-  return CS { chunks: cs.chunks, tmp: v, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: v, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: cs.emit_log }
 }
 fn cg_with_subst_uid(cs: CS, v: Int) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: v, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: v,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: cs.emit_log }
 }
 fn cg_with_subst_name(cs: CS, v: Str) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: v, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: v, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites,
+    emit_log: cs.emit_log }
 }
 fn cg_with_has_subst(cs: CS, v: Int) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: v, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: v, gen_fn: cs.gen_fn, sites: cs.sites,
+    emit_log: cs.emit_log }
 }
 fn cg_with_gen_fn(cs: CS, v: Int) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: v, sites: cs.sites, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: v,
+    sites: cs.sites, emit_log: cs.emit_log }
 }
 fn cg_with_sites(cs: CS, v: List<Site>) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: v, emit_log: cs.emit_log }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: v, emit_log: cs.emit_log }
 }
 fn cg_with_emit_log(cs: CS, v: List<Int>) -> CS {
-  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid, subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn, sites: cs.sites, emit_log: v }
+  return CS { chunks: cs.chunks, tmp: cs.tmp, subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name, has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: v }
 }
 fn cg_emit(cs: CS, s: Str) -> CS {
   return CS { chunks: list.push(cs.chunks, s), tmp: cs.tmp,
-              subst_uid: cs.subst_uid, subst_name: cs.subst_name,
-              has_subst: cs.has_subst, gen_fn: cs.gen_fn,
-              sites: cs.sites, emit_log: cs.emit_log }
+    subst_uid: cs.subst_uid, subst_name: cs.subst_name,
+    has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: cs.emit_log }
 }
 struct CR2 { cs: CS, id: Int }
 fn cg_tmp(cs: CS) -> CR2 {
   return CR2 { cs: CS { chunks: cs.chunks, tmp: cs.tmp + 1,
-                        subst_uid: cs.subst_uid,
-                        subst_name: cs.subst_name,
-                        has_subst: cs.has_subst, gen_fn: cs.gen_fn,
-                        sites: cs.sites, emit_log: cs.emit_log },
-               id: cs.tmp }
+    subst_uid: cs.subst_uid,
+    subst_name: cs.subst_name,
+    has_subst: cs.has_subst, gen_fn: cs.gen_fn,
+    sites: cs.sites, emit_log: cs.emit_log },
+    id: cs.tmp }
 }
 
 fn cg_ctype(ctx: Ctx, ty: Int) -> Str {
@@ -61,12 +78,12 @@ fn cg_ctype(ctx: Ctx, ty: Int) -> Str {
     if t.name == "ProcResult" { return "MouProcResult" }
     if t.name == "Json" { return "MouJson" }
     if t.name == "Net" || t.name == "IoRead" || t.name == "IoWrite" ||
-       t.name == "IoReadDir" || t.name == "IoWriteDir" ||
-       t.name == "Clock" || t.name == "Rand" || t.name == "Proc" ||
-       t.name == "Args" || t.name == "Sys" || t.name == "Reader" ||
-       t.name == "Writer" || t.name == "AtomicWriter" ||
-       t.name == "Lock" || t.name == "NetSession" ||
-       t.name == "Pager" {
+      t.name == "IoReadDir" || t.name == "IoWriteDir" ||
+      t.name == "Clock" || t.name == "Rand" || t.name == "Proc" ||
+      t.name == "Args" || t.name == "Sys" || t.name == "Reader" ||
+      t.name == "Writer" || t.name == "AtomicWriter" ||
+      t.name == "Lock" || t.name == "NetSession" ||
+      t.name == "Pager" {
       return "MouCap"
     }
     return "Mou_" + t.name
@@ -147,13 +164,13 @@ fn cg_box_struct(ctx: Ctx, cs: CS, name: Str, s: StructI) -> CS {
   while j < s.fnames.len {
     cur = cg_emit(cur, "_bs" + tid + "[" + j.str + "] = ")
     cur = cg_box_var(ctx, cur,
-                     "(" + name + ").mou_f_" + s.fnames[j],
-                     s.ftypes[j])
+      "(" + name + ").mou_f_" + s.fnames[j],
+      s.ftypes[j])
     cur = cg_emit(cur, "; ")
     j = j + 1
   }
   return cg_emit(cur, "mou_box_struct(_bs" + tid +
-                 ", sizeof(MouVal) * " + s.fnames.len.str + "); })")
+    ", sizeof(MouVal) * " + s.fnames.len.str + "); })")
 }
 
 fn cg_box_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
@@ -168,7 +185,7 @@ fn cg_box_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     let tr = cg_tmp(cs)
     let tid = tr.id.str
     mut cur = cg_emit(tr.cs, "({ " + cg_ctype(ctx, ty) + " _bt" +
-                      tid + " = ")
+      tid + " = ")
     cur = cg_expr(ctx, cur, node)
     cur = cg_emit(cur, "; ")
     cur = cg_box_var(ctx, cur, "_bt" + tid, ty)
@@ -180,7 +197,7 @@ fn cg_box_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       let tr = cg_tmp(cs)
       let tid = tr.id.str
       mut cur = cg_emit(tr.cs, "({ Mou_" + t.name + " _bt" +
-                        tid + " = ")
+        tid + " = ")
       cur = cg_expr(ctx, cur, node)
       cur = cg_emit(cur, "; ")
       cur = cg_box_struct(ctx, cur, "_bt" + tid, ctx.structs[si])
@@ -190,11 +207,11 @@ fn cg_box_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       let tr = cg_tmp(cs)
       let tid = tr.id.str
       mut cur = cg_emit(tr.cs, "({ " + cg_ctype(ctx, ty) + " _bt" +
-                        tid + " = ")
+        tid + " = ")
       cur = cg_expr(ctx, cur, node)
       if t.name == "Caps" {
         return cg_emit(cur, "; mou_box_caps(&(_bt" + tid +
-                       "), sizeof(_bt" + tid + ")); })")
+          "), sizeof(_bt" + tid + ")); })")
       }
       return cg_emit(cur, "; mou_box_procresult(_bt" + tid + "); })")
     }
@@ -234,7 +251,7 @@ fn cg_box_var(ctx: Ctx, cs: CS, name: Str, ty: Int) -> CS {
     }
     if t.name == "Caps" {
       return cg_emit(cs, "mou_box_caps(&(" + name + "), sizeof(" +
-                     name + "))")
+        name + "))")
     }
     if t.name == "ProcResult" {
       return cg_emit(cs, "mou_box_procresult(" + name + ")")
@@ -282,10 +299,10 @@ fn cg_unbox_var(ctx: Ctx, cs: CS, val: Str, ty: Int) -> CS {
       mut j = 0
       while j < s.fnames.len {
         cur = cg_emit(cur, "_ur" + tid + ".mou_f_" +
-                      s.fnames[j] + " = ")
+          s.fnames[j] + " = ")
         cur = cg_unbox_var(ctx, cur,
-                           "_us" + tid + "[" + j.str + "]",
-                           s.ftypes[j])
+          "_us" + tid + "[" + j.str + "]",
+          s.ftypes[j])
         cur = cg_emit(cur, "; ")
         j = j + 1
       }
@@ -293,7 +310,7 @@ fn cg_unbox_var(ctx: Ctx, cs: CS, val: Str, ty: Int) -> CS {
     }
     if t.name == "Caps" || t.name == "ProcResult" {
       return cg_emit(cs, "(*(" + cg_ctype(ctx, ty) + " *)(" + val +
-                     ").ptr)")
+        ").ptr)")
     }
     if t.name == "Json" {
       return cg_emit(cs, "(" + val + ")")
@@ -308,7 +325,7 @@ fn cg_unbox_var(ctx: Ctx, cs: CS, val: Str, ty: Int) -> CS {
   }
   if t.kind == 7 || t.kind == 8 || t.kind == 9 || t.kind == 10 {
     return cg_emit(cs, "(*(" + cg_ctype(ctx, ty) + " *)(" + val +
-                   ").ptr)")
+      ").ptr)")
   }
   mut field = "i"
   if t.kind == 2 { field = "f" }
@@ -385,7 +402,7 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
     let base = ctx.nodes[callee].kids[0]
     let m = ctx.nodes[callee].text
     if ctx.nodes[base].kind == 21 && ctx.uid_of[base] == 0 &&
-       sm_is_module(ctx.nodes[base].text) {
+      sm_is_module(ctx.nodes[base].text) {
       let mod = ctx.nodes[base].text
       if mod == "json" {
         mut cur = cg_emit(cs, "mou_json_" + m + "(")
@@ -404,7 +421,7 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         let tr = cg_tmp(cs)
         let tid = tr.id.str
         mut cur = cg_emit(tr.cs, "({ MouVal _or" + tid +
-                          " = mou_option_unwrap(")
+          " = mou_option_unwrap(")
         cur = cg_expr(ctx, cur, n.kids[1])
         cur = cg_emit(cur, "); ")
         cur = cg_unbox_var(ctx, cur, "_or" + tid, ctx.ty_of[node])
@@ -414,7 +431,7 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         let tr = cg_tmp(cs)
         let tid = tr.id.str
         mut cur = cg_emit(tr.cs, "({ MouVal _or" + tid +
-                          " = mou_option_or(")
+          " = mou_option_or(")
         cur = cg_expr(ctx, cur, n.kids[1])
         cur = cg_emit(cur, ", ")
         cur = cg_box_expr(ctx, cur, n.kids[2])
@@ -435,8 +452,8 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       while i < n.kids.len {
         if i > 1 { cur = cg_emit(cur, ", ") }
         let boxed = (mod == "list" && i == 2 &&
-                     (m == "push" || m == "contains" ||
-                      m == "index_of")) ||
+          (m == "push" || m == "contains" ||
+          m == "index_of")) ||
           (mod == "map" && (m == "put" || m == "put_in_place") && i == 3)
         if boxed {
           cur = cg_box_expr(ctx, cur, n.kids[i])
@@ -566,8 +583,8 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
               helper = "mou_cap_io_write_dir_rename" helper_args = 2
             } else {
               if m == "open_writer" || m == "open_appender" ||
-                 m == "open_atomic" || m == "lock" ||
-                 m == "try_lock" {
+                m == "open_atomic" || m == "lock" ||
+                m == "try_lock" {
                 helper = "mou_cap_io_write_dir_" + m helper_args = 1
               } else {
                 if m == "write_atomic" {
@@ -610,9 +627,9 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
       helper = "mou_map_get" helper_args = 1
     }
     if bkind == 11 && m == "narrow" &&
-       (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
-        bname == "IoReadDir" || bname == "IoWriteDir" ||
-        bname == "Proc") {
+      (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
+      bname == "IoReadDir" || bname == "IoWriteDir" ||
+      bname == "Proc") {
       helper = "mou_cap_narrow" helper_args = 1
     }
     if helper.len > 0 {
@@ -711,7 +728,7 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
   if n.kind == 18 { return cg_emit(cs, n.text) }
   if n.kind == 19 {
     return cg_emit(cs, "mou_str_lit(" + cg_c_string(n.text) + ", " +
-                   n.text.len.str + "LL)")
+      n.text.len.str + "LL)")
   }
   if n.kind == 20 {
     if n.text == "true" { return cg_emit(cs, "1") }
@@ -788,13 +805,13 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       return cg_emit(cur, ").mou_cap_" + n.text)
     }
     if n.text == "len" && (bkind == 4 || bkind == 5 || bkind == 7 ||
-       bkind == 8) {
+      bkind == 8) {
       mut cur = cg_emit(cs, "(")
       cur = cg_expr(ctx, cur, base)
       return cg_emit(cur, ").len")
     }
     if n.text == "str" && (bkind == 1 || bkind == 2 || bkind == 3 ||
-       bkind == 4) {
+      bkind == 4) {
       if bkind == 4 {
         mut cur = cg_emit(cs, "(")
         cur = cg_expr(ctx, cur, base)
@@ -815,7 +832,7 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     mut cur = cg_emit(cs, "(")
     cur = cg_expr(ctx, cur, base)
     if bkind == 11 && (bname == "Response" || bname == "ProcResult" ||
-       bname == "Err") {
+      bname == "Err") {
       return cg_emit(cur, ")." + n.text)
     }
     return cg_emit(cur, ").mou_f_" + n.text)
@@ -828,7 +845,7 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
     mut getfn = "mou_list_get_val("
     if ctx.types[bt].kind == 8 { getfn = "mou_map_get_val(" }
     mut cur = cg_emit_diag(ctx, tr.cs, "({ ", node,
-                           "MouVal _ix" + tid + " = " + getfn)
+      "MouVal _ix" + tid + " = " + getfn)
     cur = cg_expr(ctx, cur, n.kids[0])
     cur = cg_emit(cur, ", ")
     cur = cg_expr(ctx, cur, n.kids[1])
@@ -845,7 +862,7 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       ".ok) { _mou_result = _tr" + tid +
       "; goto _mou_epilogue; } ")
     cur = cg_unbox_var(ctx, cur, "_tr" + tid + ".val",
-                       ctx.ty_of[node])
+      ctx.ty_of[node])
     return cg_emit(cur, "; })")
   }
   if n.kind == 23 {
@@ -882,7 +899,7 @@ fn cg_expr(ctx: Ctx, cs: CS, node: Int) -> CS {
       return cg_emit(cur, "); })")
     }
     if lkind == 4 && (op == "<" || op == "<=" || op == ">" ||
-       op == ">=") {
+      op == ">=") {
       mut cur = cg_emit(cs, "(mou_str_cmp(")
       cur = cg_expr(ctx, cur, n.kids[0])
       cur = cg_emit(cur, ", ")
@@ -930,7 +947,7 @@ fn cg_deferred_helpers(ctx: Ctx, cs: CS) -> CS {
     while j < caps_list.len {
       if j > 0 { cur = cg_emit(cur, ", ") }
       cur = cg_unbox_var(ctx, cur, "_caps[" + j.str + "]",
-                         ctx.ty_of[caps_list[j]])
+        ctx.ty_of[caps_list[j]])
       j = j + 1
     }
     if caps_list.len > 0 { cur = cg_emit(cur, ", ") }
@@ -961,8 +978,8 @@ fn cg_stmt(ctx: Ctx, cs: CS, node: Int) -> CS {
   if n.kind == 9 {
     mut idx = 0
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 21 &&
-       ctx.nodes[n.kids[idx]].has_text == 1 &&
-       ctx.nodes[n.kids[idx]].text == "mut" {
+      ctx.nodes[n.kids[idx]].has_text == 1 &&
+      ctx.nodes[n.kids[idx]].text == "mut" {
       idx = idx + 1
     }
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 8 {
@@ -970,7 +987,7 @@ fn cg_stmt(ctx: Ctx, cs: CS, node: Int) -> CS {
     }
     let uid_s = ctx.uid_of[node].str
     mut cur = cg_emit(cs, cg_ctype(ctx, ctx.ty_of[node]) + " mou_v" +
-                      uid_s + " = ")
+      uid_s + " = ")
     cur = cg_expr(ctx, cur, n.kids[idx])
     return cg_emit(cur, ";\n(void)mou_v" + uid_s + ";\n")
   }
@@ -1032,7 +1049,7 @@ fn cg_stmt(ctx: Ctx, cs: CS, node: Int) -> CS {
     mut cur = cg_emit(cs, "while (")
     cur = cg_expr(ctx, cur, n.kids[0])
     cur = cg_emit_diag(ctx, cur, ") {\n", node,
-                       "\nmou_budget_checkpoint();\n")
+      "\nmou_budget_checkpoint();\n")
     let body = ctx.nodes[n.kids[1]]
     mut i = 0
     while i < body.kids.len {
@@ -1094,7 +1111,7 @@ fn cg_struct_def(ctx: Ctx, cs: CS, idx: Int) -> CS {
   j = 0
   while j < s.fnames.len {
     chunks = list.push(chunks, "  " + cg_ctype(ctx, s.ftypes[j]) +
-                       " mou_f_" + s.fnames[j] + ";\n")
+      " mou_f_" + s.fnames[j] + ";\n")
     j = j + 1
   }
   if s.fnames.len == 0 {
@@ -1126,21 +1143,21 @@ fn cg_eq_field(ctx: Ctx, cs: CS, ty: Int, a: Str, b: Str) -> CS {
     }
     if t.name == "ProcResult" {
       return cg_emit(cs, "mou_val_eq(mou_box_procresult(" + a +
-                     "), mou_box_procresult(" + b + "))")
+        "), mou_box_procresult(" + b + "))")
     }
     if t.name == "Err" {
       return cg_emit(cs, "mou_val_eq(mou_box_err(" + a +
-                     "), mou_box_err(" + b + "))")
+        "), mou_box_err(" + b + "))")
     }
     if t.name == "Response" {
       return cg_emit(cs, "mou_val_eq(mou_box_response(" + a +
-                     "), mou_box_response(" + b + "))")
+        "), mou_box_response(" + b + "))")
     }
     if t.name == "Json" {
       return cg_emit(cs, "mou_val_eq(" + a + ", " + b + ")")
     }
     return cg_emit(cs, "mou_val_eq(mou_box_cap(" + a +
-                   "), mou_box_cap(" + b + "))")
+      "), mou_box_cap(" + b + "))")
   }
   return cg_emit(cs, "(" + a + " == " + b + ")")
 }
@@ -1159,14 +1176,14 @@ fn cg_param_uids(ctx: Ctx, fnidx: Int) -> List<Int> {
 }
 
 fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
-              cur_file: Str) -> Str
+  cur_file: Str) -> Str
   effects [io.write, sys]
   requires true
 {
   let main_idx = vm_validate(caps, ctx, srcpath, cur_file)
   mut chunks: List<Str> = [
     "/* generated by mouc from " + srcpath +
-    "; do not edit */\n#include \"mou_rt.h\"\n\ntypedef struct {\n"
+      "; do not edit */\n#include \"mou_rt.h\"\n\ntypedef struct {\n"
   ]
   if ctx.capstab.len == 0 {
     chunks = list.push(chunks, "  int mou_dummy;\n")
@@ -1174,7 +1191,7 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   mut i = 0
   while i < ctx.capstab.len {
     chunks = list.push(chunks, "  MouCap mou_cap_" + ctx.capstab[i].name +
-                       ";\n")
+      ";\n")
     i = i + 1
   }
   chunks = list.push(chunks, "} MouCapsGen;\n\n")
@@ -1182,13 +1199,13 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   while i < ctx.structs.len {
     let nm = ctx.structs[i].name
     chunks = list.push(chunks, "typedef struct Mou_" + nm +
-                       " Mou_" + nm + ";\n")
+      " Mou_" + nm + ";\n")
     i = i + 1
   }
   mut cur = CS { chunks: chunks, tmp: 0, subst_uid: 0, subst_name: "",
-                 has_subst: 0, gen_fn: -1,
-                 sites: df_collect(caps, ctx, cur_file),
-                 emit_log: [] }
+    has_subst: 0, gen_fn: -1,
+    sites: df_collect(caps, ctx, cur_file),
+    emit_log: [] }
   i = 0
   while i < ctx.structs.len {
     cur = cg_struct_def(ctx, cur, i)
@@ -1199,7 +1216,7 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   while i < ctx.structs.len {
     let nm = ctx.structs[i].name
     chunks = list.push(chunks, "int mou_eq_" + nm + "(Mou_" + nm +
-                       " a, Mou_" + nm + " b);\n")
+      " a, Mou_" + nm + " b);\n")
     i = i + 1
   }
   cur = cg_with_chunks(cur, chunks)
@@ -1214,8 +1231,8 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     while j < s.fnames.len {
       if j > 0 { cur = cg_emit(cur, " && ") }
       cur = cg_eq_field(ctx, cur, s.ftypes[j],
-                        "a.mou_f_" + s.fnames[j],
-                        "b.mou_f_" + s.fnames[j])
+        "a.mou_f_" + s.fnames[j],
+        "b.mou_f_" + s.fnames[j])
       j = j + 1
     }
     cur = cg_emit(cur, ";\n}\n")
@@ -1254,7 +1271,7 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     while j < f.pnames.len {
       if j > 0 { chunks = list.push(chunks, ", ") }
       chunks = list.push(chunks, cg_ctype(ctx, f.ptypes[j]) +
-                         " mou_v" + puids[j].str)
+        " mou_v" + puids[j].str)
       j = j + 1
     }
     chunks = list.push(chunks, ") {\n")
@@ -1265,8 +1282,8 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     }
     chunks = list.push(chunks, rty + " _mou_result = ")
     cur = CS { chunks: chunks, tmp: cur.tmp, subst_uid: cur.subst_uid,
-               subst_name: cur.subst_name, has_subst: cur.has_subst,
-               gen_fn: i, sites: cur.sites, emit_log: cur.emit_log }
+      subst_name: cur.subst_name, has_subst: cur.has_subst,
+      gen_fn: i, sites: cur.sites, emit_log: cur.emit_log }
     cur = cg_default(ctx, cur, f.ret)
     let fnode = ctx.nodes[f.node]
     chunks = list.push(cur.chunks, ";\nmou_diag_file = " +
@@ -1325,19 +1342,19 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
       let k = ctx.nodes[fnnode.kids[j]]
       if k.kind == 12 {
         cur = CS { chunks: list.push(cur.chunks, "if (!("),
-                   tmp: cur.tmp, subst_uid: ctx.aux_of[fnnode.kids[j]],
-                   subst_name: "_mou_result", has_subst: 1,
-                   gen_fn: cur.gen_fn, sites: cur.sites,
-                   emit_log: cur.emit_log }
+          tmp: cur.tmp, subst_uid: ctx.aux_of[fnnode.kids[j]],
+          subst_name: "_mou_result", has_subst: 1,
+          gen_fn: cur.gen_fn, sites: cur.sites,
+          emit_log: cur.emit_log }
         cur = cg_expr(ctx, cur, k.kids[0])
         cur = CS { chunks: list.push(cur.chunks,
-                     ")) mou_contract_panic(" + cg_c_string(f.name) +
-                     ", \"ensures\", " + k.line.str + ", " + k.col.str +
-                     ", " + cg_c_string(k.file) + ");\n"),
-                   tmp: cur.tmp, subst_uid: cur.subst_uid,
-                   subst_name: cur.subst_name, has_subst: 0,
-                   gen_fn: cur.gen_fn, sites: cur.sites,
-                   emit_log: cur.emit_log }
+          ")) mou_contract_panic(" + cg_c_string(f.name) +
+          ", \"ensures\", " + k.line.str + ", " + k.col.str +
+          ", " + cg_c_string(k.file) + ");\n"),
+          tmp: cur.tmp, subst_uid: cur.subst_uid,
+          subst_name: cur.subst_name, has_subst: 0,
+          gen_fn: cur.gen_fn, sites: cur.sites,
+          emit_log: cur.emit_log }
       }
       j = j + 1
     }
@@ -1346,9 +1363,9 @@ fn cg_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
       epilogue = "mou_limit_pop(" + nlimits.str + ");\n" + epilogue
     }
     cur = CS { chunks: list.push(cur.chunks, epilogue), tmp: cur.tmp,
-               subst_uid: cur.subst_uid, subst_name: cur.subst_name,
-               has_subst: cur.has_subst, gen_fn: -1, sites: cur.sites,
-               emit_log: cur.emit_log }
+      subst_uid: cur.subst_uid, subst_name: cur.subst_name,
+      has_subst: cur.has_subst, gen_fn: -1, sites: cur.sites,
+      emit_log: cur.emit_log }
     i = i + 1
   }
   chunks = list.push(cur.chunks,

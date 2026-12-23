@@ -5,6 +5,28 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.5.0 — 2026-12-23（moufmt 格式化）
+
+每日进化第三期，工具链项。新增 `mouc fmt [--check]
+[-w|--write] file...`（`-` 读 stdin）：token 流重排而非
+AST 打印，注释与 f-string 插值逐字保留、只改 token 间
+空白；格式化前过真 lexer/parser，语法无效以编译器自身
+JSON 诊断拒绝，语义错误不挡。风格：2 空格缩进、续行
+多一级、`} else {`、规范间距、空行至多一、超 80 列在
+逗号/二元运算符后折行；作者断行其余保留（单行块不
+展开、已折行不合并，如实记为限制）。写回走既有
+io.write_dir(".") 能力并逐调用复查 containment，工作
+目录树外拒绝（E_IO_001），不新增能力面。fmt 只进
+selfhost，bootstrap 存档无此命令。
+
+证据：tests/run_fmt.sh 进 make test，全仓 115 个 .mou
+（107 个幂等 + token 序列等价 + AST 等价，8 个语法无效
+被拒绝）+ CLI 行为共 122 PASS；全仓 dogfood 格式化
+27 文件 +797/-658 行（净 +139，场景总行数仍 614）。
+验收：make test 544 PASS、make selfhost 613 PASS A/B
+逐字节一致。平台仍仅 Linux x86-64；1.0 兼容承诺内
+（无新错误码，复用 E_IO_001/E_LEX_*/E_PARSE_*）。
+
 ## v1.4.0 — 2026-12-22（保守式 mark-sweep GC）
 
 每日进化第二期，路线头号项内存回收。运行时新增保守式

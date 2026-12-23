@@ -23,7 +23,8 @@ fn fetch_page(net: Net, url: Str) -> Result<Str, Err> effects [net @limit=3]
 {
   let resp = net.get(url)?
   if resp.status != 200 {
-    return err(err.make("E_FETCH_002", "fetch returned HTTP " + resp.status.str))
+    return err(err.make("E_FETCH_002",
+      "fetch returned HTTP " + resp.status.str))
   }
   return ok(resp.body)
 }

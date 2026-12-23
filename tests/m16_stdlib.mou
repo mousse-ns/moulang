@@ -26,7 +26,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     "sha256-abc")
   f = check(f, hash.sha256(
-    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
     "sha256-56byte")
   f = check(f, hash.sha256(str.repeat("a", 1000000)) ==
@@ -37,7 +37,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, hash.sha1("abc") ==
     "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1-abc")
   f = check(f, hash.sha1(
-    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
     "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "sha1-56byte")
   f = check(f, hash.md5("") ==
     "d41d8cd98f00b204e9800998ecf8427e", "md5-empty")
@@ -69,7 +69,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "hmac-sha1-jefe")
   // base64 signature composition: hex digest -> raw bytes -> b64
   f = check(f, enc.base64_encode(enc.hex_decode(
-    hash.hmac_sha256("key",
+      hash.hmac_sha256("key",
       "The quick brown fox jumps over the lazy dog"))?) ==
     "97yD9DBThCSxMpjmqm+xQ+9NWaFJRhdZl0edvC0aPNg=", "hmac-b64-compose")
   // enc.base64: RFC 4648 vectors
@@ -136,16 +136,29 @@ fn main(caps: Caps) -> Result<Unit, Err>
   let q = "q=" + enc.url_encode("a b&c") + "&page=2"
   f = check(f, q == "q=a%20b%26c&page=2", "url-query-compose")
   // binary transparency: all 256 byte values through hex/base64/hash
-  let all = enc.hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
+  let all =
+    enc.hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
   f = check(f, all.len == 256, "binary-len")
   f = check(f, str.byte_at(all, 0) == 0 && str.byte_at(all, 255) == 255,
     "binary-nul-and-ff")
-  f = check(f, hash.sha256(all) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880", "binary-sha256")
-  f = check(f, enc.base64_encode(all) == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==", "binary-b64")
-  f = check(f, enc.base64_url_encode(all) == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_w", "binary-b64url")
+  f = check(f,
+    hash.sha256(all) ==
+    "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+    "binary-sha256")
+  f = check(f,
+    enc.base64_encode(all) ==
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==",
+    "binary-b64")
+  f = check(f,
+    enc.base64_url_encode(all) ==
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_w",
+    "binary-b64url")
   f = check(f, enc.base64_decode(enc.base64_encode(all))? == all,
     "binary-b64-roundtrip")
-  f = check(f, enc.hex_encode(all) == "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "binary-hex-roundtrip")
+  f = check(f,
+    enc.hex_encode(all) ==
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "binary-hex-roundtrip")
   // glob.match: component semantics
   f = check(f, gm("*.log", "a.log")?, "glob-star")
   f = check(f, !gm("*.log", "x/a.log")?, "glob-star-no-cross")
@@ -187,10 +200,12 @@ fn main(caps: Caps) -> Result<Unit, Err>
   f = check(f, !result.is_ok(glob.match("a/", "a")), "glob-err-trailing")
   f = check(f, !result.is_ok(glob.match("a//b", "a/b")), "glob-err-empty-comp")
   f = check(f, !result.is_ok(glob.match("../a", "a")), "glob-err-dotdot")
-  f = check(f, !result.is_ok(glob.match("a**b", "ab")), "glob-err-globstar-in-comp")
+  f = check(f, !result.is_ok(glob.match("a**b", "ab")),
+    "glob-err-globstar-in-comp")
   f = check(f, !result.is_ok(glob.match("***", "a")), "glob-err-triple-star")
   f = check(f, !result.is_ok(glob.match("[a-", "a")), "glob-err-class-open")
-  f = check(f, !result.is_ok(glob.match("[z-a]", "m")), "glob-err-class-reversed")
+  f = check(f, !result.is_ok(glob.match("[z-a]", "m")),
+    "glob-err-class-reversed")
   f = check(f, !result.is_ok(glob.match("[]", "]")), "glob-err-class-empty")
   caps.stdout.write("m16 failures=[" + f + "]\n")?
   return ok(unit)

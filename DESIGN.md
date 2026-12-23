@@ -938,3 +938,39 @@ mem_mb 32 通过）见 BENCH.md v1.4 节；回归
 tests/m18_gc_churn.mou 双后端 + 小阈值强压。下一步仍按
 路线：moufmt > LSP；增量/分代回收治自编译时间代价，
 排在 moufmt 之后评估。
+
+## v1.5.0（2026-12-23 每日进化）：moufmt 格式化
+
+路线下一项工具链。`mouc fmt [--check] [-w|--write] file...`
+（`-` 读 stdin 格式化到 stdout；--check 逐行列出会变的文件、
+有则退出 1；-w 原地写回）。决议：token 流重排而非 AST 打印
+——编译器 lexer 把 f-string 脱糖成拼接且丢注释，AST 打印
+必然丢这两样；fmt 因此自带原始扫描（selfhost/fmt.mou，
+注释与 f-string 为单个原子 token、字符串/数字/标识符文本
+永不改写），只改 token 间空白，token 序列等价由构造保证。
+格式化前先过真 lexer/parser（不解析 import、不做 sema），
+语法无效文件以编译器自身诊断拒绝（单行 JSON、原错误码），
+语义错误不挡格式化。风格以仓库现有代码采样为准：2 空格
+缩进、续行多一级、`} else {` 同行、运算符/逗号/冒号规范
+间距、空行至多一、行尾无空白、末尾单换行、超 80 列
+（按字节计）在括号内逗号后或顶层二元运算符后折行。
+作者断行其余保留：单行块不展开、已折行不合并（输项：
+把一整段挤在一行的代码 fmt 只修间距不重排结构；对齐式
+续行会被收成统一续行缩进；无候选折点的超长行如长字符串
+字面量原样保留）。权限面不扩：写回走既有
+io.write_dir(".") 能力、逐调用 containment 复查，工作目录
+树外文件拒绝写回（E_IO_001，明示）；读走既有
+io.read_dir("/")。fmt 只进 selfhost，bootstrap 存档无此
+命令；通用 usage 文案因此不动（cli parity 逐字节比对
+bootstrap），fmt 自带 usage。对等契约按 2026-12-21 政策：
+A==B 不动点 + 行为对等，make selfhost 全量仍绿。
+
+证据：tests/run_fmt.sh 进 make test——全仓 115 个 .mou
+文件（107 个可格式化：幂等 + 独立 tokenizer 验 token 序列
+逐字等价 + 原文件可编译时 AST 等价；8 个语法无效 err 文件
+被 JSON 诊断拒绝）+ 7 项 CLI 行为（--check/-w/stdin/usage/
+写回越界拒绝），共 122 PASS。dogfood：全仓一次性格式化
+27 个文件、+797/-658 行（净 +139 行，折行所致；场景程序
+总行数仍 614 不变），格式化后 make test 544 PASS、
+make selfhost 613 PASS A/B 逐字节一致。下一步仍按路线：
+LSP；增量/分代回收与 fmt 结构重排（展开单行块）排其后评估。

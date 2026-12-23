@@ -59,9 +59,9 @@ fn lx_keyword(word: Str) -> Int {
 struct LXR { toks: List<Tok>, i: Int, col: Int }
 
 fn lx_push(toks: List<Tok>, kind: Int, text: Str, line: Int, col: Int,
-           file: Str) -> List<Tok> {
+  file: Str) -> List<Tok> {
   return list.push(toks, Tok { kind: kind, text: text, line: line,
-                               col: col, file: file })
+    col: col, file: file })
 }
 // index just past a plain string starting at quote i, or -1
 fn lx_skip_string(src: Str, i: Int) -> Int {
@@ -98,8 +98,8 @@ fn lx_scan_brace(src: Str, i: Int) -> Int {
       j = e
     } else {
       if c == 102 && j + 1 < n && str.byte_at(src, j + 1) == 34 &&
-         !(j > 0 && (cm_is_alpha(str.byte_at(src, j - 1)) ||
-                     str.byte_at(src, j - 1) == 95)) {
+        !(j > 0 && (cm_is_alpha(str.byte_at(src, j - 1)) ||
+        str.byte_at(src, j - 1) == 95)) {
         let e = lx_skip_fstring(src, j)
         if e < 0 { return -1 }
         j = e
@@ -161,7 +161,7 @@ fn lx_skip_fstring(src: Str, i: Int) -> Int {
 // Returns the desugared tokens and the position just past the
 // closing quote.
 fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
-              i0: Int) -> LXR effects [io.write, sys]
+  i0: Int) -> LXR effects [io.write, sys]
   requires true
 {
   let n = src.len
@@ -177,14 +177,14 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
   while !done {
     if i >= n {
       dg_fatal(caps, "E_LEX_002", file, line, fcol, "closing quote",
-               "add a closing double quote",
-               "unterminated string literal")
+        "add a closing double quote",
+        "unterminated string literal")
     }
     let c = str.byte_at(src, i)
     if c == 10 {
       dg_fatal(caps, "E_LEX_002", file, line, fcol,
-               "closing quote on same line", "escape the newline as \\n",
-               "unterminated string literal")
+        "closing quote on same line", "escape the newline as \\n",
+        "unterminated string literal")
     }
     if c == 34 {
       if lit.len > 0 {
@@ -336,7 +336,7 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
             while scanning && i < n {
               let d = str.byte_at(src, i)
               if d == 34 || d == 92 || d == 123 || d == 125 ||
-                 d == 10 {
+                d == 10 {
                 scanning = false
               } else {
                 i = i + 1
@@ -420,7 +420,7 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
               }
               mut isfloat = 0
               if i < n && str.byte_at(src, i) == 46 && i + 1 < n &&
-                 cm_is_digit(str.byte_at(src, i + 1)) {
+                cm_is_digit(str.byte_at(src, i + 1)) {
                 isfloat = 1
                 i = i + 1
                 col = col + 1
@@ -451,9 +451,9 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                 while !closed {
                   if i >= n {
                     dg_fatal(caps, "E_LEX_002", file, line, scol,
-                             "closing quote",
-                             "add a closing double quote",
-                             "unterminated string literal")
+                      "closing quote",
+                      "add a closing double quote",
+                      "unterminated string literal")
                   }
                   let d = str.byte_at(src, i)
                   if d == 34 {
@@ -464,14 +464,15 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                   } else {
                     if d == 10 {
                       dg_fatal(caps, "E_LEX_002", file, line, scol,
-                               "closing quote on same line",
-                               "escape the newline as \\n",
-                               "unterminated string literal")
+                        "closing quote on same line",
+                        "escape the newline as \\n",
+                        "unterminated string literal")
                     }
                     if d == 92 {
                       has_esc = true
                       if i > span_start {
-                        chunks = list.push(chunks, str.slice(src, span_start, i))
+                        chunks = list.push(chunks, str.slice(src, span_start,
+                          i))
                       }
                       i = i + 1
                       col = col + 1
@@ -581,22 +582,28 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                               }
                             } else {
                               if c == 123 { kind = 24 } else {
-                              if c == 125 { kind = 25 } else {
-                              if c == 40 { kind = 26 } else {
-                              if c == 41 { kind = 27 } else {
-                              if c == 91 { kind = 28 } else {
-                              if c == 93 { kind = 29 } else {
-                              if c == 44 { kind = 30 } else {
-                              if c == 58 { kind = 31 } else {
-                              if c == 59 { kind = 32 } else {
-                              if c == 46 { kind = 33 } else {
-                              if c == 63 { kind = 34 } else {
-                              if c == 64 { kind = 36 } else {
-                              if c == 43 { kind = 44 } else {
-                              if c == 42 { kind = 46 } else {
-                              if c == 47 { kind = 47 } else {
-                              if c == 37 { kind = 48 }
-                              }}}}}}}}}}}}}}}
+                                if c == 125 { kind = 25 } else {
+                                  if c == 40 { kind = 26 } else {
+                                    if c == 41 { kind = 27 } else {
+                                      if c == 91 { kind = 28 } else {
+                                        if c == 93 { kind = 29 } else {
+                                          if c == 44 { kind = 30 } else {
+                                            if c == 58 { kind = 31 } else {
+                                              if c == 59 { kind = 32 } else {
+                                                if c == 46 { kind = 33 } else {
+                                                  if c ==
+                                                    63 { kind = 34 } else {
+                                                    if c ==
+                                                      64 { kind = 36 } else {
+                                                      if c ==
+                                                        43 { kind = 44 } else {
+                                                        if c ==
+                                                          42 { kind = 46 } else {
+                                                          if c ==
+                                                            47 { kind = 47 } else {
+                                                            if c ==
+                                                              37 { kind = 48 }
+                                                          } } } } } } } } } } } } } } }
                             }
                           }
                         }
@@ -606,10 +613,10 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                 }
                 if kind < 0 {
                   dg_fatal(caps, "E_LEX_001", file, line, scol,
-                           "valid token",
-                           "remove or replace this character",
-                           "unexpected character '" +
-                             str.slice(src, i, i + 1) + "'")
+                    "valid token",
+                    "remove or replace this character",
+                    "unexpected character '" +
+                    str.slice(src, i, i + 1) + "'")
                 }
                 toks = list.push(toks, Tok { kind: kind,
                   text: str.slice(src, i, i + plen), line: line,

@@ -148,8 +148,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   mut idone = false
   while !idone {
     let page = ipager.next_page()?
-    if option.is_none(page) { idone = true }
-    else { ipages = ipages + 1 }
+    if option.is_none(page) { idone = true } else { ipages = ipages + 1 }
   }
   f = check(f, ipages == 2, "int-nested-cursor")
 

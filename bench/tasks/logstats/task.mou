@@ -54,7 +54,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   while i < entries.len && names.len < n_files {
     let entry = entries[i]
     if str.slice(entry, 0, 4) == "log-" &&
-       str.slice(entry, entry.len - 4, entry.len) == ".txt" {
+      str.slice(entry, entry.len - 4, entry.len) == ".txt" {
       names = list.push(names, entry)
     }
     i = i + 1

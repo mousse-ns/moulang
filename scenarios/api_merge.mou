@@ -76,9 +76,9 @@ fn main(caps: Caps) -> Result<Unit, Err>
   summary = json.put(summary, "paid_cents",
     json.from_int(paid_cents))?
   summary = json.put(summary, "avg_paid_cents", json.from_float(
-    float.round(int.to_float(paid_cents) / int.to_float(paid), 2)))?
+      float.round(int.to_float(paid_cents) / int.to_float(paid), 2)))?
   summary = json.put(summary, "top_user", json.from_str(
-    option.or(names.get(top_id), "")))?
+      option.or(names.get(top_id), "")))?
   summary = json.put(summary, "top_user_cents",
     json.from_int(option.or(totals.get(top_id), 0)))?
   summary = json.put(summary, "region_cents", region_cents)?
