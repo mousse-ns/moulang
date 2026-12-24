@@ -42,6 +42,7 @@ static int64_t cpu_now_ms(void) { /* this process's CPU time */
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+int32_t mou_budget_tick = 1;
 void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes) {
   mou_budget.cpu_ms_limit = cpu_ms;
   mou_budget.mem_mb_limit = mem_mb;
@@ -49,18 +50,22 @@ void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes) {
   mou_budget.net_bytes_used = 0;
   mou_budget.mem_bytes_used = 0;
   mou_budget.start_cpu_ms = cpu_now_ms();
+  mou_budget_tick = cpu_ms < 0 ? 1073741823 : 1;
 }
 /* M8: amortized cpu checks. clock_gettime(CLOCK_PROCESS_CPUTIME_ID)
    is not on the vDSO fast path (~0.85us), and checkpoints sit on
    function entry, every while iteration and inside str.find/sort;
    reading the clock at every one made text processing 68x slower
    than Python (BENCH.md). Only every 1024th checkpoint reads the
-   clock: overrun detection lags by at most 1023 checkpoints. The
-   first checkpoint always checks, so cpu_ms: 0 still fails fast. */
-static uint64_t mou_checkpoint_count;
-void mou_budget_checkpoint(void) {
-  if (mou_budget.cpu_ms_limit < 0) return;
-  if ((mou_checkpoint_count++ & 1023) != 0) return;
+   clock: overrun detection lags by at most 1023 checkpoints.
+   mou_budget_tick starts at 1 when cpu_ms >= 0 so the first check
+   runs immediately (cpu_ms: 0 fails fast). */
+void mou_budget_check_now(void) {
+  if (mou_budget.cpu_ms_limit < 0) {
+    mou_budget_tick = 1073741823;
+    return;
+  }
+  mou_budget_tick = 1024;
   int64_t used = cpu_now_ms() - mou_budget.start_cpu_ms;
   if (used > mou_budget.cpu_ms_limit) {
     char msg[256], exp[64];
@@ -72,13 +77,28 @@ void mou_budget_checkpoint(void) {
     mou_panic_expected("E_BUDGET", msg, exp);
   }
 }
+void mou_budget_checkpoint(void) {
+  if (mou_budget.cpu_ms_limit < 0) return;
+  if (--mou_budget_tick <= 0) mou_budget_check_now();
+}
 
-/* M8 runtime diagnostics: generated code stores the current call
-   site (capability/module/loop/function entry) into these globals
-   before the operation, so panics and propagated Err values carry
-   file/line/col like compile-time diagnostics do. */
+/* M8 runtime diagnostics: compact MouDiagSite pointer overrides the
+   legacy globals whenever non-NULL (legacy globals kept for Stage-0
+   bootstrap/mouc compatibility). */
+const MouDiagSite *mou_diag_site = NULL;
 const char *mou_diag_file = "";
 int64_t mou_diag_line, mou_diag_col;
+static void mou_diag_current(const char **file, int64_t *line, int64_t *col) {
+  if (mou_diag_site) {
+    *file = mou_diag_site->file ? mou_diag_site->file : "";
+    *line = mou_diag_site->line;
+    *col = mou_diag_site->col;
+  } else {
+    *file = mou_diag_file;
+    *line = mou_diag_line;
+    *col = mou_diag_col;
+  }
+}
 /* site captured when the most recent runtime Err was created */
 static const char *mou_err_file = "";
 static int64_t mou_err_line, mou_err_col;
@@ -172,11 +192,14 @@ static void json_escape_out(const char *s, int64_t len) {
 static void mou_handles_cleanup(void); /* round 6, defined with io */
 _Noreturn void mou_panic_expected(const char *code, const char *message,
                                   const char *expected) {
+  const char *dfile;
+  int64_t dline, dcol;
+  mou_diag_current(&dfile, &dline, &dcol);
   fputs("{\"code\":\"", stderr); fputs(code, stderr);
   fputs("\",\"level\":\"error\",\"file\":\"", stderr);
-  json_escape_out(mou_diag_file, (int64_t)strlen(mou_diag_file));
+  json_escape_out(dfile, (int64_t)strlen(dfile));
   fprintf(stderr, "\",\"line\":%lld,\"col\":%lld,\"message\":\"",
-          (long long)mou_diag_line, (long long)mou_diag_col);
+          (long long)dline, (long long)dcol);
   json_escape_out(message, (int64_t)strlen(message));
   fputs("\",\"expected\":\"", stderr);
   json_escape_out(expected ? expected : "",
@@ -451,6 +474,8 @@ static void *mou_alloc_uninit(size_t n) {
       }
     }
   }
+  if (want > SIZE_MAX - 32)
+    mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   size_t actual_cap = (want + 15) & ~(size_t)15;
   char *base = arena_bump(actual_cap + 16);
   if (!base) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
@@ -1237,12 +1262,13 @@ static MouMapNode *map_rotate_l(MouMapNode *n) {
   r->l = n;
   return r;
 }
-/* persistent insert/update; *added set when the key is new */
+/* persistent insert/update; *added set when the key is new;
+   key bytes are copied on insert so borrowed stream views remain valid */
 static MouMapNode *map_put_rec(MouMapNode *n, MouStr key, MouVal v,
                                uint64_t prio, int *added) {
   if (!n) {
     MouMapNode *c = mou_alloc(sizeof(MouMapNode));
-    c->key = key;
+    c->key = mou_str_copy(key);
     c->val = v;
     c->prio = prio;
     *added = 1;
@@ -1596,9 +1622,7 @@ MouResult mou_err_result_expected(const char *code, const char *message,
      M10: expected (declared scope / limit description) rides along
      the same channel; it is diagnostic metadata, not part of the
      Err value programs can inspect. */
-  mou_err_file = mou_diag_file;
-  mou_err_line = mou_diag_line;
-  mou_err_col = mou_diag_col;
+  mou_diag_current(&mou_err_file, &mou_err_line, &mou_err_col);
   snprintf(mou_err_code, sizeof mou_err_code, "%s", code);
   snprintf(mou_err_expected, sizeof mou_err_expected, "%s",
            expected ? expected : "");
@@ -7381,24 +7405,29 @@ static int re_pike_next_gen(int n) {
   }
   return re_pike_gen;
 }
-static MouList re_build_caps_list(const ReProg *prog, MouStr text,
-                                  int64_t ms, int64_t me,
+static void re_fill_caps_list_buf(MouVal *items, const ReProg *prog,
+                                  MouStr text, int64_t ms, int64_t me,
                                   const int64_t *best) {
-  MouList out = mou_list_new();
-  int64_t cnt = prog->ngroups + 1;
-  out.items = mou_alloc_uninit(sizeof(MouVal) * (size_t)cnt);
-  out.cap = cnt;
-  out.items[out.len++] = mou_box_str(mou_str_slice(text, ms, me));
+  items[0] = mou_box_str(mou_str_slice(text, ms, me));
   for (int g = 1; g <= prog->ngroups; g++) {
     MouStr part = mou_str_lit("", 0);
     if (best && best[2 * g] >= 0 && best[2 * g + 1] >= best[2 * g])
       part = mou_str_slice(text, best[2 * g], best[2 * g + 1]);
-    out.items[out.len++] = mou_box_str(part);
+    items[g] = mou_box_str(part);
   }
+}
+static MouList re_build_caps_list(const ReProg *prog, MouStr text,
+                                  int64_t ms, int64_t me,
+                                  const int64_t *best) {
+  int64_t cnt = prog->ngroups + 1;
+  MouVal *items = mou_alloc_uninit(sizeof(MouVal) * (size_t)cnt);
+  re_fill_caps_list_buf(items, prog, text, ms, me, best);
+  MouList out = {items, cnt, cnt};
   return out;
 }
-static MouList re_extract_captures(ReProg *prog, MouStr text,
-                                   int64_t ms, int64_t me) {
+static void re_extract_captures_raw(ReProg *prog, MouStr text,
+                                    int64_t ms, int64_t me,
+                                    int64_t **best_out) {
   int ncaps = 2 * (prog->ngroups + 1);
   re_pike_ensure(prog->n);
   RePike pk = {prog, text, re_pike_visited_buf, re_pike_stack_buf,
@@ -7440,6 +7469,12 @@ static MouList re_extract_captures(ReProg *prog, MouStr text,
     if (cn == 0) break;
     if ((pos & 4095) == 0 && pos > ms) mou_budget_checkpoint();
   }
+  *best_out = best;
+}
+static MouList re_extract_captures(ReProg *prog, MouStr text,
+                                   int64_t ms, int64_t me) {
+  int64_t *best = NULL;
+  re_extract_captures_raw(prog, text, ms, me, &best);
   return re_build_caps_list(prog, text, ms, me, best);
 }
 /* Single-pass search + capture extraction for anchored_bol patterns.
@@ -7516,6 +7551,39 @@ MouResult mou_re_captures(MouStr text, MouStr pattern) {
     return mou_result_ok(mou_box_list(mou_list_new()));
   return mou_result_ok(
       mou_box_list(re_extract_captures(&prog, text, ms, me)));
+}
+/* Zero-allocation borrowed capture extraction: reuses static list
+   header and item array (outside GC blocks; views point into `text`,
+   invalidated by the next re.captures_borrowed call). cap == len so
+   list.push allocates a fresh copy instead of mutating static storage. */
+static MouVal re_cap_b_items[RE_MAX_GROUPS + 1];
+static MouList re_cap_b_list;
+MouResult mou_re_captures_borrowed(MouStr text, MouStr pattern) {
+  ReProg prog;
+  MouResult r = re_build(pattern, &prog);
+  if (!r.ok) return r;
+  int64_t ms = 0, me = -1;
+  int64_t *best = NULL;
+  int found = 0;
+  if (prog.anchored_bol) {
+    found = re_search_and_captures_anchored(&prog, text, &me, &best);
+  } else if (re_search(&prog, text, 0, &ms, &me)) {
+    re_extract_captures_raw(&prog, text, ms, me, &best);
+    found = 1;
+  }
+  if (!found) {
+    re_cap_b_list = mou_list_new();
+  } else {
+    int64_t cnt = prog.ngroups + 1;
+    re_fill_caps_list_buf(re_cap_b_items, &prog, text, ms, me, best);
+    re_cap_b_list = (MouList){re_cap_b_items, cnt, cnt};
+  }
+  MouVal v;
+  memset(&v, 0, sizeof v);
+  v.tag = MOU_TAG_LIST;
+  v.ptr = &re_cap_b_list;
+  v.size = sizeof(MouList);
+  return mou_result_ok(v);
 }
 MouResult mou_re_find_captures(MouStr text, MouStr pattern) {
   ReProg prog;
@@ -7799,7 +7867,7 @@ static MouMapNode *map_bump_rec(MouMapNode *n, MouStr key, int64_t by,
                                 int *added) {
   if (!n) {
     MouMapNode *c = mou_alloc(sizeof(MouMapNode));
-    c->key = key;
+    c->key = mou_str_copy(key);
     c->val = mou_box_int(by);
     c->prio = mou_key_hash(key);
     *added = 1;
@@ -8670,7 +8738,7 @@ static void hash_block(HashCtx *c, const unsigned char *p) {
 }
 static MouStr hex_of(const unsigned char *data, size_t len) {
   static const char hexd[] = "0123456789abcdef";
-  char *buf = mou_alloc(len * 2 + 1);
+  char *buf = mou_alloc_uninit(len * 2 + 1);
   for (size_t i = 0; i < len; i++) {
     buf[i * 2] = hexd[data[i] >> 4];
     buf[i * 2 + 1] = hexd[data[i] & 15];
@@ -10070,6 +10138,17 @@ void mou_asm_cap_io_read_dir_walk(MouVal *out, MouVal *cap,
 void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat) {
   MouStr x = text->s, p = pat->s;
   *out = mou_box_result(mou_re_captures(x, p));
+}
+void mou_asm_re_captures_borrowed(MouVal *out, MouVal *text, MouVal *pat) {
+  static MouResult re_cap_b_res;
+  MouStr x = text->s, p = pat->s;
+  re_cap_b_res = mou_re_captures_borrowed(x, p);
+  MouVal v;
+  memset(&v, 0, sizeof v);
+  v.tag = MOU_TAG_RESULT;
+  v.ptr = &re_cap_b_res;
+  v.size = sizeof(MouResult);
+  *out = v;
 }
 void mou_asm_re_find_captures(MouVal *out, MouVal *text,
                               MouVal *pat) {

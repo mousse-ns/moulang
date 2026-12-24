@@ -1,0 +1,143 @@
+// Verify borrowed Reader views (next_line, next_lines, read_chunk, and
+// slices thereof) remain intact when used as map keys across buffer reuse,
+// reader close, and GC cycles, AND verify re.captures_borrowed semantics.
+// Run in a scratch cwd so temporary files stay out of the repo root.
+program m19_borrowed_and_capb {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+
+  // 1. next_line + slice: second line overwrites h->line, then close() frees it.
+  caps.out_dir.write_atomic("lines.txt",
+    "k_alpha:1\nZZZZZZZZZZZZZZZZZZZZ\nk_alpha:2\n")?
+  mut m_put: Map<Str, Int> = map.empty()
+  mut m_bump: Map<Str, Int> = map.empty()
+  mut m_pip: Map<Str, Int> = map.empty()
+  mut m_bip: Map<Str, Int> = map.empty()
+  mut interned = ""
+  let r1 = caps.inp.open_reader("lines.txt")?
+  let l1 = option.or(r1.next_line()?, "")
+  let k1 = str.slice(l1, 0, 7)
+  m_put = map.put(m_put, k1, 10)
+  m_bump = map.bump(m_bump, k1, 1)
+  m_pip = map.put_in_place(m_pip, k1, 20)
+  m_bip = map.bump_in_place(m_bip, k1, 2)
+  interned = str.intern(k1)
+  let l2 = option.or(r1.next_line()?, "")
+  f = check(f, str.starts_with(l2, "ZZZ"), "line-overwrite")
+  let l3 = option.or(r1.next_line()?, "")
+  let k3 = str.slice(l3, 0, 7)
+  m_put = map.put(m_put, k3, 11)
+  m_bump = map.bump(m_bump, k3, 3)
+  m_pip = map.put_in_place(m_pip, k3, 21)
+  m_bip = map.bump_in_place(m_bip, k3, 4)
+  r1.close()?
+  let _churn = str.repeat("Q", 4096)
+  f = check(f, option.or(m_put.get("k_alpha"), -1) == 11, "next_line-put")
+  f = check(f, option.or(m_bump.get("k_alpha"), -1) == 4, "next_line-bump")
+  f = check(f, option.or(m_pip.get("k_alpha"), -1) == 21, "next_line-pip")
+  f = check(f, option.or(m_bip.get("k_alpha"), -1) == 6, "next_line-bip")
+  f = check(f, interned == "k_alpha", "next_line-intern")
+
+  // 2. next_lines: multiple chunks (>64KiB) force compaction/reuse of h->chunk.
+  let pad = str.repeat("P", 70000)
+  caps.out_dir.write_atomic("chunks.txt",
+    "c_beta=1\n" + pad + "\nYYYYYYYY\n")?
+  mut c_put: Map<Str, Int> = map.empty()
+  mut c_bump: Map<Str, Int> = map.empty()
+  mut c_pip: Map<Str, Int> = map.empty()
+  mut c_bip: Map<Str, Int> = map.empty()
+  let r2 = caps.inp.open_reader("chunks.txt")?
+  let b1 = r2.next_lines(1)?
+  let ck1 = str.slice(b1[0], 0, 6)
+  c_put = map.put(c_put, ck1, 7)
+  c_bump = map.bump(c_bump, ck1, 5)
+  c_pip = map.put_in_place(c_pip, ck1, 8)
+  c_bip = map.bump_in_place(c_bip, ck1, 6)
+  let b2 = r2.next_lines(1)?
+  f = check(f, b2.len == 1 && b2[0].len == 70000, "next_lines-chunk2")
+  let b3 = r2.next_lines(1)?
+  f = check(f, b3.len == 1 && b3[0] == "YYYYYYYY", "next_lines-chunk3")
+  r2.close()?
+  f = check(f, option.or(c_put.get("c_beta"), -1) == 7, "next_lines-put")
+  f = check(f, option.or(c_bump.get("c_beta"), -1) == 5, "next_lines-bump")
+  f = check(f, option.or(c_pip.get("c_beta"), -1) == 8, "next_lines-pip")
+  f = check(f, option.or(c_bip.get("c_beta"), -1) == 6, "next_lines-bip")
+
+  // 3. read_chunk: second read overwrites h->line, then close() frees it.
+  caps.out_dir.write_atomic("raw.txt", "r_gamma!XXXXXXXXXXXXXXXX")?
+  mut h_put: Map<Str, Int> = map.empty()
+  mut h_bump: Map<Str, Int> = map.empty()
+  mut h_pip: Map<Str, Int> = map.empty()
+  mut h_bip: Map<Str, Int> = map.empty()
+  let r3 = caps.inp.open_reader("raw.txt")?
+  let ch1 = option.or(r3.read_chunk(8)?, "")
+  let hk1 = str.slice(ch1, 0, 7)
+  h_put = map.put(h_put, hk1, 3)
+  h_bump = map.bump(h_bump, hk1, 9)
+  h_pip = map.put_in_place(h_pip, hk1, 4)
+  h_bip = map.bump_in_place(h_bip, hk1, 10)
+  let ch2 = option.or(r3.read_chunk(16)?, "")
+  f = check(f, str.starts_with(ch2, "XXX"), "read_chunk-overwrite")
+  r3.close()?
+  let _churn2 = str.repeat("W", 4096)
+  f = check(f, option.or(h_put.get("r_gamma"), -1) == 3, "read_chunk-put")
+  f = check(f, option.or(h_bump.get("r_gamma"), -1) == 9, "read_chunk-bump")
+  f = check(f, option.or(h_pip.get("r_gamma"), -1) == 4, "read_chunk-pip")
+  f = check(f, option.or(h_bip.get("r_gamma"), -1) == 10, "read_chunk-bip")
+
+  // 4. Key-list iteration matches owned strings (not corrupted bytes).
+  let ks = map.keys(m_put)
+  f = check(f, ks.len == 1 && ks[0] == "k_alpha", "m_put-keys")
+  let cks = map.keys(c_bump)
+  f = check(f, cks.len == 1 && cks[0] == "c_beta", "c_bump-keys")
+  let hks = map.keys(h_put)
+  f = check(f, hks.len == 1 && hks[0] == "r_gamma", "h_put-keys")
+
+  // 5. re.captures_borrowed: groups, unanchored, no-match, str.copy,
+  //    list.push non-mutation, and E_RE_001 on invalid regex.
+  let c1 = re.captures_borrowed(
+    "2026-12-24 ERROR code=42",
+    "^(\\d{4}-\\d{2}-\\d{2}) (\\w+) code=(\\d+)$")?
+  f = check(f, c1.len == 4, "capb-len")
+  f = check(f, c1[0] == "2026-12-24 ERROR code=42" && c1[1] == "2026-12-24" &&
+    c1[2] == "ERROR" && c1[3] == "42", "capb-groups")
+  let kept = str.copy(c1[2])
+  let pushed = list.push(c1, "extra")
+  f = check(f, pushed.len == 5 && pushed[4] == "extra", "capb-push")
+
+  let c2 = re.captures_borrowed("prefix id=99 suffix", "id=(\\d+)")?
+  f = check(f, c2.len == 2 && c2[0] == "id=99" && c2[1] == "99",
+    "capb-unanchored")
+  f = check(f, kept == "ERROR", "capb-str-copy-kept")
+  f = check(f, pushed.len == 5 && pushed[4] == "extra", "capb-pushed-stable")
+
+  let c3 = re.captures_borrowed("nothing here", "\\d+")?
+  f = check(f, c3.len == 0, "capb-nomatch")
+
+  let bad = re.captures_borrowed("abc", "[unclosed")
+  f = check(f, !result.is_ok(bad), "capb-invalid-err")
+  let be = result.error(bad)
+  f = check(f, option.is_some(be) && option.unwrap(be).code == "E_RE_001",
+    "capb-invalid-code")
+
+  caps.stdout.write(f"m19 failures=[{f}]\n")?
+  if f != "" {
+    return err(err.make("E_TEST", f))
+  }
+  return ok(unit)
+}
