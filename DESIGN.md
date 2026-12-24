@@ -974,3 +974,92 @@ A==B 不动点 + 行为对等，make selfhost 全量仍绿。
 总行数仍 614 不变），格式化后 make test 544 PASS、
 make selfhost 613 PASS A/B 逐字节一致。下一步仍按路线：
 LSP；增量/分代回收与 fmt 结构重排（展开单行块）排其后评估。
+
+## v1.6.0（2026-12-24 每日进化）：极简 LSP + 诊断捕获
+
+路线下一项工具链。`mouc lsp`：stdio 上的 Language Server
+（JSON-RPC，Content-Length 分帧，大小写不敏感、忽略
+Content-Type、CRLF），selfhost/lsp.mou 用 Moulang 自己写
+（同 fmt 先例；bootstrap 存档无此命令，通用 usage 不动
+保 cli parity）。方法面：initialize（textDocumentSync=1
+全量、documentFormattingProvider、documentSymbolProvider、
+serverInfo 带版本）、initialized、shutdown（回 null，之后
+请求 -32600）、exit（shutdown 后 0、未 shutdown 1）、未知
+请求 -32601、未知通知与 $/cancelRequest 忽略、initialize
+前请求 -32002。didOpen/didChange（全量）/didClose 维护
+打开文档表，每次 open/change 跑真 lexer/parser/sema，
+publishDiagnostics 带 version，didClose 发空诊断清除；
+formatting 复用 fmt 核心返回单个全文档 TextEdit；
+documentSymbol 给顶层 program/struct/fn（kind 2/23/12）。
+
+核心架构改动先行：编译器诊断从致命退出改成可捕获的值。
+现状 dg_fatal 打印单行 JSON 后 sys.exit(1)，sema 的
+sm_diag 直写 stderr 且 20 错误退出；LSP 长驻进程必须对
+坏文档报诊断后继续服务。决议：cap 标志值线程化——
+lexer 返回 LXR{diags}（首错即返回）、parser 的 PS 带
+diags 且首错跳 EOF（ps_advance 在 EOF 钳制、后续 expect
+返回 dummy、两个 !check('}') 循环加 diags 守卫，防死
+循环）、loader 的 Err 携带 dg_encode 编码的诊断、sema
+的 SS 累积 diags（保留前 20 条，镜像 CLI 打印 20 条后
+退出的截止，之后丢弃但继续遍历有限 AST）、fmt 返回
+FMR{diags}。cap=0 的普通 CLI 模式行为逐字节不变：同
+诊断 JSON、同退出码、同顺序，make test / make selfhost
+既有断言即证据，未改测试迁就。明确不用 setjmp/长跳转、
+哨兵文件、子进程重跑自己；不新增 proc 或任何能力面，
+权限模型（capabilities 显式传递、逐调用复查）不削弱：
+stdin 走既有 io.read_dir("/") 的 dev/stdin Reader，
+stdout 走 io.write("/dev/stdout")，源码走既有读 cap。
+build 路径的 dg_fatal（E_BUILD_*、vm_validate）不进捕获
+面，LSP 永不调用，仍是 CLI 致命诊断。
+
+记录的选择：expected/fix_hint/candidates/chain 拼进
+LSP diagnostic message（不做 relatedInformation）；
+range 由 1-based 字节列换算 UTF-16 code units（BMP
+中文 1 unit、astral 2 units，测试覆盖），end = start+1；
+severity error=1、warning=2；只把属于该文档的诊断发到
+其 URI，import 文件的诊断发布到该文件自己的 file URI，
+消失时发空诊断清除（逐文档记 published 表）；主文档
+用内存文本、import 读磁盘，导入约束（目录树内、realpath
+复查）与 CLI 相同；非 file URI（untitled:）可打开检查
+但 import 不解析，报 E_IMPORT_001 并明示保存为文件；
+file URI 百分号解码含中文路径；formatting 对语法无效
+文档返回空数组（不回 error）；畸形 JSON 回 -32700 并
+继续服务，缺失/非法/超大（>16MiB）Content-Length 是
+不可恢复分帧错误，回 -32700 后退出 1；EOF 无 exit
+通知按未 shutdown 退出 1（已 shutdown 为 0）。
+
+预算评估：mouc 程序 budget cpu_ms 600000 不动——它是
+进程 CPU 时间（CLOCK_PROCESS_CPUTIME_ID），空闲等输入
+不烧；代价是会话累计检查 CPU 上限 600s，记为已知输项。
+调 budget 会影响所有模式且无场景证据，不悄悄改语义。
+
+证据：tests/run_lsp.sh（python3 客户端驱动真实
+./mouc lsp）进 make test，28 PASS：握手与 capabilities、
+好文档零诊断、语法错 code/位置、语义错、didChange
+修复清空、import 诊断 URI、中文路径 import、untitled
+import 诊断、UTF-16 astral 列、formatting 可应用且
+幂等、语法无效 formatting 空数组、documentSymbol、
+未知方法 -32601、畸形 JSON 后存活、err 语料 36 文件
+全量过捕获模式不挂不死、多文档（含坏文档）进程存活、
+shutdown/exit 退出码、坏分帧/超大消息 prompt 退出。
+dogfood：打开 selfhost/main.mou（真实大文件 + 全部
+import）零诊断、18 个顶层符号。验收：make test
+573 PASS、make selfhost 613 PASS A/B 逐字节一致。
+真用：当日另用 Moulang 写本地仓库统计脚本（近 30 提交
+作者/文件分布，留本地不进仓库），撞到三处摩擦——
+Result 无 or/unwrap_or（容错默认值形态无入口，与
+Option 不对称）、无 str.rfind、模块函数误写时 fix_hint
+整段倒标准库目录且不提示方法形；加上本轮 LSP 撞到的
+Reader.read_chunk 精确填充语义（header 被迫逐字节读，
+无「有多少读多少」的流式读入口），四处都记为语言优化
+候选证据，本轮不顺手改语言面。
+
+输项如实：只全量同步（无增量）；无 hover/completion/
+definition/references；单线程顺序处理，一份大文档检查
+期间不响应其他请求；无 workspace 文件监听，import
+文件在磁盘变化后要等主文档下一次 open/change 才重查；
+诊断 range end 是 start+1 的近似（无 token 长度信息）；
+会话 600s CPU 上限；header 逐字节读（小，但每字节一次
+read_chunk 调用）。下一步按路线评估：增量/分代回收治
+自编译时间、fmt 结构重排、以及上述摩擦（Result.or、
+str.rfind、read_chunk 非阻塞形）哪个先有场景证据。

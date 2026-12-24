@@ -5,6 +5,44 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.6.0 — 2026-12-24（极简 LSP）
+
+每日进化第四期，工具链路线项。新增 `mouc lsp`：stdio
+上的 Language Server（JSON-RPC，Content-Length 分帧），
+用 Moulang 自己写（selfhost/lsp.mou，同 fmt 先例；
+bootstrap 存档无此命令，通用 usage 不动保 cli parity）。
+全量同步、publishDiagnostics（真 lexer/parser/sema +
+import 解析，主文档内存文本、import 读磁盘、约束同
+CLI）、formatting（复用 fmt 核心）、documentSymbol
+（顶层 program/struct/fn）；UTF-16 列换算含 astral；
+import 文件诊断发布到其 URI 并在消失时清除；untitled
+文档可查但 import 不解析（E_IMPORT_001）；畸形 JSON
+回 -32700 继续服务，缺失/超大 Content-Length 回错后
+退出 1。
+
+核心架构改动：编译器诊断从致命退出改成可捕获的值。
+cap=1 捕获模式值线程化贯穿 lexer（LXR.diags）/parser
+（PS.diags，首错跳 EOF 防死循环）/loader（Err 携带编码
+诊断）/sema（SS 累积 diags，保留前 20 条镜像 CLI 截止）
+/fmt；cap=0 的 CLI 模式诊断 JSON、退出码、顺序逐字节
+不变（make test/selfhost 既有断言为证）。无 setjmp、无
+哨兵文件、无子进程重跑、无新能力面（stdin/stdout/源码
+全走既有 caps，逐调用复查不变）；无新语法/错误码。
+
+证据：tests/run_lsp.sh（python3 客户端驱动真实
+./mouc lsp）进 make test，28 PASS——握手/capabilities、
+好/语法错/语义错文档诊断、didChange 清除、import 与
+中文路径、UTF-16 astral 列、formatting 幂等、符号、
+未知方法、畸形 JSON 后存活、err 语料 36 文件全量过
+捕获模式不挂、dogfood 打开 selfhost/main.mou 零诊断
+18 符号、shutdown/exit 退出码、坏分帧退出。验收：
+make test 573 PASS、make selfhost 613 PASS A/B
+逐字节一致。输项：只全量同步、无 hover/completion/
+definition、单线程顺序处理、会话上限 600s 进程 CPU
+（budget 不动，空闲不计）；Reader.read_chunk 精确填充
+语义迫使 header 逐字节读（无「有多少读多少」入口，
+记为语言摩擦）。平台仍仅 Linux x86-64，1.0 兼容承诺内。
+
 ## v1.5.0 — 2026-12-23（moufmt 格式化）
 
 每日进化第三期，工具链项。新增 `mouc fmt [--check]

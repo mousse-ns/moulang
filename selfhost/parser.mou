@@ -2,7 +2,13 @@
 // State PS threads the token position and the node table; each parse
 // function returns PR { ps, node } with the node created bottom-up.
 
-struct PS { pos: Int, nodes: List<Node>, fors: Int }
+// end = index of the EOF token; cap=1 is capture mode (LSP):
+// the first diagnostic is recorded in diags and pos jumps to EOF,
+// so every parse loop unwinds without hanging and later expects
+// return dummies. cap=0 keeps the CLI behavior: dg_fatal emits
+// the same JSON line and exits 1, byte-identical to bootstrap.
+struct PS { pos: Int, nodes: List<Node>, fors: Int, end: Int,
+  cap: Int, diags: List<Diag> }
 struct PR { ps: PS, node: Int }
 struct MR { ps: PS, hit: Int }
 struct ER { ps: PS, tok: Tok }
@@ -13,7 +19,26 @@ fn ps_check(toks: List<Tok>, ps: PS, kind: Int) -> Bool {
   return toks[ps.pos].kind == kind
 }
 fn ps_advance(ps: PS) -> PS {
-  return PS { pos: ps.pos + 1, nodes: ps.nodes, fors: ps.fors }
+  mut pos = ps.pos + 1
+  if pos > ps.end { pos = ps.end }
+  return PS { pos: pos, nodes: ps.nodes, fors: ps.fors, end: ps.end,
+    cap: ps.cap, diags: ps.diags }
+}
+fn ps_fail(caps: Caps, ps: PS, code: Str, file: Str, line: Int,
+  col: Int, expected: Str, fix: Str, msg: Str) -> PS
+  effects [io.write, sys]
+  requires true
+{
+  if ps.cap == 0 {
+    dg_fatal(caps, code, file, line, col, expected, fix, msg)
+  }
+  mut diags = ps.diags
+  if diags.len == 0 {
+    diags = [dg_make("error", code, file, line, col, msg, expected,
+      fix, "[]", "", 0)]
+  }
+  return PS { pos: ps.end, nodes: ps.nodes, fors: ps.fors,
+    end: ps.end, cap: ps.cap, diags: diags }
 }
 fn ps_match(toks: List<Tok>, ps: PS, kind: Int) -> MR {
   if ps_check(toks, ps, kind) {
@@ -46,11 +71,13 @@ fn ps_expect(caps: Caps, toks: List<Tok>, ps: PS, kind: Int,
   requires true
 {
   let t = ps_cur(toks, ps)
+  if ps.diags.len > 0 { return ER { ps: ps, tok: t } }
   if t.kind != kind {
-    dg_fatal(caps, "E_PARSE_001", t.file, t.line, t.col,
-      ps_tok_name(kind), fix,
+    let failed = ps_fail(caps, ps, "E_PARSE_001", t.file, t.line,
+      t.col, ps_tok_name(kind), fix,
       "expected " + ps_tok_name(kind) + ", found " +
       ps_tok_name(t.kind) + " '" + t.text + "'")
+    return ER { ps: failed, tok: t }
   }
   return ER { ps: ps_advance(ps), tok: t }
 }
@@ -72,7 +99,8 @@ fn ps_node(ps: PS, kind: Int, text: Str, has_text: Int, tok: Tok,
     line: tok.line, col: tok.col, file: tok.file,
     kids: kids }
   let nodes = list.push(ps.nodes, node)
-  return PR { ps: PS { pos: ps.pos, nodes: nodes, fors: ps.fors },
+  return PR { ps: PS { pos: ps.pos, nodes: nodes, fors: ps.fors,
+    end: ps.end, cap: ps.cap, diags: ps.diags },
     node: nodes.len - 1 }
 }
 
@@ -155,11 +183,11 @@ fn ps_program_decl(caps: Caps, toks: List<Tok>, ps: PS) -> PR
     "open the program block with '{'")
   cur = er2.ps
   mut kids: List<Int> = []
-  while !ps_check(toks, cur, 25) {
+  while !ps_check(toks, cur, 25) && cur.diags.len == 0 {
     let t = ps_cur(toks, cur)
     if t.kind == 0 {
-      dg_fatal(caps, "E_PARSE_002", t.file, t.line, t.col, "'}'",
-        "close the program block", "unterminated program block")
+      cur = ps_fail(caps, cur, "E_PARSE_002", t.file, t.line,
+        t.col, "'}'", "close the program block", "unterminated program block")
     }
     if t.kind == 6 || t.kind == 7 {
       cur = ps_advance(cur)
@@ -176,8 +204,8 @@ fn ps_program_decl(caps: Caps, toks: List<Tok>, ps: PS) -> PR
       cur = sec.ps
       kids = list.push(kids, sec.node)
     } else {
-      dg_fatal(caps, "E_PARSE_003", t.file, t.line, t.col,
-        "budget or caps section",
+      cur = ps_fail(caps, cur, "E_PARSE_003", t.file, t.line,
+        t.col, "budget or caps section",
         "a program block contains only budget { ... } and caps { ... }",
         "unexpected '" + t.text + "' in program block")
     }
@@ -196,11 +224,10 @@ fn ps_struct_decl(caps: Caps, toks: List<Tok>, ps: PS) -> PR
   cur = er.ps
   if er.tok.text.len == 0 ||
     !cm_is_upper(str.byte_at(er.tok.text, 0)) {
-    dg_fatal(caps, "E_PARSE_001", er.tok.file, er.tok.line, er.tok.col,
-      "capitalized struct name",
+    cur = ps_fail(caps, cur, "E_PARSE_001", er.tok.file, er.tok.line,
+      er.tok.col, "capitalized struct name",
       "struct names start with an uppercase letter, e.g. Point",
-      "struct name '" + er.tok.text +
-      "' must start with an uppercase letter")
+      "struct name '" + er.tok.text + "' must start with an uppercase letter")
   }
   let er2 = ps_expect(caps, toks, cur, 24, "open the struct body with '{'")
   cur = er2.ps
@@ -305,9 +332,8 @@ fn ps_fn(caps: Caps, toks: List<Tok>, ps: PS) -> PR
           let lim = ps_expect(caps, toks, cur, 1, "write limit=N after '@'")
           cur = lim.ps
           if lim.tok.text != "limit" {
-            dg_fatal(caps, "E_PARSE_004", lim.tok.file, lim.tok.line,
-              lim.tok.col, "limit",
-              "effect budgets are written @limit=N",
+            cur = ps_fail(caps, cur, "E_PARSE_004", lim.tok.file, lim.tok.line,
+              lim.tok.col, "limit", "effect budgets are written @limit=N",
               "unknown effect annotation '@" + lim.tok.text + "'")
           }
           let ea = ps_expect(caps, toks, cur, 37, "write @limit=N")
@@ -456,7 +482,8 @@ fn ps_stmt(caps: Caps, toks: List<Tok>, ps: PS) -> PR
     let b = ps_block(caps, toks, cur)
     cur = b.ps
     let seq = cur.fors
-    cur = PS { pos: cur.pos, nodes: cur.nodes, fors: seq + 1 }
+    cur = PS { pos: cur.pos, nodes: cur.nodes, fors: seq + 1,
+      end: cur.end, cap: cur.cap, diags: cur.diags }
     let xsname = "_for_xs_" + seq.str
     let iname = "_for_i_" + seq.str
     let letxs = ps_node(cur, 9, xsname, 1, t, [r.node])
@@ -530,11 +557,11 @@ fn ps_block(caps: Caps, toks: List<Tok>, ps: PS) -> PR
   let er = ps_expect(caps, toks, ps, 24, "open the block with '{'")
   mut cur = er.ps
   mut kids: List<Int> = []
-  while !ps_check(toks, cur, 25) {
+  while !ps_check(toks, cur, 25) && cur.diags.len == 0 {
     let t = ps_cur(toks, cur)
     if t.kind == 0 {
-      dg_fatal(caps, "E_PARSE_002", t.file, t.line, t.col, "'}'",
-        "close the block", "unterminated block")
+      cur = ps_fail(caps, cur, "E_PARSE_002", t.file, t.line,
+        t.col, "'}'", "close the block", "unterminated block")
     }
     let r = ps_stmt(caps, toks, cur)
     cur = r.ps
@@ -653,11 +680,10 @@ fn ps_primary(caps: Caps, toks: List<Tok>, ps: PS) -> PR
     }
     return ps_node(cur, 21, t.text, 1, t, [])
   }
-  dg_fatal(caps, "E_PARSE_005", t.file, t.line, t.col, "expression",
-    "write a value, variable, or call here",
-    "expected expression, found " + ps_tok_name(t.kind) + " '" +
-    t.text + "'")
-  return PR { ps: ps, node: -1 }
+  return PR { ps: ps_fail(caps, ps, "E_PARSE_005", t.file,
+    t.line, t.col, "expression", "write a value, variable, or call here",
+    "expected expression, found " + ps_tok_name(t.kind) + " '" + t.text + "'"),
+    node: -1 }
 }
 
 fn ps_postfix(caps: Caps, toks: List<Tok>, ps: PS) -> PR
@@ -816,8 +842,8 @@ fn ps_file(caps: Caps, toks: List<Tok>, ps: PS) -> PR
     if t.kind == 23 {
       cur = ps_advance(cur)
       if seen_decl {
-        dg_fatal(caps, "E_PARSE_006", t.file, t.line, t.col,
-          "import before other declarations",
+        cur = ps_fail(caps, cur, "E_PARSE_006", t.file, t.line,
+          t.col, "import before other declarations",
           "move all import declarations to the top of the file",
           "import must come before program/fn/struct declarations")
       }
@@ -848,8 +874,8 @@ fn ps_file(caps: Caps, toks: List<Tok>, ps: PS) -> PR
             cur = r.ps
             kids = list.push(kids, r.node)
           } else {
-            dg_fatal(caps, "E_PARSE_006", t.file, t.line, t.col,
-              "import, program, fn, or struct",
+            cur = ps_fail(caps, cur, "E_PARSE_006", t.file, t.line,
+              t.col, "import, program, fn, or struct",
               "top level contains only import/program/fn/struct declarations",
               "unexpected '" + t.text + "' at top level")
           }

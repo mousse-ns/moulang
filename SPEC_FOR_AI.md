@@ -24,6 +24,33 @@
 f-string 逐字保留、只改空白；2 空格缩进、续行多一级、
 `} else {`、超 80 列折行；作者断行其余保留（单行块不展开）。
 语法无效文件以编译器诊断拒绝，语义错误不挡格式化。
+语言服务器：`./mouc lsp`（stdio，JSON-RPC，Content-Length 分帧；
+无参数，多余参数 usage 退出 2）。极简 LSP：initialize
+（textDocumentSync=1 全量同步、documentFormattingProvider、
+documentSymbolProvider，serverInfo 带版本）、initialized、
+shutdown（回 null，之后请求回 -32600）、exit（shutdown 后
+退出 0，未 shutdown 为 1）、未知请求 -32601、未知通知与
+$/cancelRequest 忽略、initialize 前请求 -32002。
+textDocument/didOpen/didChange（全量）/didClose 维护打开
+文档表，每次 open/change 跑真 lexer/parser/sema（含 import
+解析：主文档用内存文本，import 文件读磁盘，约束与 CLI
+相同）并 publishDiagnostics（带 version，didClose 发空
+诊断清除）；诊断 range 由 1-based 字节列换算 UTF-16 code
+units（astral 字符 2 units），severity error=1/warning=2，
+code 原样，expected/fix_hint/candidates/chain 拼进 message；
+import 文件里的诊断发布到其 file URI 并在消失时清除；
+非 file URI（如 untitled:）可打开检查但 import 不解析
+（E_IMPORT_001）。textDocument/formatting 复用 fmt 核心，
+返回单个全文档 TextEdit（已格式化或语法无效返回空数组）；
+textDocument/documentSymbol 给顶层 program/struct/fn
+（kind 2/23/12，range/selectionRange 位置准确）。
+file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
+-32700 并继续服务；缺失/非法/超大（>16MiB）Content-Length
+为不可恢复分帧错误，回 -32700 后以 1 退出。无 hover/
+completion/definition、无增量同步，单线程顺序处理；
+会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
+上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
+通用 usage 文案因此不动。
 两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
 生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
 **平台（v1.0 定版）：仅 Linux x86-64**，C 后端与 asm 后端均是。

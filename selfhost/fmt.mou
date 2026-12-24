@@ -466,16 +466,33 @@ fn fm_wrap(toks: List<FT>, roles: List<Int>, idxs: List<Int>,
   return pieces
 }
 
+struct FMR { text: Str, diags: List<Diag> }
 fn fm_format(caps: Caps, src: Str, file: Str) -> Str
   effects [io.write, sys]
   requires true
 {
+  return fm_format_cap(caps, src, file, 0).text
+}
+// cap=1 (LSP): syntax diagnostics come back as values in diags
+// and text is ""; cap=0 keeps the CLI dg_fatal behavior.
+fn fm_format_cap(caps: Caps, src: Str, file: Str, cap: Int) -> FMR
+  effects [io.write, sys]
+  requires true
+{
   // syntax gate: same lexer/parser diagnostics as compilation
-  let lexed = lx_lex(caps, src, file)
-  let parsed = ps_file(caps, lexed, PS { pos: 0, nodes: [], fors: 0 })
-  if parsed.node < 0 { return "" }
+  let lexed = lx_lex(caps, src, file, cap)
+  if lexed.diags.len > 0 {
+    return FMR { text: "", diags: lexed.diags }
+  }
+  let parsed = ps_file(caps, lexed.toks,
+    PS { pos: 0, nodes: [], fors: 0, end: lexed.toks.len - 1,
+    cap: cap, diags: [] })
+  if parsed.ps.diags.len > 0 {
+    return FMR { text: "", diags: parsed.ps.diags }
+  }
+  if parsed.node < 0 { return FMR { text: "", diags: [] } }
   let toks = fm_tokenize(caps, src, file)
-  if toks.len == 0 { return "" }
+  if toks.len == 0 { return FMR { text: "", diags: [] } }
   let roles = fm_roles(toks)
   // group into lines, preserving author breaks except } else {
   mut lines: List<List<Int>> = []
@@ -541,7 +558,7 @@ fn fm_format(caps: Caps, src: Str, file: Str) -> Str
     }
     li = li + 1
   }
-  return cm_join(chunks)
+  return FMR { text: cm_join(chunks), diags: [] }
 }
 
 // ---------- CLI: mouc fmt [--check] [-w|--write] file... ----------
@@ -641,7 +658,7 @@ fn fm_main(caps: Caps, argv: List<Str>) -> Result<Unit, Err>
       src = fm_read_stdin(caps)?
     } else {
       display = cm_normalize(path)
-      src = mn_read_source(caps, display, display)?
+      src = mn_read_source(caps, display, display, 0)?
     }
     let formatted = fm_format(caps, src, display)
     if check == 1 {

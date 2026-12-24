@@ -56,7 +56,7 @@ fn lx_keyword(word: Str) -> Int {
 // scalar types Int/Float/Bool/Str. {{ and }} are literal braces.
 // The interpolation segment is lexed recursively with a whitespace
 // prefix so token/diagnostic positions match the original source.
-struct LXR { toks: List<Tok>, i: Int, col: Int }
+struct LXR { toks: List<Tok>, i: Int, col: Int, diags: List<Diag> }
 
 fn lx_push(toks: List<Tok>, kind: Int, text: Str, line: Int, col: Int,
   file: Str) -> List<Tok> {
@@ -161,7 +161,7 @@ fn lx_skip_fstring(src: Str, i: Int) -> Int {
 // Returns the desugared tokens and the position just past the
 // closing quote.
 fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
-  i0: Int) -> LXR effects [io.write, sys]
+  i0: Int, cap: Int) -> LXR effects [io.write, sys]
   requires true
 {
   let n = src.len
@@ -176,15 +176,27 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
   mut done = false
   while !done {
     if i >= n {
-      dg_fatal(caps, "E_LEX_002", file, line, fcol, "closing quote",
-        "add a closing double quote",
-        "unterminated string literal")
+      if cap == 0 {
+        dg_fatal(caps, "E_LEX_002", file, line, fcol,
+          "closing quote", "add a closing double quote",
+          "unterminated string literal")
+      }
+      return LXR { toks: toks, i: i, col: col,
+        diags: [dg_make("error", "E_LEX_002", file, line,
+        fcol, "unterminated string literal", "closing quote",
+        "add a closing double quote", "[]", "", 0)] }
     }
     let c = str.byte_at(src, i)
     if c == 10 {
-      dg_fatal(caps, "E_LEX_002", file, line, fcol,
-        "closing quote on same line", "escape the newline as \\n",
-        "unterminated string literal")
+      if cap == 0 {
+        dg_fatal(caps, "E_LEX_002", file, line, fcol,
+          "closing quote on same line", "escape the newline as \\n",
+          "unterminated string literal")
+      }
+      return LXR { toks: toks, i: i, col: col,
+        diags: [dg_make("error", "E_LEX_002", file, line,
+        fcol, "unterminated string literal", "closing quote on same line",
+        "escape the newline as \\n", "[]", "", 0)] }
     }
     if c == 34 {
       if lit.len > 0 {
@@ -228,17 +240,32 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
                   lit = lit + "\\"
                 } else {
                   if e == 48 {
-                    dg_fatal(caps, "E_LEX_004", file, line, col,
+                    if cap == 0 {
+                      dg_fatal(caps, "E_LEX_004", file, line, col,
+                        "no embedded NUL in Str",
+                        "Str cannot contain NUL bytes; use Bytes or split the string",
+                        "\\0 escape is not supported in Str literals")
+                    }
+                    return LXR { toks: toks, i: i, col: col,
+                      diags: [dg_make("error", "E_LEX_004", file, line,
+                      col, "\\0 escape is not supported in Str literals",
                       "no embedded NUL in Str",
                       "Str cannot contain NUL bytes; use Bytes or split the string",
-                      "\\0 escape is not supported in Str literals")
+                      "[]", "", 0)] }
                   } else {
                     mut ech = "?"
                     if e >= 0 { ech = str.slice(src, i, i + 1) }
-                    dg_fatal(caps, "E_LEX_003", file, line, col,
+                    if cap == 0 {
+                      dg_fatal(caps, "E_LEX_003", file, line, col,
+                        "one of \\n \\t \\r \\\" \\\\",
+                        "use a supported escape sequence",
+                        "unknown escape '\\" + ech + "'")
+                    }
+                    return LXR { toks: toks, i: i, col: col,
+                      diags: [dg_make("error", "E_LEX_003", file, line,
+                      col, "unknown escape '\\" + ech + "'",
                       "one of \\n \\t \\r \\\" \\\\",
-                      "use a supported escape sequence",
-                      "unknown escape '\\" + ech + "'")
+                      "use a supported escape sequence", "[]", "", 0)] }
                   }
                 }
               }
@@ -272,10 +299,17 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
             let seg_col = col + 1
             let end = lx_scan_brace(src, seg_start)
             if end < 0 {
-              dg_fatal(caps, "E_LEX_005", file, line, brace_col,
+              if cap == 0 {
+                dg_fatal(caps, "E_LEX_005", file, line, brace_col,
+                  "'}' closing the interpolation",
+                  "close the interpolation with '}'",
+                  "unterminated interpolation in f-string")
+              }
+              return LXR { toks: toks, i: i, col: col,
+                diags: [dg_make("error", "E_LEX_005", file, line,
+                brace_col, "unterminated interpolation in f-string",
                 "'}' closing the interpolation",
-                "close the interpolation with '}'",
-                "unterminated interpolation in f-string")
+                "close the interpolation with '}'", "[]", "", 0)] }
             }
             let seg = str.slice(src, seg_start, end)
             mut blank = true
@@ -285,10 +319,18 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
               bi = bi + 1
             }
             if blank {
-              dg_fatal(caps, "E_LEX_005", file, line, brace_col,
+              if cap == 0 {
+                dg_fatal(caps, "E_LEX_005", file, line, brace_col,
+                  "expression inside { }",
+                  "write a value to interpolate, e.g. f\"{name}\"",
+                  "empty interpolation in f-string")
+              }
+              return LXR { toks: toks, i: i, col: col,
+                diags: [dg_make("error", "E_LEX_005", file, line,
+                brace_col, "empty interpolation in f-string",
                 "expression inside { }",
-                "write a value to interpolate, e.g. f\"{name}\"",
-                "empty interpolation in f-string")
+                "write a value to interpolate, e.g. f\"{name}\"", "[]", "",
+                0)] }
             }
             if parts > 0 {
               toks = lx_push(toks, 44, "+", line, brace_col, file)
@@ -296,10 +338,14 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
             toks = lx_push(toks, 26, "(", line, brace_col, file)
             let prefix = str.repeat("\n", line - 1) +
               str.repeat(" ", seg_col - 1)
-            let sub = lx_lex(caps, prefix + seg, file)
+            let sub = lx_lex(caps, prefix + seg, file, cap)
+            if sub.diags.len > 0 {
+              return LXR { toks: toks, i: i, col: col,
+                diags: sub.diags }
+            }
             mut si = 0
-            while si + 1 < sub.len {
-              toks = list.push(toks, sub[si])
+            while si + 1 < sub.toks.len {
+              toks = list.push(toks, sub.toks[si])
               si = si + 1
             }
             toks = lx_push(toks, 27, ")", line, brace_col, file)
@@ -321,10 +367,16 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
               i = i + 2
               col = col + 2
             } else {
-              dg_fatal(caps, "E_LEX_005", file, line, col,
-                "{{ or }} for a literal brace",
-                "write }} for a literal '}' in an f-string",
-                "lone '}' in f-string")
+              if cap == 0 {
+                dg_fatal(caps, "E_LEX_005", file, line, col,
+                  "{{ or }} for a literal brace",
+                  "write }} for a literal '}' in an f-string",
+                  "lone '}' in f-string")
+              }
+              return LXR { toks: toks, i: i, col: col,
+                diags: [dg_make("error", "E_LEX_005", file, line,
+                col, "lone '}' in f-string", "{{ or }} for a literal brace",
+                "write }} for a literal '}' in an f-string", "[]", "", 0)] }
             }
           } else {
             if !lit_started {
@@ -349,10 +401,10 @@ fn lx_fstring(caps: Caps, src: Str, file: Str, line: Int, fcol: Int,
       }
     }
   }
-  return LXR { toks: toks, i: i, col: col }
+  return LXR { toks: toks, i: i, col: col, diags: [] }
 }
 
-fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
+fn lx_lex(caps: Caps, src: Str, file: Str, cap: Int) -> LXR
   effects [io.write, sys]
   requires true
 {
@@ -393,7 +445,11 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
             }
             let word = str.slice(src, start, i)
             if word == "f" && i < n && str.byte_at(src, i) == 34 {
-              let fr = lx_fstring(caps, src, file, line, scol, i)
+              let fr = lx_fstring(caps, src, file, line, scol, i, cap)
+              if fr.diags.len > 0 {
+                return LXR { toks: toks, i: i, col: col,
+                  diags: fr.diags }
+              }
               mut fi = 0
               while fi < fr.toks.len {
                 toks = list.push(toks, fr.toks[fi])
@@ -450,10 +506,15 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                 mut closed = false
                 while !closed {
                   if i >= n {
-                    dg_fatal(caps, "E_LEX_002", file, line, scol,
-                      "closing quote",
-                      "add a closing double quote",
-                      "unterminated string literal")
+                    if cap == 0 {
+                      dg_fatal(caps, "E_LEX_002", file, line, scol,
+                        "closing quote", "add a closing double quote",
+                        "unterminated string literal")
+                    }
+                    return LXR { toks: toks, i: i, col: col,
+                      diags: [dg_make("error", "E_LEX_002", file, line,
+                      scol, "unterminated string literal", "closing quote",
+                      "add a closing double quote", "[]", "", 0)] }
                   }
                   let d = str.byte_at(src, i)
                   if d == 34 {
@@ -463,10 +524,17 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                     }
                   } else {
                     if d == 10 {
-                      dg_fatal(caps, "E_LEX_002", file, line, scol,
+                      if cap == 0 {
+                        dg_fatal(caps, "E_LEX_002", file, line, scol,
+                          "closing quote on same line",
+                          "escape the newline as \\n",
+                          "unterminated string literal")
+                      }
+                      return LXR { toks: toks, i: i, col: col,
+                        diags: [dg_make("error", "E_LEX_002", file, line,
+                        scol, "unterminated string literal",
                         "closing quote on same line",
-                        "escape the newline as \\n",
-                        "unterminated string literal")
+                        "escape the newline as \\n", "[]", "", 0)] }
                     }
                     if d == 92 {
                       has_esc = true
@@ -494,19 +562,38 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                                 chunks = list.push(chunks, "\\")
                               } else {
                                 if e == 48 {
-                                  dg_fatal(caps, "E_LEX_004", file, line,
-                                    col, "no embedded NUL in Str",
+                                  if cap == 0 {
+                                    dg_fatal(caps, "E_LEX_004", file, line, col,
+                                      "no embedded NUL in Str",
+                                      "Str cannot contain NUL bytes; use Bytes or split the string",
+                                      "\\0 escape is not supported in Str literals")
+                                  }
+                                  return LXR { toks: toks, i: i, col: col,
+                                    diags: [dg_make("error", "E_LEX_004", file,
+                                    line,
+                                    col,
+                                    "\\0 escape is not supported in Str literals",
+                                    "no embedded NUL in Str",
                                     "Str cannot contain NUL bytes; use Bytes or split the string",
-                                    "\\0 escape is not supported in Str literals")
+                                    "[]", "", 0)] }
                                 } else {
                                   mut ech = "?"
                                   if e >= 0 {
                                     ech = str.slice(src, i, i + 1)
                                   }
-                                  dg_fatal(caps, "E_LEX_003", file, line,
-                                    col, "one of \\n \\t \\r \\\" \\\\",
-                                    "use a supported escape sequence",
-                                    "unknown escape '\\" + ech + "'")
+                                  if cap == 0 {
+                                    dg_fatal(caps, "E_LEX_003", file, line, col,
+                                      "one of \\n \\t \\r \\\" \\\\",
+                                      "use a supported escape sequence",
+                                      "unknown escape '\\" + ech + "'")
+                                  }
+                                  return LXR { toks: toks, i: i, col: col,
+                                    diags: [dg_make("error", "E_LEX_003", file,
+                                    line,
+                                    col, "unknown escape '\\" + ech + "'",
+                                    "one of \\n \\t \\r \\\" \\\\",
+                                    "use a supported escape sequence", "[]", "",
+                                    0)] }
                                 }
                               }
                             }
@@ -612,11 +699,16 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
                   }
                 }
                 if kind < 0 {
-                  dg_fatal(caps, "E_LEX_001", file, line, scol,
-                    "valid token",
-                    "remove or replace this character",
-                    "unexpected character '" +
-                    str.slice(src, i, i + 1) + "'")
+                  if cap == 0 {
+                    dg_fatal(caps, "E_LEX_001", file, line, scol,
+                      "valid token", "remove or replace this character",
+                      "unexpected character '" + str.slice(src, i, i + 1) + "'")
+                  }
+                  return LXR { toks: toks, i: i, col: col,
+                    diags: [dg_make("error", "E_LEX_001", file, line,
+                    scol, "unexpected character '" + str.slice(src, i,
+                    i + 1) + "'", "valid token",
+                    "remove or replace this character", "[]", "", 0)] }
                 }
                 toks = list.push(toks, Tok { kind: kind,
                   text: str.slice(src, i, i + plen), line: line,
@@ -632,5 +724,5 @@ fn lx_lex(caps: Caps, src: Str, file: Str) -> List<Tok>
   }
   toks = list.push(toks, Tok { kind: 0, text: "", line: line, col: col,
     file: file })
-  return toks
+  return LXR { toks: toks, i: i, col: col, diags: [] }
 }

@@ -5,6 +5,7 @@ import "sema.mou"
 import "codegen_c.mou"
 import "codegen_asm.mou"
 import "fmt.mou"
+import "lsp.mou"
 
 // Moulang compiler in Moulang (M6 self-hosting). Same CLI, diagnostics,
 // AST output and generated code (C and asm) as the C bootstrap
@@ -28,9 +29,16 @@ program mouc {
   }
 }
 
+// cap=1 (LSP capture): loader diagnostics return as Err values
+// carrying the encoded Diag JSON instead of dg_fatal/exit;
+// main_text (has_main_text=1) is the in-memory main document,
+// imports still read from disk under the same constraints;
+// no_imports=1 (non-file documents) rejects imports with
+// E_IMPORT_001 instead of resolving them against the cwd.
 struct LS { nodes: List<Node>, merged: List<Int>, files: Map<Str, Int>,
   stack: List<Str>, depth: Int, main_dir_norm: Str,
-  main_dir_canon: Str, main_display: Str, cur_file: Str }
+  main_dir_canon: Str, main_display: Str, cur_file: Str, cap: Int,
+  main_text: Str, has_main_text: Int, no_imports: Int }
 struct LP { nodes: List<Node>, root: Int, main_display: Str,
   cur_file: Str }
 
@@ -66,32 +74,58 @@ fn mn_realpath(caps: Caps, path: Str) -> Result<Str, Err>
 }
 
 // read_file mirror: E_IO_001 / E_LEX_004 diagnostics, fatal
-fn mn_read_source(caps: Caps, display: Str, cur_file: Str)
+fn mn_diag_err(code: Str, file: Str, line: Int, col: Int,
+  expected: Str, fix: Str, msg: Str) -> Err {
+  return err.make(code, dg_encode(dg_make("error", code, file, line,
+    col, msg, expected, fix, "[]", "", 0)))
+}
+fn mn_read_source(caps: Caps, display: Str, cur_file: Str, cap: Int)
   -> Result<Str, Err>
   effects [io.write, sys, io.read]
   requires true
 {
   let st = mn_stat(caps, display)
   if !result.is_ok(st) {
-    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "readable file",
-      "check the path", "cannot open '" + display + "'")
+    if cap == 1 {
+      return err(mn_diag_err("E_IO_001", cur_file,
+        0, 0, "readable file", "check the path",
+        "cannot open '" + display + "'"))
+    }
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0,
+      "readable file", "check the path", "cannot open '" + display + "'")
   }
   let kind = st?
   if kind != 1 {
-    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "regular file",
-      "pass a .mou source file",
+    if cap == 1 {
+      return err(mn_diag_err("E_IO_001", cur_file,
+        0, 0, "regular file", "pass a .mou source file",
+        "'" + display + "' is not a regular file"))
+    }
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0,
+      "regular file", "pass a .mou source file",
       "'" + display + "' is not a regular file")
   }
   let abs = mn_abs(caps, display)?
   let rd = caps.in_root.read(mn_rel_of_abs(abs))
   if !result.is_ok(rd) {
-    dg_fatal(caps, "E_IO_001", cur_file, 0, 0, "readable file",
-      "check the path", "cannot open '" + display + "'")
+    if cap == 1 {
+      return err(mn_diag_err("E_IO_001", cur_file,
+        0, 0, "readable file", "check the path",
+        "cannot open '" + display + "'"))
+    }
+    dg_fatal(caps, "E_IO_001", cur_file, 0, 0,
+      "readable file", "check the path", "cannot open '" + display + "'")
   }
   let src = rd?
   mut i = 0
   while i < src.len {
     if str.byte_at(src, i) == 0 {
+      if cap == 1 {
+        return err(mn_diag_err("E_LEX_004", cur_file,
+          0, 0, "UTF-8 source without NUL bytes",
+          "remove NUL bytes from the source file",
+          "source '" + display + "' contains a NUL byte"))
+      }
       dg_fatal(caps, "E_LEX_004", cur_file, 0, 0,
         "UTF-8 source without NUL bytes",
         "remove NUL bytes from the source file",
@@ -127,7 +161,14 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
       dline = ls.nodes[import_node].line
       dcol = ls.nodes[import_node].col
     }
-    dg_fatal(caps, "E_IMPORT_002", dfile, dline, dcol, "acyclic imports",
+    if ls.cap == 1 {
+      return err(mn_diag_err("E_IMPORT_002", dfile,
+        dline, dcol, "acyclic imports",
+        "break the cycle: move shared declarations into a third file that both sides import",
+        "import cycle: " + chain))
+    }
+    dg_fatal(caps, "E_IMPORT_002", dfile, dline, dcol,
+      "acyclic imports",
       "break the cycle: move shared declarations into a third file that both sides import",
       "import cycle: " + chain)
   }
@@ -135,20 +176,61 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
     files: map.put(ls.files, canon, 1),
     stack: list.push(ls.stack, display), depth: ls.depth + 1,
     main_dir_norm: ls.main_dir_norm, main_dir_canon: ls.main_dir_canon,
-    main_display: ls.main_display, cur_file: display }
-  let src = mn_read_source(caps, display, display)?
-  let toks = lx_lex(caps, src, display)
-  let parsed = ps_file(caps, toks, PS { pos: 0, nodes: cur.nodes, fors: 0 })
+    main_display: ls.main_display, cur_file: display, cap: ls.cap,
+    main_text: ls.main_text,
+    has_main_text: ls.has_main_text, no_imports: ls.no_imports }
+  mut src = ""
+  if is_main == 1 && cur.has_main_text == 1 {
+    src = cur.main_text
+    mut ni = 0
+    while ni < src.len {
+      if str.byte_at(src, ni) == 0 {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_LEX_004", display, 0, 0,
+            "UTF-8 source without NUL bytes",
+            "remove NUL bytes from the source",
+            "source '" + display + "' contains a NUL byte"))
+        }
+        dg_fatal(caps, "E_LEX_004", display, 0, 0,
+          "UTF-8 source without NUL bytes",
+          "remove NUL bytes from the source",
+          "source '" + display + "' contains a NUL byte")
+      }
+      ni = ni + 1
+    }
+  } else {
+    src = mn_read_source(caps, display, display, ls.cap)?
+  }
+  let lexed = lx_lex(caps, src, display, ls.cap)
+  if lexed.diags.len > 0 {
+    let d = lexed.diags[0]
+    return err(err.make(d.code, dg_encode(d)))
+  }
+  let parsed = ps_file(caps, lexed.toks,
+    PS { pos: 0, nodes: cur.nodes, fors: 0,
+    end: lexed.toks.len - 1, cap: ls.cap, diags: [] })
+  if parsed.ps.diags.len > 0 {
+    let d = parsed.ps.diags[0]
+    return err(err.make(d.code, dg_encode(d)))
+  }
   cur = LS { nodes: parsed.ps.nodes, merged: cur.merged,
     files: cur.files, stack: cur.stack, depth: cur.depth,
     main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
-    main_display: cur.main_display, cur_file: cur.cur_file }
+    main_display: cur.main_display, cur_file: cur.cur_file, cap: ls.cap,
+    main_text: ls.main_text,
+    has_main_text: ls.has_main_text, no_imports: ls.no_imports }
   let root = cur.nodes[parsed.node]
   if is_main == 0 {
     mut q = 0
     while q < root.kids.len {
       let kid = cur.nodes[root.kids[q]]
       if kid.kind == 0 {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_004", display,
+            kid.line, kid.col, "program block only in the main file",
+            "move program/budget/caps to the main file; imported files contain only fn/struct (and their own imports)",
+            "program block in imported file '" + display + "'"))
+        }
         dg_fatal(caps, "E_IMPORT_004", display, kid.line, kid.col,
           "program block only in the main file",
           "move program/budget/caps to the main file; imported files contain only fn/struct (and their own imports)",
@@ -168,20 +250,43 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
   cur = LS { nodes: cur.nodes, merged: merged, files: cur.files,
     stack: cur.stack, depth: cur.depth,
     main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
-    main_display: cur.main_display, cur_file: cur.cur_file }
+    main_display: cur.main_display, cur_file: cur.cur_file, cap: ls.cap,
+    main_text: ls.main_text,
+    has_main_text: ls.has_main_text, no_imports: ls.no_imports }
   mut r = 0
   while r < root.kids.len {
     let imp = cur.nodes[root.kids[r]]
     if imp.kind == 30 {
       let rel = imp.text
+      if cur.no_imports == 1 {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_001", imp.file, imp.line,
+            imp.col, "file-backed document for imports",
+            "save the document to a file so imports can resolve relative to it",
+            "imports are not resolved for non-file documents"))
+        }
+        dg_fatal(caps, "E_IMPORT_001", imp.file, imp.line, imp.col,
+          "file-backed document for imports",
+          "save the document to a file so imports can resolve relative to it",
+          "imports are not resolved for non-file documents")
+      }
       cur = LS { nodes: cur.nodes, merged: cur.merged, files: cur.files,
         stack: cur.stack, depth: cur.depth,
         main_dir_norm: cur.main_dir_norm,
         main_dir_canon: cur.main_dir_canon,
-        main_display: cur.main_display, cur_file: imp.file }
+        main_display: cur.main_display, cur_file: imp.file, cap: ls.cap,
+        main_text: ls.main_text,
+        has_main_text: ls.has_main_text, no_imports: ls.no_imports }
       if rel.len < 5 || !cm_ends(rel, ".mou") ||
         (rel.len > 0 && str.byte_at(rel, 0) == 47) ||
         str.find(rel, "\\", 0) >= 0 {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_003", imp.file,
+            imp.line, imp.col,
+            "relative .mou path inside the main file's directory tree",
+            "import paths look like import \"lexer.mou\" or import \"sub/parser.mou\"",
+            "invalid import path '" + rel + "'"))
+        }
         dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
           "relative .mou path inside the main file's directory tree",
           "import paths look like import \"lexer.mou\" or import \"sub/parser.mou\"",
@@ -190,6 +295,12 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
       let joined = cm_dir_of(display) + "/" + rel
       let disp2 = cm_normalize(joined)
       if !cm_within(cur.main_dir_norm, disp2) {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_003", imp.file,
+            imp.line, imp.col, "import inside the main file's directory tree",
+            "imports cannot escape the main file's directory with ../; move the file inside or make the main file the tree root",
+            "import '" + rel + "' escapes the program directory"))
+        }
         dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
           "import inside the main file's directory tree",
           "imports cannot escape the main file's directory with ../; move the file inside or make the main file the tree root",
@@ -197,6 +308,12 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
       }
       let rp = mn_realpath(caps, disp2)
       if !result.is_ok(rp) {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_001", imp.file,
+            imp.line, imp.col, "readable module file",
+            "check the path; imports are relative to the importing file",
+            "cannot open imported file '" + disp2 + "'"))
+        }
         dg_fatal(caps, "E_IMPORT_001", imp.file, imp.line, imp.col,
           "readable module file",
           "check the path; imports are relative to the importing file",
@@ -204,11 +321,16 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
       }
       let canon2 = rp?
       if !cm_within(cur.main_dir_canon, canon2) {
+        if ls.cap == 1 {
+          return err(mn_diag_err("E_IMPORT_003", imp.file,
+            imp.line, imp.col, "import inside the main file's directory tree",
+            "the import resolves (via symlink) outside the program directory; imports cannot escape it",
+            "import '" + rel + "' resolves outside the program directory"))
+        }
         dg_fatal(caps, "E_IMPORT_003", imp.file, imp.line, imp.col,
           "import inside the main file's directory tree",
           "the import resolves (via symlink) outside the program directory; imports cannot escape it",
-          "import '" + rel +
-          "' resolves outside the program directory")
+          "import '" + rel + "' resolves outside the program directory")
       }
       cur = mn_load_module(caps, cur, disp2, canon2, 0, root.kids[r])?
     }
@@ -218,11 +340,21 @@ fn mn_load_module(caps: Caps, ls: LS, display: Str, canon: Str,
     files: map.put(cur.files, canon, 2),
     stack: cur.stack, depth: cur.depth - 1,
     main_dir_norm: cur.main_dir_norm, main_dir_canon: cur.main_dir_canon,
-    main_display: cur.main_display, cur_file: cur.cur_file }
+    main_display: cur.main_display, cur_file: cur.cur_file, cap: ls.cap,
+    main_text: ls.main_text,
+    has_main_text: ls.has_main_text, no_imports: ls.no_imports }
   return ok(cur)
 }
 
 fn mn_load_program(caps: Caps, srcpath: Str) -> Result<LP, Err>
+  effects [io.write, sys, io.read]
+  requires true
+{
+  return mn_load_program_cap(caps, srcpath, 0, "", 0, 0)
+}
+fn mn_load_program_cap(caps: Caps, srcpath: Str, cap: Int,
+  main_text: Str, has_main_text: Int, no_imports: Int)
+  -> Result<LP, Err>
   effects [io.write, sys, io.read]
   requires true
 {
@@ -236,13 +368,21 @@ fn mn_load_program(caps: Caps, srcpath: Str) -> Result<LP, Err>
   if result.is_ok(rp) {
     canon = rp?
   } else {
-    // diagnoses E_IO_001 / E_LEX_004 like the C read_file fallback
-    let probe = mn_read_source(caps, main_display, main_display)?
-    if probe.len >= 0 { canon = mn_abs(caps, main_display)? }
+    if has_main_text == 1 {
+      // in-memory document may not exist on disk yet (LSP)
+      canon = mn_abs(caps, main_display)?
+    } else {
+      // diagnoses E_IO_001 / E_LEX_004 like the C read_file fallback
+      let probe = mn_read_source(caps, main_display, main_display,
+        cap)?
+      if probe.len >= 0 { canon = mn_abs(caps, main_display)? }
+    }
   }
-  let ls = LS { nodes: [], merged: [], files: map.empty(), stack: [], depth: 0,
-    main_dir_norm: main_dir_norm, main_dir_canon: main_dir_canon,
-    main_display: main_display, cur_file: main_display }
+  let ls = LS { nodes: [], merged: [], files: map.empty(), stack: [],
+    depth: 0, main_dir_norm: main_dir_norm,
+    main_dir_canon: main_dir_canon, main_display: main_display,
+    cur_file: main_display, cap: cap, main_text: main_text,
+    has_main_text: has_main_text, no_imports: no_imports }
   let loaded = mn_load_module(caps, ls, main_display, canon, 1, -1)?
   let rootnode = Node { kind: 0, text: "<file>", has_text: 1, line: 0,
     col: 0, file: main_display, kids: loaded.merged }
@@ -470,6 +610,9 @@ fn main(caps: Caps) -> Result<Unit, Err>
   let argv = caps.args.list()
   if argv.len >= 1 && argv[0] == "fmt" {
     return fm_main(caps, argv)
+  }
+  if argv.len >= 1 && argv[0] == "lsp" {
+    return ls_main(caps, argv)
   }
   mut srcpath = ""
   mut has_src = 0

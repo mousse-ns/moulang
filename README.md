@@ -51,10 +51,11 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ./mouc build examples/hello.mou -o build/hello
 ./mouc build --backend=asm examples/hello.mou -o build/hello  # 只调 as/ld
 ./mouc fmt --check selfhost/*.mou   # 格式化检查（-w 原地写回，- 读 stdin）
+./mouc lsp                          # 语言服务器（stdio，LSP：诊断/格式化/符号）
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.5.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.6.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 

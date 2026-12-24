@@ -161,21 +161,42 @@ fn cm_hex_digit(d: Int) -> Str {
 fn cm_hex2(v: Int) -> Str {
   return cm_hex_digit(v / 16) + cm_hex_digit(v % 16)
 }
+// A diagnostic as a value. CLI mode emits it to stderr and (for
+// dg_fatal) exits, byte-identical to the C bootstrap; capture mode
+// (the LSP server, cap=1 threaded through lexer/parser/loader/sema)
+// returns Diag values to the caller instead, so one bad document
+// cannot kill a long-lived process. No setjmp, no sentinel files,
+// no subprocess: capture is plain value threading.
+struct Diag { level: Str, code: Str, file: Str, line: Int, col: Int,
+  msg: Str, expected: Str, fix: Str, candidates: Str, chain: Str,
+  has_chain: Int }
+fn dg_make(level: Str, code: Str, file: Str, line: Int, col: Int,
+  msg: Str, expected: Str, fix: Str, candidates: Str, chain: Str,
+  has_chain: Int) -> Diag {
+  return Diag { level: level, code: code, file: file, line: line,
+    col: col, msg: msg, expected: expected, fix: fix,
+    candidates: candidates, chain: chain, has_chain: has_chain }
+}
+// single-line JSON, no trailing newline (dg_emit adds it)
+fn dg_encode(d: Diag) -> Str {
+  mut s = "{\"code\":\"" + d.code + "\",\"level\":\"" + d.level +
+    "\",\"file\":\"" + dg_escape(d.file) + "\",\"line\":" +
+    d.line.str + ",\"col\":" + d.col.str + ",\"message\":\"" +
+    dg_escape(cm_trunc(d.msg, 511)) + "\",\"expected\":\"" +
+    dg_escape(d.expected) + "\",\"fix_hint\":\"" +
+    dg_escape(d.fix) + "\",\"candidates\":" + d.candidates
+  if d.has_chain == 1 {
+    s = s + ",\"chain\":\"" + dg_escape(d.chain) + "\""
+  }
+  return s + ",\"retry\":false}"
+}
 fn dg_emit(caps: Caps, level: Str, code: Str, file: Str, line: Int,
   col: Int, msg: Str, expected: Str, fix: Str, candidates: Str,
   chain: Str, has_chain: Int) effects [io.write]
   requires true
 {
-  mut s = "{\"code\":\"" + code + "\",\"level\":\"" + level +
-    "\",\"file\":\"" + dg_escape(file) + "\",\"line\":" + line.str +
-    ",\"col\":" + col.str + ",\"message\":\"" +
-    dg_escape(cm_trunc(msg, 511)) + "\",\"expected\":\"" +
-    dg_escape(expected) + "\",\"fix_hint\":\"" + dg_escape(fix) +
-    "\",\"candidates\":" + candidates
-  if has_chain == 1 {
-    s = s + ",\"chain\":\"" + dg_escape(chain) + "\""
-  }
-  s = s + ",\"retry\":false}\n"
+  let s = dg_encode(dg_make(level, code, file, line, col, msg,
+    expected, fix, candidates, chain, has_chain)) + "\n"
   let r = caps.stderr.write(s)
   if r == ok(unit) { return unit }
   return unit

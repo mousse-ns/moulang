@@ -9,8 +9,12 @@
 struct SProg { fns: List<FnI>, fn_map: Map<Str, Int>, structs: List<StructI>,
   struct_map: Map<Str, Int>, capstab: List<CapI>, cap_map: Map<Str, Int>,
   budget_cpu: Int, budget_mem: Int, budget_net: Int, flags: Int }
+// cap=1 is capture mode (LSP): sm_diag appends Diag values to
+// diags instead of writing stderr / exiting at 20 errors; the
+// first 20 diagnostics are kept, mirroring the CLI cutoff.
 struct SState { errors: Int, cur_fn: Int, in_contract: Int, diag_done: Int,
-  contract_fns: List<Int>, loop_depth: Int }
+  contract_fns: List<Int>, loop_depth: Int, cap: Int,
+  diags: List<Diag> }
 struct SScope { vars: List<VarI>, var_prev: List<Int>, undo_stack: List<Int>,
   var_map: Map<Str, Int>, blocks: List<Int>, block_bases: List<Int>,
   block_depth: Int, next_block: Int, next_uid: Int }
@@ -18,7 +22,7 @@ struct SS { prog: SProg, st: SState, sc: SScope, types: List<Ty>,
   log: List<Int>, log_vals: List<Int> }
 struct CR { ss: SS, ty: Int }
 struct VR { ss: SS, uid: Int }
-struct SR { ctx: Ctx, errors: Int }
+struct SR { ctx: Ctx, errors: Int, diags: List<Diag> }
 
 fn sm_with_prog(ss: SS, v: SProg) -> SS {
   return SS { prog: v, st: ss.st, sc: ss.sc, types: ss.types, log: ss.log,
@@ -47,31 +51,36 @@ fn sm_with_errors(ss: SS, v: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: v, cur_fn: s.cur_fn,
     in_contract: s.in_contract, diag_done: s.diag_done,
-    contract_fns: s.contract_fns, loop_depth: s.loop_depth })
+    contract_fns: s.contract_fns, loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_cur_fn(ss: SS, v: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: v,
     in_contract: s.in_contract, diag_done: s.diag_done,
-    contract_fns: s.contract_fns, loop_depth: s.loop_depth })
+    contract_fns: s.contract_fns, loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_in_contract(ss: SS, v: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn,
     in_contract: v, diag_done: s.diag_done, contract_fns: s.contract_fns,
-    loop_depth: s.loop_depth })
+    loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_in_contract_diag(ss: SS, inc: Int, dd: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn,
     in_contract: inc, diag_done: dd, contract_fns: s.contract_fns,
-    loop_depth: s.loop_depth })
+    loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_diag_done(ss: SS, v: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn,
     in_contract: s.in_contract, diag_done: v, contract_fns: s.contract_fns,
-    loop_depth: s.loop_depth })
+    loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_budget_cpu(ss: SS, v: Int) -> SS {
   let p = ss.prog
@@ -105,13 +114,15 @@ fn sm_with_contract_fns(ss: SS, v: List<Int>) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn,
     in_contract: s.in_contract, diag_done: s.diag_done, contract_fns: v,
-    loop_depth: s.loop_depth })
+    loop_depth: s.loop_depth,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_with_loop_depth(ss: SS, v: Int) -> SS {
   let s = ss.st
   return sm_with_st(ss, SState { errors: s.errors, cur_fn: s.cur_fn,
     in_contract: s.in_contract, diag_done: s.diag_done,
-    contract_fns: s.contract_fns, loop_depth: v })
+    contract_fns: s.contract_fns, loop_depth: v,
+    cap: s.cap, diags: s.diags })
 }
 fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
   node: Int, expected: Str, fix: Str, candidates: Str,
@@ -126,6 +137,23 @@ fn sm_diag(caps: Caps, nodes: List<Node>, ss: SS, level: Str, code: Str,
     file = nodes[node].file
     line = nodes[node].line
     col = nodes[node].col
+  }
+  if ss.st.cap == 1 {
+    // capture: keep the first 20 diagnostics (the CLI prints 20
+    // then exits); later ones are dropped, checking continues
+    // over the finite AST so the server stays alive
+    mut diags = ss.st.diags
+    if ss.st.errors < 20 {
+      diags = list.push(diags, dg_make(level, code, file, line, col,
+        msg, expected, fix, candidates, chain, has_chain))
+    }
+    mut errs = ss.st.errors
+    if level == "error" { errs = errs + 1 }
+    let st = ss.st
+    return sm_with_st(ss, SState { errors: errs, cur_fn: st.cur_fn,
+      in_contract: st.in_contract, diag_done: st.diag_done,
+      contract_fns: st.contract_fns, loop_depth: st.loop_depth,
+      cap: st.cap, diags: diags })
   }
   dg_emit(caps, level, code, file, line, col, msg, expected, fix,
     candidates, chain, has_chain)
@@ -2727,11 +2755,19 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
   effects [io.write, sys]
   requires true
 {
+  return sm_sema_cap(caps, nodes, root, 0)
+}
+fn sm_sema_cap(caps: Caps, nodes: List<Node>, root: Int,
+  cap: Int) -> SR
+  effects [io.write, sys]
+  requires true
+{
   let init_prog = SProg { fns: [], fn_map: map.empty(), structs: [],
     struct_map: map.empty(), capstab: [], cap_map: map.empty(),
     budget_cpu: -1, budget_mem: -1, budget_net: -1, flags: 0 }
   let init_st = SState { errors: 0, cur_fn: -1, in_contract: 0,
-    diag_done: 0, contract_fns: [], loop_depth: 0 }
+    diag_done: 0, contract_fns: [], loop_depth: 0, cap: cap,
+    diags: [] }
   let init_sc = SScope { vars: [], var_prev: [], undo_stack: [],
     var_map: map.empty(), blocks: [], block_bases: [],
     block_depth: 0, next_block: 1, next_uid: 1 }
@@ -2955,7 +2991,8 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     let bid = cur.sc.next_block
     let nst = SState { errors: st.errors, cur_fn: i,
       in_contract: st.in_contract, diag_done: st.diag_done,
-      contract_fns: st.contract_fns, loop_depth: st.loop_depth }
+      contract_fns: st.contract_fns, loop_depth: st.loop_depth,
+      cap: st.cap, diags: st.diags }
     let nsc = SScope { vars: [], var_prev: [], undo_stack: [],
       var_map: map.empty(), blocks: [bid], block_bases: [0],
       block_depth: 1, next_block: bid + 1, next_uid: cur.sc.next_uid }
@@ -3073,5 +3110,6 @@ fn sm_sema(caps: Caps, nodes: List<Node>, root: Int) -> SR
     uid_of: uid_of, aux_of: aux_of, budget_cpu: cur.prog.budget_cpu,
     budget_mem: cur.prog.budget_mem, budget_net: cur.prog.budget_net,
     root: root }
-  return SR { ctx: ctx, errors: cur.st.errors }
+  return SR { ctx: ctx, errors: cur.st.errors,
+    diags: cur.st.diags }
 }
