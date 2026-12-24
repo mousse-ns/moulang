@@ -78,9 +78,23 @@ void mou_budget_init(int64_t cpu_ms, int64_t mem_mb, int64_t net_bytes);
    work inside one checkpoint interval); the budget still panics
    E_BUDGET once observed. A limit of 0 is checked on first use. */
 void mou_budget_checkpoint(void);
-/* M8 runtime-diagnostic site: generated code records the current
-   capability/module/loop call site here (plain stores, no call) so
-   E_CAP_001/E_BUDGET/E_IO_002/... carry file/line/col. */
+/* inlineable 1024:1 amortized cpu tick counter (starts at 1 so the
+   first check runs immediately for cpu_ms: 0; asm sequence:
+   subl $1, mou_budget_tick(%rip); jg .Lskip; call mou_budget_check_now) */
+extern int32_t mou_budget_tick;
+void mou_budget_check_now(void);
+static inline void mou_budget_tick_check(void) {
+  if (__builtin_expect(--mou_budget_tick <= 0, 0)) mou_budget_check_now();
+}
+/* M8 runtime-diagnostic site: legacy globals retained for Stage-0
+   bootstrap/mouc; compact descriptor pointer overrides them whenever
+   non-NULL (16 bytes: file@0, line@8, col@12). */
+typedef struct {
+  const char *file;
+  int32_t line;
+  int32_t col;
+} MouDiagSite;
+extern const MouDiagSite *mou_diag_site; /* NULL = use mou_diag_file/line/col */
 extern const char *mou_diag_file;
 extern int64_t mou_diag_line, mou_diag_col;
 
@@ -456,6 +470,7 @@ double mou_float_sqrt(double v);
 double mou_float_round(double v, int64_t digits);
 MouStr mou_float_format_signed(double v, int64_t digits);
 MouResult mou_re_captures(MouStr text, MouStr pattern);
+MouResult mou_re_captures_borrowed(MouStr text, MouStr pattern);
 MouResult mou_re_find_captures(MouStr text, MouStr pattern);
 
 /* deferred body-ensure checks (ensure mentioning `result`): registered
@@ -684,6 +699,7 @@ void mou_asm_csv_format_row(MouVal *out, MouVal *fields);
 void mou_asm_html_unescape(MouVal *out, MouVal *s);
 void mou_asm_html_strip_tags(MouVal *out, MouVal *s);
 void mou_asm_re_captures(MouVal *out, MouVal *text, MouVal *pat);
+void mou_asm_re_captures_borrowed(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_re_find_captures(MouVal *out, MouVal *text, MouVal *pat);
 void mou_asm_str_copy(MouVal *out, MouVal *s);
 void mou_asm_map_put_in_place(MouVal *out, MouVal *m, MouVal *key,

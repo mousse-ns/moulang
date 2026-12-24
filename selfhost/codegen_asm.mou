@@ -2,6 +2,7 @@
 // backend byte for byte (deterministic labels, interned constants
 // in first-use order, same frame layout and temp-slot discipline).
 
+struct DiagEnt { file_id: Int, line: Int, col: Int }
 struct AM {
   fn_map: Map<Str, Int>,
   struct_map: Map<Str, Int>,
@@ -11,8 +12,8 @@ struct AM {
   struct_sizes: List<Int>,
   struct_foffs: List<List<Int>>,
   struct_fmaps: List<Map<Str, Int>>,
-  byte_strs: List<Str>
-  }
+  oct_digits: List<Str>
+}
 struct AC {
   meta: AM,
   sites: List<Site>,
@@ -28,6 +29,8 @@ struct AS {
   str_map: Map<Str, Int>,
   floats: List<Str>,
   float_map: Map<Str, Int>,
+  ds_entries: List<DiagEnt>,
+  ds_map: Map<Str, Int>,
   slot_map: Map<Str, Int>,
   temp_top: Int,
   temp_max: Int,
@@ -38,31 +41,33 @@ struct AR { a: AS, id: Int }
 
 fn ag_with_chunks(a: AS, v: List<Str>) -> AS {
   return AS { chunks: v, label: a.label, strs: a.strs, str_map: a.str_map,
-    floats: a.floats, float_map: a.float_map, slot_map: a.slot_map,
-    temp_top: a.temp_top, temp_max: a.temp_max, loops: a.loops, fc: a.fc }
+    floats: a.floats, float_map: a.float_map, ds_entries: a.ds_entries,
+    ds_map: a.ds_map, slot_map: a.slot_map, temp_top: a.temp_top,
+    temp_max: a.temp_max, loops: a.loops, fc: a.fc }
 }
 fn ag_with_label(a: AS, v: Int) -> AS {
   return AS { chunks: a.chunks, label: v, strs: a.strs, str_map: a.str_map,
-    floats: a.floats, float_map: a.float_map, slot_map: a.slot_map,
-    temp_top: a.temp_top, temp_max: a.temp_max, loops: a.loops, fc: a.fc }
+    floats: a.floats, float_map: a.float_map, ds_entries: a.ds_entries,
+    ds_map: a.ds_map, slot_map: a.slot_map, temp_top: a.temp_top,
+    temp_max: a.temp_max, loops: a.loops, fc: a.fc }
 }
 fn ag_with_temp_top(a: AS, v: Int) -> AS {
   return AS { chunks: a.chunks, label: a.label, strs: a.strs,
     str_map: a.str_map, floats: a.floats, float_map: a.float_map,
-    slot_map: a.slot_map, temp_top: v, temp_max: a.temp_max, loops: a.loops,
-    fc: a.fc }
+    ds_entries: a.ds_entries, ds_map: a.ds_map, slot_map: a.slot_map,
+    temp_top: v, temp_max: a.temp_max, loops: a.loops, fc: a.fc }
 }
 fn ag_with_loops(a: AS, v: List<Int>) -> AS {
   return AS { chunks: a.chunks, label: a.label, strs: a.strs,
     str_map: a.str_map, floats: a.floats, float_map: a.float_map,
-    slot_map: a.slot_map, temp_top: a.temp_top, temp_max: a.temp_max, loops: v,
-    fc: a.fc }
+    ds_entries: a.ds_entries, ds_map: a.ds_map, slot_map: a.slot_map,
+    temp_top: a.temp_top, temp_max: a.temp_max, loops: v, fc: a.fc }
 }
 fn ag_with_fc(a: AS, v: AC) -> AS {
   return AS { chunks: a.chunks, label: a.label, strs: a.strs,
     str_map: a.str_map, floats: a.floats, float_map: a.float_map,
-    slot_map: a.slot_map, temp_top: a.temp_top, temp_max: a.temp_max,
-    loops: a.loops, fc: v }
+    ds_entries: a.ds_entries, ds_map: a.ds_map, slot_map: a.slot_map,
+    temp_top: a.temp_top, temp_max: a.temp_max, loops: a.loops, fc: v }
 }
 fn ag_with_gen_fn(a: AS, v: Int) -> AS {
   let fc = a.fc
@@ -80,9 +85,9 @@ fn ag_intern_str(a: AS, s: Str) -> AR {
   let strs = list.push(a.strs, s)
   let sm = map.put_in_place(a.str_map, s, id)
   return AR { a: AS { chunks: a.chunks, label: a.label, strs: strs, str_map: sm,
-    floats: a.floats, float_map: a.float_map, slot_map: a.slot_map,
-    temp_top: a.temp_top, temp_max: a.temp_max, loops: a.loops, fc: a.fc },
-    id: id }
+    floats: a.floats, float_map: a.float_map, ds_entries: a.ds_entries,
+    ds_map: a.ds_map, slot_map: a.slot_map, temp_top: a.temp_top,
+    temp_max: a.temp_max, loops: a.loops, fc: a.fc }, id: id }
 }
 fn ag_intern_float(a: AS, hex: Str) -> AR {
   let hit = option.or(a.float_map.get(hex), -1)
@@ -91,18 +96,147 @@ fn ag_intern_float(a: AS, hex: Str) -> AR {
   let floats = list.push(a.floats, hex)
   let fm = map.put_in_place(a.float_map, hex, id)
   return AR { a: AS { chunks: a.chunks, label: a.label, strs: a.strs,
-    str_map: a.str_map, floats: floats, float_map: fm, slot_map: a.slot_map,
+    str_map: a.str_map, floats: floats, float_map: fm,
+    ds_entries: a.ds_entries, ds_map: a.ds_map, slot_map: a.slot_map,
     temp_top: a.temp_top, temp_max: a.temp_max, loops: a.loops, fc: a.fc },
+    id: id }
+}
+fn ag_intern_diag(a: AS, file: Str, line: Int, col: Int) -> AR {
+  let ir = ag_intern_str(a, file)
+  let key = ir.id.str + ":" + line.str + ":" + col.str
+  let hit = option.or(ir.a.ds_map.get(key), -1)
+  if hit >= 0 { return AR { a: ir.a, id: hit } }
+  let id = ir.a.ds_entries.len
+  let dse = list.push(ir.a.ds_entries,
+    DiagEnt { file_id: ir.id, line: line, col: col })
+  let dsm = map.put_in_place(ir.a.ds_map, key, id)
+  let aa = ir.a
+  return AR { a: AS { chunks: aa.chunks, label: aa.label, strs: aa.strs,
+    str_map: aa.str_map, floats: aa.floats, float_map: aa.float_map,
+    ds_entries: dse, ds_map: dsm, slot_map: aa.slot_map,
+    temp_top: aa.temp_top, temp_max: aa.temp_max, loops: aa.loops, fc: aa.fc },
     id: id }
 }
 // packed slot entry: off * 16 + kind (off >= 8, kind in 0..3; 0 if missing)
 fn ag_slot_info(a: AS, uid: Int) -> Int {
   return option.or(a.slot_map.get(uid.str), 0)
 }
+fn ag_nonscalar_local_off(ctx: Ctx, a: AS, node: Int) -> Int {
+  let n = ctx.nodes[node]
+  if n.kind == 21 && n.text != "unit" {
+    let info = ag_slot_info(a, ctx.uid_of[node])
+    if info != 0 && info % 16 == 0 { return info / 16 }
+  }
+  return 0
+}
 fn ag_scalar_kind(ctx: Ctx, ty: Int) -> Int {
   let k = ctx.types[ty].kind
   if k == 1 || k == 2 || k == 3 { return k }
   return 0
+}
+fn ag_imm32_str(text: Str) -> Str {
+  if text.len == 0 { return "" }
+  mut val = 0
+  mut digits = 0
+  mut i = 0
+  while i < text.len {
+    let c = str.byte_at(text, i)
+    if c == 95 {
+      i = i + 1
+    } else {
+      if c >= 48 && c <= 57 {
+        let d = c - 48
+        if val > (2147483647 - d) / 10 { return "" }
+        val = val * 10 + d
+        digits = digits + 1
+        i = i + 1
+      } else {
+        return ""
+      }
+    }
+  }
+  if digits == 0 { return "" }
+  return "$" + val.str
+}
+fn ag_int_op_str(ctx: Ctx, a: AS, node: Int) -> Str {
+  let n = ctx.nodes[node]
+  if n.kind == 17 { return ag_imm32_str(n.text) }
+  if n.kind == 20 {
+    if n.text == "true" { return "$1" }
+    return "$0"
+  }
+  if n.kind == 21 && n.text != "unit" {
+    let info = ag_slot_info(a, ctx.uid_of[node])
+    let sk = info % 16
+    if sk == 1 || sk == 3 { return (0 - info / 16).str + "(%rbp)" }
+  }
+  return ""
+}
+fn ag_is_nonzero_nonneg1_imm32(text: Str) -> Str {
+  let s = ag_imm32_str(text)
+  if s == "" || s == "$0" { return "" }
+  return s
+}
+fn ag_is_infallible_mod_call(mod: Str, m: Str) -> Bool {
+  if mod == "str" && m == "byte_at" { return true }
+  if mod == "option" && (m == "is_some" || m == "is_none") { return true }
+  if mod == "result" && m == "is_ok" { return true }
+  if mod == "int" && (m == "abs" || m == "min" || m == "max" ||
+    m == "to_float") {
+    return true
+  }
+  if mod == "float" && (m == "abs" || m == "min" || m == "max" ||
+    m == "floor" || m == "ceil" || m == "round" || m == "sqrt" ||
+    m == "to_int") {
+    return true
+  }
+  return false
+}
+fn ag_always_returns(ctx: Ctx, node: Int) -> Bool {
+  if node < 0 { return false }
+  let n = ctx.nodes[node]
+  if n.kind == 10 { return true }
+  if n.kind == 16 && n.has_text == 1 && n.text == "block" {
+    mut i = 0
+    while i < n.kids.len {
+      if ag_always_returns(ctx, n.kids[i]) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if n.kind == 13 && n.kids.len > 2 {
+    return ag_always_returns(ctx, n.kids[1]) &&
+      ag_always_returns(ctx, n.kids[2])
+  }
+  return false
+}
+// Bitmask: 1=has_body_ensure, 2=calls_user_fn
+fn ag_scan_fn_flags(ctx: Ctx, fn_map: Map<Str, Int>, node: Int,
+  in_body: Int, flags: Int) -> Int {
+  if flags == 3 { return 3 }
+  let n = ctx.nodes[node]
+  mut f = flags
+  if n.kind == 12 && in_body == 1 {
+    if f % 2 == 0 { f = f + 1 }
+  }
+  if n.kind == 24 {
+    let callee = n.kids[0]
+    if ctx.nodes[callee].kind == 21 {
+      let cname = ctx.nodes[callee].text
+      if cname != "ok" && cname != "err" && cname != "some" &&
+        cname != "none" {
+        if option.or(fn_map.get(cname), -1) >= 0 {
+          if (f / 2) % 2 == 0 { f = f + 2 }
+        }
+      }
+    }
+  }
+  mut i = 0
+  while i < n.kids.len && f != 3 {
+    f = ag_scan_fn_flags(ctx, fn_map, n.kids[i], in_body, f)
+    i = i + 1
+  }
+  return f
 }
 fn ag_field_kind_m(ctx: Ctx, struct_map: Map<Str, Int>, ty: Int) -> Int {
   let t = ctx.types[ty]
@@ -201,32 +335,22 @@ fn ag_meta_build(ctx: Ctx, sites: List<Site>) -> AM {
     fmaps = list.push(fmaps, fmap)
     i = i + 1
   }
-  mut bs: List<Str> = []
-  i = 0
-  while i < 256 {
-    bs = list.push(bs, i.str)
-    i = i + 1
-  }
+  let oct = ["0", "1", "2", "3", "4", "5", "6", "7"]
   return AM {
     fn_map: fm, struct_map: sm, cap_map: cm,
     site_map: stm, site_caps: scaps,
     struct_sizes: sizes, struct_foffs: foffs, struct_fmaps: fmaps,
-    byte_strs: bs
+    oct_digits: oct
   }
 }
 fn ag_diag_site(ctx: Ctx, a: AS, node: Int) -> AS {
   let n = ctx.nodes[node]
-  let ir = ag_intern_str(a, n.file)
-  mut ch = ir.a.chunks
-  ch = list.push(ch, "    leaq .Lstr")
-  ch = list.push(ch, ir.id.str)
-  ch = list.push(ch,
-    "(%rip), %rax\n    movq %rax, mou_diag_file(%rip)\n    movq $")
-  ch = list.push(ch, n.line.str)
-  ch = list.push(ch, ", mou_diag_line(%rip)\n    movq $")
-  ch = list.push(ch, n.col.str)
-  ch = list.push(ch, ", mou_diag_col(%rip)\n")
-  return ag_with_chunks(ir.a, ch)
+  let dr = ag_intern_diag(a, n.file, n.line, n.col)
+  mut ch = dr.a.chunks
+  ch = list.push(ch, "    leaq .Lds")
+  ch = list.push(ch, dr.id.str)
+  ch = list.push(ch, "(%rip), %rax\n    movq %rax, mou_diag_site(%rip)\n")
+  return ag_with_chunks(dr.a, ch)
 }
 fn ag_temp_claim(a: AS, n: Int) -> AR {
   let base = a.temp_top
@@ -235,8 +359,8 @@ fn ag_temp_claim(a: AS, n: Int) -> AR {
   if ntop > nmax { nmax = ntop }
   return AR { a: AS { chunks: a.chunks, label: a.label, strs: a.strs,
     str_map: a.str_map, floats: a.floats, float_map: a.float_map,
-    slot_map: a.slot_map, temp_top: ntop, temp_max: nmax, loops: a.loops,
-    fc: a.fc }, id: base }
+    ds_entries: a.ds_entries, ds_map: a.ds_map, slot_map: a.slot_map,
+    temp_top: ntop, temp_max: nmax, loops: a.loops, fc: a.fc }, id: base }
 }
 fn ag_temp_release(a: AS, n: Int) -> AS {
   return ag_with_temp_top(a, a.temp_top - n)
@@ -260,7 +384,7 @@ fn ag_copy_slot(a: AS, dst: Int, src: Int) -> AS {
   ch = list.push(ch, (0 - src).str)
   ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
   ch = list.push(ch, (0 - dst).str)
-  ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+  ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
   return ag_with_chunks(a, ch)
 }
 fn ag_call(a: AS, sym: Str) -> AS {
@@ -305,32 +429,47 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   let callee = n.kids[0]
   let nargs = n.kids.len - 1
   if ctx.nodes[callee].kind == 25 {
-    mut aa = ag_diag_site(ctx, a, node)
     let base = ctx.nodes[callee].kids[0]
     let m = ctx.nodes[callee].text
     if ctx.nodes[base].kind == 21 && ctx.uid_of[base] == 0 &&
-      sm_is_module(ctx.nodes[base].text) {
+       sm_is_module(ctx.nodes[base].text) {
       let mod = ctx.nodes[base].text
+      mut aa = a
+      if !ag_is_infallible_mod_call(mod, m) {
+        aa = ag_diag_site(ctx, aa, node)
+      }
       if mod == "map" && m == "empty" {
         mut cur = ag_lea_slot(aa, "%rdi", dest)
         return ag_call(cur, "mou_asm_map_new")
       }
-      let tr = ag_temp_claim(aa, nargs)
-      mut cur = tr.a
+      mut cur = aa
+      mut arg_offs: List<Int> = []
+      mut claimed = 0
       mut i = 0
       while i < nargs {
-        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-          ag_temp_off(cur, tr.id + i))
+        let aoff = ag_nonscalar_local_off(ctx, cur, n.kids[1 + i])
+        if aoff > 0 {
+          arg_offs = list.push(arg_offs, aoff)
+        } else {
+          let tr = ag_temp_claim(cur, 1)
+          let toff = ag_temp_off(tr.a, tr.id)
+          cur = ag_gen_expr(ctx, tr.a, n.kids[1 + i], toff)
+          arg_offs = list.push(arg_offs, toff)
+          claimed = claimed + 1
+        }
         i = i + 1
       }
       mut ch = cur.chunks
+      if nargs > 3 {
+        ch = list.push(ch, "    .error \"module call exceeds 3 arguments\"\n")
+      }
       ch = list.push(ch, "    leaq ")
       ch = list.push(ch, (0 - dest).str)
       ch = list.push(ch, "(%rbp), %rdi\n")
       i = 0
       while i < nargs && i < 3 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + i)).str)
+        ch = list.push(ch, (0 - arg_offs[i]).str)
         ch = list.push(ch, "(%rbp), ")
         ch = list.push(ch, ag_arg_reg(i))
         ch = list.push(ch, "\n")
@@ -348,8 +487,9 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         }
       }
       ch = list.push(ch, "\n")
-      return ag_temp_release(ag_with_chunks(cur, ch), nargs)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
+    mut aa = ag_diag_site(ctx, a, node)
     let bt = ctx.ty_of[base]
     let bkind = ctx.types[bt].kind
     let bname = ctx.types[bt].name
@@ -388,7 +528,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           helper = "mou_asm_cap_io_remove" helper_args = 0
         } else {
           if m == "open_writer" || m == "open_appender" ||
-            m == "open_atomic" || m == "lock" || m == "try_lock" {
+             m == "open_atomic" || m == "lock" || m == "try_lock" {
             helper = "mou_asm_cap_io_" + m helper_args = 0
           } else {
             if m == "write_atomic" {
@@ -473,8 +613,8 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
               helper_args = 2
             } else {
               if m == "open_writer" || m == "open_appender" ||
-                m == "open_atomic" || m == "lock" ||
-                m == "try_lock" {
+                 m == "open_atomic" || m == "lock" ||
+                 m == "try_lock" {
                 helper = "mou_asm_cap_io_write_dir_" + m
                 helper_args = 1
               } else {
@@ -498,49 +638,65 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       helper = "mou_asm_map_get" helper_args = 1
     }
     if bkind == 11 && m == "narrow" &&
-      (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
-      bname == "IoReadDir" || bname == "IoWriteDir" ||
-      bname == "Proc") {
+       (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
+        bname == "IoReadDir" || bname == "IoWriteDir" ||
+        bname == "Proc") {
       helper = "mou_asm_cap_narrow" helper_args = 1
     }
     if helper.len > 0 {
-      let tr = ag_temp_claim(aa, 1 + helper_args)
-      mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
+      mut cur = aa
+      mut boff = ag_nonscalar_local_off(ctx, cur, base)
+      mut claimed = 0
+      if boff == 0 {
+        let tb = ag_temp_claim(cur, 1)
+        boff = ag_temp_off(tb.a, tb.id)
+        cur = ag_gen_expr(ctx, tb.a, base, boff)
+        claimed = 1
+      }
+      mut arg_offs: List<Int> = []
       mut i = 0
       while i < helper_args {
-        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-          ag_temp_off(cur, tr.id + 1 + i))
+        let aoff = ag_nonscalar_local_off(ctx, cur, n.kids[1 + i])
+        if aoff > 0 {
+          arg_offs = list.push(arg_offs, aoff)
+        } else {
+          let tr = ag_temp_claim(cur, 1)
+          let toff = ag_temp_off(tr.a, tr.id)
+          cur = ag_gen_expr(ctx, tr.a, n.kids[1 + i], toff)
+          arg_offs = list.push(arg_offs, toff)
+          claimed = claimed + 1
+        }
         i = i + 1
       }
       mut ch = cur.chunks
       ch = list.push(ch, "    leaq ")
       ch = list.push(ch, (0 - dest).str)
       ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
-      ch = list.push(ch, (0 - ag_temp_off(cur, tr.id)).str)
+      ch = list.push(ch, (0 - boff).str)
       ch = list.push(ch, "(%rbp), %rsi\n")
       if helper_args > 0 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 1)).str)
+        ch = list.push(ch, (0 - arg_offs[0]).str)
         ch = list.push(ch, "(%rbp), %rdx\n")
       }
       if helper_args > 1 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 2)).str)
+        ch = list.push(ch, (0 - arg_offs[1]).str)
         ch = list.push(ch, "(%rbp), %rcx\n")
       }
       if helper_args > 2 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 3)).str)
+        ch = list.push(ch, (0 - arg_offs[2]).str)
         ch = list.push(ch, "(%rbp), %r8\n")
       }
       if helper_args > 3 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 4)).str)
+        ch = list.push(ch, (0 - arg_offs[3]).str)
         ch = list.push(ch, "(%rbp), %r9\n")
       }
       if helper_args > 4 {
         ch = list.push(ch, "    pushq $0\n    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 5)).str)
+        ch = list.push(ch, (0 - arg_offs[4]).str)
         ch = list.push(ch, "(%rbp), %rax\n    pushq %rax\n")
       }
       ch = list.push(ch, "    call ")
@@ -549,22 +705,31 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       if helper_args > 4 {
         ch = list.push(ch, "    addq $16, %rsp\n")
       }
-      return ag_temp_release(ag_with_chunks(cur, ch), 1 + helper_args)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     if bkind == 7 {
-      let tr = ag_temp_claim(aa, 2)
-      mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
-      cur = ag_gen_expr(ctx, cur, n.kids[1],
-        ag_temp_off(cur, tr.id + 1))
+      mut cur = aa
+      mut boff = ag_nonscalar_local_off(ctx, cur, base)
+      mut claimed = 0
+      if boff == 0 {
+        let tb = ag_temp_claim(cur, 1)
+        boff = ag_temp_off(tb.a, tb.id)
+        cur = ag_gen_expr(ctx, tb.a, base, boff)
+        claimed = 1
+      }
+      let tr = ag_temp_claim(cur, 1)
+      let ioff = ag_temp_off(tr.a, tr.id)
+      cur = ag_gen_expr(ctx, tr.a, n.kids[1], ioff)
+      claimed = claimed + 1
       mut ch = cur.chunks
       ch = list.push(ch, "    leaq ")
       ch = list.push(ch, (0 - dest).str)
       ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
-      ch = list.push(ch, (0 - ag_temp_off(cur, tr.id)).str)
+      ch = list.push(ch, (0 - boff).str)
       ch = list.push(ch, "(%rbp), %rsi\n    movq ")
-      ch = list.push(ch, ag_disp(ag_temp_off(cur, tr.id + 1), 8).str)
+      ch = list.push(ch, ag_disp(ioff, 8).str)
       ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_list_get\n")
-      return ag_temp_release(ag_with_chunks(cur, ch), 2)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     if bkind == 11 && (bname == "Clock" || bname == "Rand") {
       mut is_rand = 0
@@ -573,7 +738,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
       if is_rand == 1 {
         cur = ag_gen_expr(ctx, cur, n.kids[1],
-          ag_temp_off(cur, tr.id + 1))
+                          ag_temp_off(cur, tr.id + 1))
       }
       mut ch = cur.chunks
       ch = list.push(ch, "    movq ")
@@ -604,7 +769,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     mut i = 0
     while i < nargs {
       cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-        ag_temp_off(cur, tr.id + 1 + i))
+                        ag_temp_off(cur, tr.id + 1 + i))
       i = i + 1
     }
     cur = ag_zero_slot(cur, dest)
@@ -617,30 +782,45 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     if name == "err" { helper = "mou_asm_result_err" }
     if name == "some" { helper = "mou_asm_some" }
     if helper.len > 0 {
-      let tr = ag_temp_claim(a, 1)
-      mut cur = ag_gen_expr(ctx, tr.a, n.kids[1],
-        ag_temp_off(tr.a, tr.id))
+      mut cur = a
+      mut aoff = ag_nonscalar_local_off(ctx, cur, n.kids[1])
+      mut claimed = 0
+      if aoff == 0 {
+        let tr = ag_temp_claim(cur, 1)
+        aoff = ag_temp_off(tr.a, tr.id)
+        cur = ag_gen_expr(ctx, tr.a, n.kids[1], aoff)
+        claimed = 1
+      }
       mut ch = cur.chunks
       ch = list.push(ch, "    leaq ")
       ch = list.push(ch, (0 - dest).str)
       ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
-      ch = list.push(ch, (0 - ag_temp_off(cur, tr.id)).str)
+      ch = list.push(ch, (0 - aoff).str)
       ch = list.push(ch, "(%rbp), %rsi\n    call ")
       ch = list.push(ch, helper)
       ch = list.push(ch, "\n")
-      return ag_temp_release(ag_with_chunks(cur, ch), 1)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     if name == "none" {
       mut cur = ag_lea_slot(a, "%rdi", dest)
       return ag_call(cur, "mou_asm_none")
     }
     if option.or(a.fc.meta.fn_map.get(name), -1) >= 0 {
-      let tr = ag_temp_claim(a, nargs)
-      mut cur = tr.a
+      mut cur = a
+      mut arg_offs: List<Int> = []
+      mut claimed = 0
       mut i = 0
       while i < nargs {
-        cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-          ag_temp_off(cur, tr.id + i))
+        let aoff = ag_nonscalar_local_off(ctx, cur, n.kids[1 + i])
+        if aoff > 0 {
+          arg_offs = list.push(arg_offs, aoff)
+        } else {
+          let tr = ag_temp_claim(cur, 1)
+          let toff = ag_temp_off(tr.a, tr.id)
+          cur = ag_gen_expr(ctx, tr.a, n.kids[1 + i], toff)
+          arg_offs = list.push(arg_offs, toff)
+          claimed = claimed + 1
+        }
         i = i + 1
       }
       mut ch = cur.chunks
@@ -651,7 +831,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       i = nargs - 1
       while i >= 5 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + i)).str)
+        ch = list.push(ch, (0 - arg_offs[i]).str)
         ch = list.push(ch, "(%rbp), %rax\n    pushq %rax\n")
         i = i - 1
       }
@@ -661,7 +841,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       i = 0
       while i < nargs && i < 5 {
         ch = list.push(ch, "    leaq ")
-        ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + i)).str)
+        ch = list.push(ch, (0 - arg_offs[i]).str)
         ch = list.push(ch, "(%rbp), ")
         ch = list.push(ch, ag_arg_reg(i))
         ch = list.push(ch, "\n")
@@ -679,14 +859,14 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         ch = list.push(ch, (8 * (nstack + pad)).str)
         ch = list.push(ch, ", %rsp\n")
       }
-      return ag_temp_release(ag_with_chunks(cur, ch), nargs)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     let tr = ag_temp_claim(a, nargs)
     mut cur = tr.a
     mut i = 0
     while i < nargs {
       cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-        ag_temp_off(cur, tr.id + i))
+                        ag_temp_off(cur, tr.id + i))
       i = i + 1
     }
     cur = ag_zero_slot(cur, dest)
@@ -697,7 +877,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   mut i = 0
   while i < nargs {
     cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-      ag_temp_off(cur, tr.id + 1 + i))
+                      ag_temp_off(cur, tr.id + 1 + i))
     i = i + 1
   }
   cur = ag_zero_slot(cur, dest)
@@ -710,9 +890,44 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   let bt = ctx.ty_of[base]
   let bkind = ctx.types[bt].kind
   let bname = ctx.types[bt].name
-  let tr = ag_temp_claim(a, 1)
-  let boff = ag_temp_off(tr.a, tr.id)
-  mut cur = ag_gen_expr(ctx, tr.a, base, boff)
+  if n.text == "str" && ctx.nodes[base].kind == 21 && ctx.nodes[base].text != "unit" {
+    let info = ag_slot_info(a, ctx.uid_of[base])
+    let sk = info % 16
+    if sk != 0 {
+      let soff = (0 - info / 16).str
+      mut ch = a.chunks
+      if sk == 2 {
+        ch = list.push(ch, "    movsd ")
+        ch = list.push(ch, soff)
+        ch = list.push(ch, "(%rbp), %xmm0\n    call mou_float_str\n")
+      } else {
+        ch = list.push(ch, "    movq ")
+        ch = list.push(ch, soff)
+        if sk == 3 {
+          ch = list.push(ch, "(%rbp), %rdi\n    call mou_bool_str\n")
+        } else {
+          ch = list.push(ch, "(%rbp), %rdi\n    call mou_int_str\n")
+        }
+      }
+      ch = list.push(ch, "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+      ch = list.push(ch, ag_disp(dest, 0).str)
+      ch = list.push(ch, "(%rbp)\n    movq %r10, ")
+      ch = list.push(ch, ag_disp(dest, 8).str)
+      ch = list.push(ch, "(%rbp)\n    movq %r11, ")
+      ch = list.push(ch, ag_disp(dest, 16).str)
+      ch = list.push(ch, "(%rbp)\n")
+      return ag_with_chunks(a, ch)
+    }
+  }
+  mut cur = a
+  mut boff = ag_nonscalar_local_off(ctx, cur, base)
+  mut claimed = 0
+  if boff == 0 {
+    let tr = ag_temp_claim(cur, 1)
+    boff = ag_temp_off(tr.a, tr.id)
+    cur = ag_gen_expr(ctx, tr.a, base, boff)
+    claimed = 1
+  }
   mut ch = cur.chunks
   if bkind == 11 && bname == "Caps" {
     let idx = option.or(cur.fc.meta.cap_map.get(n.text), -1)
@@ -729,7 +944,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r11, ")
     ch = list.push(ch, ag_disp(dest, 16).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if n.text == "len" && (bkind == 4 || bkind == 5) {
     ch = list.push(ch, "    movq ")
@@ -739,7 +954,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if n.text == "len" && (bkind == 7 || bkind == 8) {
     ch = list.push(ch, "    movq ")
@@ -749,7 +964,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if n.text == "str" && (bkind == 1 || bkind == 2 || bkind == 3 ||
     bkind == 4) {
@@ -765,7 +980,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       ch = list.push(ch, "(%rbp)\n    movq %r11, ")
       ch = list.push(ch, ag_disp(dest, 16).str)
       ch = list.push(ch, "(%rbp)\n")
-      return ag_temp_release(ag_with_chunks(cur, ch), 1)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     if bkind == 2 {
       ch = list.push(ch, "    movsd ")
@@ -780,15 +995,14 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         ch = list.push(ch, "(%rbp), %rdi\n    call mou_int_str\n")
       }
     }
-    ch = list.push(ch,
-      "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+    ch = list.push(ch, "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
     ch = list.push(ch, ag_disp(dest, 0).str)
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n    movq %r11, ")
     ch = list.push(ch, ag_disp(dest, 16).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if bkind == 11 && bname == "Response" {
     if n.text == "status" {
@@ -803,8 +1017,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       if n.text == "headers" {
         ch = list.push(ch, "    movq ")
         ch = list.push(ch, ag_disp(boff, 32).str)
-        ch = list.push(ch,
-          "(%rbp), %rdi\n    call mou_str_from_cstr\n    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+        ch = list.push(ch, "(%rbp), %rdi\n    call mou_str_from_cstr\n    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
         ch = list.push(ch, ag_disp(dest, 0).str)
         ch = list.push(ch, "(%rbp)\n    movq %r10, ")
         ch = list.push(ch, ag_disp(dest, 8).str)
@@ -825,7 +1038,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         ch = list.push(ch, "(%rbp)\n")
       }
     }
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if bkind == 11 && bname == "Err" {
     mut foff = 24
@@ -841,7 +1054,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r11, ")
     ch = list.push(ch, ag_disp(dest, 16).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if bkind == 11 && bname == "ProcResult" {
     ch = list.push(ch, "    movq ")
@@ -868,7 +1081,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       ch = list.push(ch, ag_disp(dest, 16).str)
       ch = list.push(ch, "(%rbp)\n")
     }
-    return ag_temp_release(ag_with_chunks(cur, ch), 1)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if bkind == 11 {
     let meta = cur.fc.meta
@@ -886,7 +1099,7 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         ch = list.push(ch, foff2.str)
         ch = list.push(ch, "(%rax), %rsi\n    leaq ")
         ch = list.push(ch, (0 - dest).str)
-        ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+        ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
       } else {
         ch = list.push(ch, "    movq $")
         ch = list.push(ch, ag_field_tag(fkind).str)
@@ -904,11 +1117,11 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           q = q + 1
         }
       }
-      return ag_temp_release(ag_with_chunks(cur, ch), 1)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
   }
   cur = ag_zero_slot(cur, dest)
-  return ag_temp_release(cur, 1)
+  return ag_temp_release(cur, claimed)
 }
 
 fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
@@ -927,7 +1140,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     let ldone_s = ldone.str
     let tr = ag_temp_claim(lr2.a, 1)
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-      ag_temp_off(tr.a, tr.id))
+                          ag_temp_off(tr.a, tr.id))
     let toff = ag_temp_off(cur, tr.id)
     let tdisp_s = ag_disp(toff, 8).str
     mut ch = cur.chunks
@@ -969,11 +1182,88 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n")
     return ag_temp_release(ag_with_chunks(cur, ch), 1)
   }
-  let tr = ag_temp_claim(a, 2)
-  let loff = ag_temp_off(tr.a, tr.id)
-  let roff = ag_temp_off(tr.a, tr.id + 1)
-  mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], loff)
-  cur = ag_gen_expr(ctx, cur, n.kids[1], roff)
+  if lkind == 1 || lkind == 3 {
+    let lop = ag_int_op_str(ctx, a, n.kids[0])
+    let rop = ag_int_op_str(ctx, a, n.kids[1])
+    if lop != "" && rop != "" {
+      if op == "+" || op == "-" || op == "*" {
+        mut ins = "imulq"
+        if op == "+" { ins = "addq" }
+        if op == "-" { ins = "subq" }
+        mut ch = a.chunks
+        ch = list.push(ch, "    movq ")
+        ch = list.push(ch, lop)
+        ch = list.push(ch, ", %rax\n    ")
+        ch = list.push(ch, ins)
+        ch = list.push(ch, " ")
+        ch = list.push(ch, rop)
+        ch = list.push(ch, ", %rax\n    movq $1, ")
+        ch = list.push(ch, ag_disp(dest, 0).str)
+        ch = list.push(ch, "(%rbp)\n    movq %rax, ")
+        ch = list.push(ch, ag_disp(dest, 8).str)
+        ch = list.push(ch, "(%rbp)\n")
+        return ag_with_chunks(a, ch)
+      }
+      if op == "/" || op == "%" {
+        if ctx.nodes[n.kids[1]].kind == 17 {
+          let dimm = ag_is_nonzero_nonneg1_imm32(ctx.nodes[n.kids[1]].text)
+          if dimm != "" {
+            mut ch = a.chunks
+            ch = list.push(ch, "    movq ")
+            ch = list.push(ch, lop)
+            ch = list.push(ch, ", %rax\n    movq ")
+            ch = list.push(ch, dimm)
+            ch = list.push(ch, ", %rcx\n    cqto\n    idivq %rcx\n")
+            if op == "%" {
+              ch = list.push(ch, "    movq %rdx, %rax\n")
+            }
+            ch = list.push(ch, "    movq $1, ")
+            ch = list.push(ch, ag_disp(dest, 0).str)
+            ch = list.push(ch, "(%rbp)\n    movq %rax, ")
+            ch = list.push(ch, ag_disp(dest, 8).str)
+            ch = list.push(ch, "(%rbp)\n")
+            return ag_with_chunks(a, ch)
+          }
+        }
+      } else {
+        mut cc = "setge"
+        if op == "==" { cc = "sete" }
+        if op == "!=" { cc = "setne" }
+        if op == "<" { cc = "setl" }
+        if op == "<=" { cc = "setle" }
+        if op == ">" { cc = "setg" }
+        mut ch = a.chunks
+        ch = list.push(ch, "    movq ")
+        ch = list.push(ch, lop)
+        ch = list.push(ch, ", %rax\n    cmpq ")
+        ch = list.push(ch, rop)
+        ch = list.push(ch, ", %rax\n    ")
+        ch = list.push(ch, cc)
+        ch = list.push(ch, " %al\n    movzbl %al, %r10d\n    movq $3, ")
+        ch = list.push(ch, ag_disp(dest, 0).str)
+        ch = list.push(ch, "(%rbp)\n    movq %r10, ")
+        ch = list.push(ch, ag_disp(dest, 8).str)
+        ch = list.push(ch, "(%rbp)\n")
+        return ag_with_chunks(a, ch)
+      }
+    }
+  }
+  mut cur = a
+  mut loff = ag_nonscalar_local_off(ctx, cur, n.kids[0])
+  mut claimed = 0
+  if loff == 0 {
+    let tl = ag_temp_claim(cur, 1)
+    loff = ag_temp_off(tl.a, tl.id)
+    cur = ag_gen_expr(ctx, tl.a, n.kids[0], loff)
+    claimed = 1
+  }
+  mut roff = ag_nonscalar_local_off(ctx, cur, n.kids[1])
+  if roff == 0 {
+    let tr = ag_temp_claim(cur, 1)
+    roff = ag_temp_off(tr.a, tr.id)
+    cur = ag_gen_expr(ctx, tr.a, n.kids[1], roff)
+    claimed = claimed + 1
+  }
   if op == "==" || op == "!=" {
     mut ch = cur.chunks
     if lkind == 1 || lkind == 3 {
@@ -1023,7 +1313,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           ch = list.push(ch, (0 - roff).str)
           ch = list.push(ch, "(%rbp), %rsi\n")
           if lkind == 11 &&
-            option.or(cur.fc.meta.struct_map.get(ctx.types[lt].name), -1) >= 0 {
+             option.or(cur.fc.meta.struct_map.get(ctx.types[lt].name), -1) >= 0 {
             ch = list.push(ch, "    call mou_asm_struct_eq\n")
           } else {
             ch = list.push(ch, "    call mou_asm_val_eq_i\n")
@@ -1039,7 +1329,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if op == "+" && lkind == 4 {
     mut ch = cur.chunks
@@ -1050,7 +1340,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
     ch = list.push(ch, (0 - roff).str)
     ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_str_concat\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if lkind == 4 {
     mut ch = cur.chunks
@@ -1062,8 +1352,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, ag_disp(roff, 8).str)
     ch = list.push(ch, "(%rbp), %rdx\n    movq ")
     ch = list.push(ch, ag_disp(roff, 16).str)
-    ch = list.push(ch,
-      "(%rbp), %rcx\n    call mou_str_cmp\n    cmpl $0, %eax\n    ")
+    ch = list.push(ch, "(%rbp), %rcx\n    call mou_str_cmp\n    cmpl $0, %eax\n    ")
     mut cc = "setge"
     if op == "<" { cc = "setl" }
     if op == "<=" { cc = "setle" }
@@ -1074,7 +1363,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if lkind == 2 {
     if op == "+" || op == "-" || op == "*" || op == "/" {
@@ -1094,7 +1383,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       ch = list.push(ch, "(%rbp)\n    movsd %xmm0, ")
       ch = list.push(ch, ag_disp(dest, 8).str)
       ch = list.push(ch, "(%rbp)\n")
-      return ag_temp_release(ag_with_chunks(cur, ch), 2)
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
     }
     let lr1 = ag_new_label(cur)
     let lr2 = ag_new_label(lr1.a)
@@ -1142,7 +1431,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if op == "/" || op == "%" {
     cur = ag_diag_site(ctx, cur, node)
@@ -1198,7 +1487,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   mut ch = cur.chunks
   ch = list.push(ch, "    movq ")
@@ -1227,13 +1516,105 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   ch = list.push(ch, "(%rbp)\n    movq %r10, ")
   ch = list.push(ch, ag_disp(dest, 8).str)
   ch = list.push(ch, "(%rbp)\n")
-  return ag_temp_release(ag_with_chunks(cur, ch), 2)
+  return ag_temp_release(ag_with_chunks(cur, ch), claimed)
+}
+
+fn ag_is_pure_int_tree(ctx: Ctx, a: AS, node: Int) -> Bool {
+  let n = ctx.nodes[node]
+  if n.kind == 17 { return ag_imm32_str(n.text) != "" }
+  if n.kind == 21 && n.text != "unit" {
+    let info = ag_slot_info(a, ctx.uid_of[node])
+    return info % 16 == 1
+  }
+  if n.kind == 23 && n.text == "-" &&
+     ctx.types[ctx.ty_of[n.kids[0]]].kind == 1 {
+    return ag_is_pure_int_tree(ctx, a, n.kids[0])
+  }
+  if n.kind == 22 && ctx.types[ctx.ty_of[n.kids[0]]].kind == 1 {
+    let op = n.text
+    if op == "+" || op == "-" || op == "*" {
+      return ag_is_pure_int_tree(ctx, a, n.kids[0]) &&
+             ag_is_pure_int_tree(ctx, a, n.kids[1])
+    }
+    if op == "/" || op == "%" {
+      return ctx.nodes[n.kids[1]].kind == 17 &&
+             ag_is_nonzero_nonneg1_imm32(ctx.nodes[n.kids[1]].text) != "" &&
+             ag_is_pure_int_tree(ctx, a, n.kids[0])
+    }
+  }
+  return false
+}
+fn ag_gen_int_val(ctx: Ctx, a: AS, node: Int) -> AS {
+  let n = ctx.nodes[node]
+  if n.kind == 17 || n.kind == 21 {
+    mut ch = a.chunks
+    ch = list.push(ch, "    movq ")
+    ch = list.push(ch, ag_int_op_str(ctx, a, node))
+    ch = list.push(ch, ", %rax\n")
+    return ag_with_chunks(a, ch)
+  }
+  if n.kind == 23 {
+    let cur = ag_gen_int_val(ctx, a, n.kids[0])
+    mut ch = cur.chunks
+    ch = list.push(ch, "    negq %rax\n")
+    return ag_with_chunks(cur, ch)
+  }
+  let op = n.text
+  let cur1 = ag_gen_int_val(ctx, a, n.kids[0])
+  let rop = ag_int_op_str(ctx, cur1, n.kids[1])
+  if rop != "" {
+    mut ch = cur1.chunks
+    if op == "/" || op == "%" {
+      ch = list.push(ch, "    movq ")
+      ch = list.push(ch, rop)
+      ch = list.push(ch, ", %rcx\n    cqto\n    idivq %rcx\n")
+      if op == "%" {
+        ch = list.push(ch, "    movq %rdx, %rax\n")
+      }
+    } else {
+      mut ins = "imulq"
+      if op == "+" { ins = "addq" }
+      if op == "-" { ins = "subq" }
+      ch = list.push(ch, "    ")
+      ch = list.push(ch, ins)
+      ch = list.push(ch, " ")
+      ch = list.push(ch, rop)
+      ch = list.push(ch, ", %rax\n")
+    }
+    return ag_with_chunks(cur1, ch)
+  }
+  mut ch = cur1.chunks
+  ch = list.push(ch, "    pushq %rax\n")
+  let cur2 = ag_gen_int_val(ctx, ag_with_chunks(cur1, ch), n.kids[1])
+  ch = cur2.chunks
+  ch = list.push(ch, "    popq %rcx\n")
+  if op == "+" {
+    ch = list.push(ch, "    addq %rcx, %rax\n")
+  } else {
+    if op == "-" {
+      ch = list.push(ch, "    subq %rax, %rcx\n    movq %rcx, %rax\n")
+    } else {
+      ch = list.push(ch, "    imulq %rcx, %rax\n")
+    }
+  }
+  return ag_with_chunks(cur2, ch)
 }
 
 fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   let n = ctx.nodes[node]
   if n.kind == 17 {
+    let imm = ag_imm32_str(n.text)
     mut ch = a.chunks
+    if imm != "" {
+      ch = list.push(ch, "    movq $1, ")
+      ch = list.push(ch, ag_disp(dest, 0).str)
+      ch = list.push(ch, "(%rbp)\n    movq ")
+      ch = list.push(ch, imm)
+      ch = list.push(ch, ", ")
+      ch = list.push(ch, ag_disp(dest, 8).str)
+      ch = list.push(ch, "(%rbp)\n")
+      return ag_with_chunks(a, ch)
+    }
     ch = list.push(ch, "    movabsq $0x")
     ch = list.push(ch, cm_int_lit_hex(n.text))
     ch = list.push(ch, ", %r10\n    movq $1, ")
@@ -1431,13 +1812,23 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     let name = ctx.types[ctx.ty_of[node]].name
     let si = option.or(meta.struct_map.get(name), -1)
     let nover = n.kids.len - 1
-    let tr = ag_temp_claim(a, 1 + nover)
-    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-      ag_temp_off(tr.a, tr.id))
+    mut cur = a
+    mut boff = ag_nonscalar_local_off(ctx, cur, n.kids[0])
+    mut claimed = 0
+    if boff == 0 {
+      let tb = ag_temp_claim(cur, 1)
+      boff = ag_temp_off(tb.a, tb.id)
+      cur = ag_gen_expr(ctx, tb.a, n.kids[0], boff)
+      claimed = 1
+    }
+    mut ovr_offs: List<Int> = []
     mut i = 1
     while i < n.kids.len {
-      cur = ag_gen_expr(ctx, cur, ctx.nodes[n.kids[i]].kids[0],
-        ag_temp_off(cur, tr.id + i))
+      let tr = ag_temp_claim(cur, 1)
+      let toff = ag_temp_off(tr.a, tr.id)
+      cur = ag_gen_expr(ctx, tr.a, ctx.nodes[n.kids[i]].kids[0], toff)
+      ovr_offs = list.push(ovr_offs, toff)
+      claimed = claimed + 1
       i = i + 1
     }
     mut csize = 0
@@ -1451,7 +1842,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch,
       "(%rip), %rax\n    movq %rax, 0(%r10)\n    leaq 16(%r10), %r10\n")
     ch = list.push(ch, "    movq ")
-    ch = list.push(ch, ag_disp(ag_temp_off(cur, tr.id), 8).str)
+    ch = list.push(ch, ag_disp(boff, 8).str)
     ch = list.push(ch, "(%rbp), %r11\n")
     mut q = 0
     while q * 8 < csize {
@@ -1472,7 +1863,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         let fkind = ag_field_kind_m(ctx, meta.struct_map, s.ftypes[idx])
         let foff = foffs[idx]
         let fsz = ag_field_size(fkind)
-        let toff = ag_temp_off(cur, tr.id + oi)
+        let toff = ovr_offs[oi - 1]
         mut qq = 0
         while qq * 8 < fsz {
           mut srcoff = 8 + qq * 8
@@ -1499,33 +1890,65 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       "(%rbp)\n    movabsq $0x8000000000000000, %rax\n    orq %rax, ")
     ch = list.push(ch, ag_disp(dest, 16).str)
     ch = list.push(ch, "(%rbp)\n")
-    return ag_temp_release(ag_with_chunks(cur, ch), 1 + nover)
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if n.kind == 25 { return ag_gen_member(ctx, a, node, dest) }
   if n.kind == 24 { return ag_gen_call(ctx, a, node, dest) }
   if n.kind == 26 {
     let bt = ctx.ty_of[n.kids[0]]
-    mut aa = ag_diag_site(ctx, a, node)
-    let tr = ag_temp_claim(aa, 2)
-    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-      ag_temp_off(tr.a, tr.id))
-    cur = ag_gen_expr(ctx, cur, n.kids[1],
-      ag_temp_off(cur, tr.id + 1))
+    let is_map = ctx.types[bt].kind == 8
+    mut cur = ag_diag_site(ctx, a, node)
+    mut boff = ag_nonscalar_local_off(ctx, cur, n.kids[0])
+    mut claimed = 0
+    if boff == 0 {
+      let tb = ag_temp_claim(cur, 1)
+      boff = ag_temp_off(tb.a, tb.id)
+      cur = ag_gen_expr(ctx, tb.a, n.kids[0], boff)
+      claimed = 1
+    }
+    if is_map {
+      mut koff = ag_nonscalar_local_off(ctx, cur, n.kids[1])
+      if koff == 0 {
+        let tk = ag_temp_claim(cur, 1)
+        koff = ag_temp_off(tk.a, tk.id)
+        cur = ag_gen_expr(ctx, tk.a, n.kids[1], koff)
+        claimed = claimed + 1
+      }
+      mut ch = cur.chunks
+      ch = list.push(ch, "    leaq ")
+      ch = list.push(ch, (0 - dest).str)
+      ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
+      ch = list.push(ch, (0 - boff).str)
+      ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
+      ch = list.push(ch, (0 - koff).str)
+      ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_map_get_val\n")
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
+    }
+    let iop = ag_int_op_str(ctx, cur, n.kids[1])
+    if iop != "" {
+      mut ch = cur.chunks
+      ch = list.push(ch, "    leaq ")
+      ch = list.push(ch, (0 - dest).str)
+      ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
+      ch = list.push(ch, (0 - boff).str)
+      ch = list.push(ch, "(%rbp), %rsi\n    movq ")
+      ch = list.push(ch, iop)
+      ch = list.push(ch, ", %rdx\n    call mou_asm_list_get_val\n")
+      return ag_temp_release(ag_with_chunks(cur, ch), claimed)
+    }
+    let tk = ag_temp_claim(cur, 1)
+    let ioff = ag_temp_off(tk.a, tk.id)
+    cur = ag_gen_expr(ctx, tk.a, n.kids[1], ioff)
+    claimed = claimed + 1
     mut ch = cur.chunks
     ch = list.push(ch, "    leaq ")
     ch = list.push(ch, (0 - dest).str)
     ch = list.push(ch, "(%rbp), %rdi\n    leaq ")
-    ch = list.push(ch, (0 - ag_temp_off(cur, tr.id)).str)
-    if ctx.types[bt].kind == 8 {
-      ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
-      ch = list.push(ch, (0 - ag_temp_off(cur, tr.id + 1)).str)
-      ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_map_get_val\n")
-    } else {
-      ch = list.push(ch, "(%rbp), %rsi\n    movq ")
-      ch = list.push(ch, ag_disp(ag_temp_off(cur, tr.id + 1), 8).str)
-      ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_list_get_val\n")
-    }
-    return ag_temp_release(ag_with_chunks(cur, ch), 2)
+    ch = list.push(ch, (0 - boff).str)
+    ch = list.push(ch, "(%rbp), %rsi\n    movq ")
+    ch = list.push(ch, ag_disp(ioff, 8).str)
+    ch = list.push(ch, "(%rbp), %rdx\n    call mou_asm_list_get_val\n")
+    return ag_temp_release(ag_with_chunks(cur, ch), claimed)
   }
   if n.kind == 27 {
     let tr = ag_temp_claim(a, 1)
@@ -1545,7 +1968,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       ch = list.push(ch, (0 - toff).str)
       ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
       ch = list.push(ch, (0 - cur.fc.result_off).str)
-      ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+      ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
     }
     ch = list.push(ch, "    jmp .L")
     ch = list.push(ch, cur.fc.epi_label.str)
@@ -1553,7 +1976,7 @@ fn ag_gen_expr(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, l1)
     ch = list.push(ch, ":\n    leaq 8(%rax), %rsi\n    leaq ")
     ch = list.push(ch, (0 - dest).str)
-    ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+    ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
     return ag_temp_release(ag_with_chunks(cur, ch), 1)
   }
   if n.kind == 23 {
@@ -1658,6 +2081,53 @@ fn ag_gen_assign(ctx: Ctx, a: AS, expr: Int, uid: Int) -> AS {
   let off = info / 16
   let kind = info % 16
   if kind == 0 { return ag_gen_expr(ctx, a, expr, off) }
+  let dst_s = (0 - off).str
+  if kind == 1 || kind == 3 {
+    let op = ag_int_op_str(ctx, a, expr)
+    if op != "" {
+      mut ch = a.chunks
+      if str.byte_at(op, 0) == 36 {
+        ch = list.push(ch, "    movq ")
+        ch = list.push(ch, op)
+        ch = list.push(ch, ", ")
+      } else {
+        ch = list.push(ch, "    movq ")
+        ch = list.push(ch, op)
+        ch = list.push(ch, ", %rax\n    movq %rax, ")
+      }
+      ch = list.push(ch, dst_s)
+      ch = list.push(ch, "(%rbp)\n")
+      return ag_with_chunks(a, ch)
+    }
+    if kind == 1 {
+      let en = ctx.nodes[expr]
+      if en.kind == 22 && (en.text == "+" || en.text == "-") {
+        let lop = ag_int_op_str(ctx, a, en.kids[0])
+        let rop = ag_int_op_str(ctx, a, en.kids[1])
+        if lop == dst_s + "(%rbp)" && rop != "" && str.byte_at(rop, 0) == 36 {
+          mut ch = a.chunks
+          if en.text == "+" {
+            ch = list.push(ch, "    addq ")
+          } else {
+            ch = list.push(ch, "    subq ")
+          }
+          ch = list.push(ch, rop)
+          ch = list.push(ch, ", ")
+          ch = list.push(ch, dst_s)
+          ch = list.push(ch, "(%rbp)\n")
+          return ag_with_chunks(a, ch)
+        }
+      }
+      if ag_is_pure_int_tree(ctx, a, expr) {
+        let cur = ag_gen_int_val(ctx, a, expr)
+        mut ch = cur.chunks
+        ch = list.push(ch, "    movq %rax, ")
+        ch = list.push(ch, dst_s)
+        ch = list.push(ch, "(%rbp)\n")
+        return ag_with_chunks(cur, ch)
+      }
+    }
+  }
   let tr = ag_temp_claim(a, 1)
   let toff = ag_temp_off(tr.a, tr.id)
   mut cur = ag_gen_expr(ctx, tr.a, expr, toff)
@@ -1671,8 +2141,78 @@ fn ag_gen_assign(ctx: Ctx, a: AS, expr: Int, uid: Int) -> AS {
     ch = list.push(ch, ag_disp(toff, 8).str)
     ch = list.push(ch, "(%rbp), %rax\n    movq %rax, ")
   }
-  ch = list.push(ch, (0 - off).str)
+  ch = list.push(ch, dst_s)
   ch = list.push(ch, "(%rbp)\n")
+  return ag_temp_release(ag_with_chunks(cur, ch), 1)
+}
+fn ag_gen_cond_jump(ctx: Ctx, a: AS, cond: Int, label_s: Str) -> AS {
+  let cn = ctx.nodes[cond]
+  if cn.kind == 22 {
+    let op = cn.text
+    if op == "==" || op == "!=" || op == "<" || op == "<=" ||
+       op == ">" || op == ">=" {
+      let lk = ctx.types[ctx.ty_of[cn.kids[0]]].kind
+      if lk == 1 || lk == 3 {
+        let lop = ag_int_op_str(ctx, a, cn.kids[0])
+        let rop = ag_int_op_str(ctx, a, cn.kids[1])
+        if lop != "" && rop != "" {
+          mut jcc = "jl"
+          if op == "==" { jcc = "jne" }
+          if op == "!=" { jcc = "je" }
+          if op == "<" { jcc = "jge" }
+          if op == "<=" { jcc = "jg" }
+          if op == ">" { jcc = "jle" }
+          mut ch = a.chunks
+          ch = list.push(ch, "    movq ")
+          ch = list.push(ch, lop)
+          ch = list.push(ch, ", %rax\n    cmpq ")
+          ch = list.push(ch, rop)
+          ch = list.push(ch, ", %rax\n    ")
+          ch = list.push(ch, jcc)
+          ch = list.push(ch, " .L")
+          ch = list.push(ch, label_s)
+          ch = list.push(ch, "\n")
+          return ag_with_chunks(a, ch)
+        }
+      }
+    }
+  }
+  let cop = ag_int_op_str(ctx, a, cond)
+  if cop != "" {
+    if cop == "$1" { return a }
+    mut ch = a.chunks
+    if cop == "$0" {
+      ch = list.push(ch, "    jmp .L")
+    } else {
+      ch = list.push(ch, "    cmpq $0, ")
+      ch = list.push(ch, cop)
+      ch = list.push(ch, "\n    je .L")
+    }
+    ch = list.push(ch, label_s)
+    ch = list.push(ch, "\n")
+    return ag_with_chunks(a, ch)
+  }
+  if cn.kind == 23 && cn.text == "!" {
+    let iop = ag_int_op_str(ctx, a, cn.kids[0])
+    if iop != "" && str.byte_at(iop, 0) != 36 {
+      mut ch = a.chunks
+      ch = list.push(ch, "    cmpq $0, ")
+      ch = list.push(ch, iop)
+      ch = list.push(ch, "\n    jne .L")
+      ch = list.push(ch, label_s)
+      ch = list.push(ch, "\n")
+      return ag_with_chunks(a, ch)
+    }
+  }
+  let tr = ag_temp_claim(a, 1)
+  let toff = ag_temp_off(tr.a, tr.id)
+  mut cur = ag_gen_expr(ctx, tr.a, cond, toff)
+  mut ch = cur.chunks
+  ch = list.push(ch, "    cmpq $0, ")
+  ch = list.push(ch, ag_disp(toff, 8).str)
+  ch = list.push(ch, "(%rbp)\n    je .L")
+  ch = list.push(ch, label_s)
+  ch = list.push(ch, "\n")
   return ag_temp_release(ag_with_chunks(cur, ch), 1)
 }
 fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
@@ -1680,8 +2220,8 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
   if n.kind == 9 {
     mut idx = 0
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 21 &&
-      ctx.nodes[n.kids[idx]].has_text == 1 &&
-      ctx.nodes[n.kids[idx]].text == "mut" {
+       ctx.nodes[n.kids[idx]].has_text == 1 &&
+       ctx.nodes[n.kids[idx]].text == "mut" {
       idx = idx + 1
     }
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 8 {
@@ -1740,7 +2280,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
           ch = list.push(ch, (0 - coff).str)
           ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
           ch = list.push(ch, (j * 40).str)
-          ch = list.push(ch, "(%r10), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+          ch = list.push(ch, "(%r10), %rdi\n    call mou_copy40\n")
         }
         j = j + 1
       }
@@ -1758,8 +2298,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
       ch = list.push(ch, n.col.str)
       ch = list.push(ch, ", %r9d\n    pushq $0\n    leaq .Lstr")
       ch = list.push(ch, r3.id.str)
-      ch = list.push(ch,
-        "(%rip), %rax\n    pushq %rax\n    call mou_deferred_push\n    addq $16, %rsp\n")
+      ch = list.push(ch, "(%rip), %rax\n    pushq %rax\n    call mou_deferred_push\n    addq $16, %rsp\n")
       return ag_with_chunks(cur, ch)
     }
     mut kind = "ensure"
@@ -1771,23 +2310,14 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     let lr2 = ag_new_label(lr1.a)
     let l1 = lr1.id.str
     let l2 = lr2.id.str
-    let tr = ag_temp_claim(lr2.a, 1)
-    let toff = ag_temp_off(tr.a, tr.id)
-    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
-    mut ch = cur.chunks
-    ch = list.push(ch, "    cmpq $0, ")
-    ch = list.push(ch, ag_disp(toff, 8).str)
-    ch = list.push(ch, "(%rbp)\n    je .L")
-    ch = list.push(ch, l1)
-    ch = list.push(ch, "\n")
-    cur = ag_temp_release(ag_with_chunks(cur, ch), 1)
+    mut cur = ag_gen_cond_jump(ctx, lr2.a, n.kids[0], l1)
     let thennode = ctx.nodes[n.kids[1]]
     mut i = 0
     while i < thennode.kids.len {
       cur = ag_gen_stmt(ctx, cur, thennode.kids[i])
       i = i + 1
     }
-    ch = cur.chunks
+    mut ch = cur.chunks
     ch = list.push(ch, "    jmp .L")
     ch = list.push(ch, l2)
     ch = list.push(ch, "\n.L")
@@ -1811,24 +2341,25 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
   if n.kind == 14 {
     let lr1 = ag_new_label(a)
     let lr2 = ag_new_label(lr1.a)
+    let lr3 = ag_new_label(lr2.a)
     let l1 = lr1.id.str
     let l2 = lr2.id.str
-    mut ch = lr2.a.chunks
+    let l3 = lr3.id.str
+    mut ch = lr3.a.chunks
     ch = list.push(ch, ".L")
     ch = list.push(ch, l1)
     ch = list.push(ch, ":\n")
-    let tr = ag_temp_claim(ag_with_chunks(lr2.a, ch), 1)
-    let toff = ag_temp_off(tr.a, tr.id)
-    mut cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
+    mut cur = ag_gen_cond_jump(ctx, ag_with_chunks(lr3.a, ch), n.kids[0], l2)
     ch = cur.chunks
-    ch = list.push(ch, "    cmpq $0, ")
-    ch = list.push(ch, ag_disp(toff, 8).str)
-    ch = list.push(ch, "(%rbp)\n    je .L")
-    ch = list.push(ch, l2)
+    ch = list.push(ch, "    subl $1, mou_budget_tick(%rip)\n    jg .L")
+    ch = list.push(ch, l3)
     ch = list.push(ch, "\n")
-    cur = ag_temp_release(ag_with_chunks(cur, ch), 1)
-    cur = ag_diag_site(ctx, cur, node)
-    cur = ag_call(cur, "mou_budget_checkpoint")
+    cur = ag_diag_site(ctx, ag_with_chunks(cur, ch), node)
+    ch = cur.chunks
+    ch = list.push(ch, "    call mou_budget_check_now\n.L")
+    ch = list.push(ch, l3)
+    ch = list.push(ch, ":\n")
+    cur = ag_with_chunks(cur, ch)
     let bodynode = ctx.nodes[n.kids[1]]
     cur = ag_with_loops(cur,
       list.push(list.push(cur.loops, lr2.id), lr1.id))
@@ -1862,7 +2393,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     }
     let tr = ag_temp_claim(a, 1)
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-      ag_temp_off(tr.a, tr.id))
+                          ag_temp_off(tr.a, tr.id))
     return ag_temp_release(cur, 1)
   }
   if n.kind == 31 {
@@ -1893,18 +2424,49 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   let puids = cg_param_uids(ctx, fnidx)
   let epi_label = a.label
   let next_label = epi_label + 1
+  let fnnode = ctx.nodes[f.node]
+  mut body = -1
+  mut j = 0
+  mut flags = 0
+  while j < fnnode.kids.len {
+    let kn = fnnode.kids[j]
+    let kk = ctx.nodes[kn].kind
+    if kk == 16 {
+      body = kn
+      flags = ag_scan_fn_flags(ctx, a.fc.meta.fn_map, kn, 1, flags)
+    } else {
+      if kk == 11 || kk == 12 {
+        flags = ag_scan_fn_flags(ctx, a.fc.meta.fn_map, kn, 0, flags)
+      }
+    }
+    j = j + 1
+  }
+  let has_body_ensure = (flags % 2) == 1
+  let calls_user_fn = ((flags / 2) % 2) == 1
+  let need_depth = calls_user_fn || has_body_ensure
+  let need_deferred = a.fc.sites.len > 0 && need_depth
+  let need_zero_result = body < 0 || !ag_always_returns(ctx, body)
+  mut nlimits = 0
+  j = 0
+  while j < f.effs.len {
+    if f.limits[j] >= 0 { nlimits = nlimits + 1 }
+    j = j + 1
+  }
   mut sm: Map<Str, Int> = map.empty()
   mut cursor = 8
   let out_off = cursor
   mut argptr_off: List<Int> = []
-  mut j = 0
+  j = 0
   while j < f.pnames.len {
     cursor = cursor + 8
     argptr_off = list.push(argptr_off, cursor)
     j = j + 1
   }
-  cursor = cursor + 8
-  let mark_off = cursor
+  mut mark_off = 0
+  if need_deferred {
+    cursor = cursor + 8
+    mark_off = cursor
+  }
   cursor = ag_align16(cursor)
   cursor = cursor + 48
   let result_off = cursor
@@ -1915,15 +2477,6 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     if sk != 0 { cursor = cursor + 8 } else { cursor = cursor + 48 }
     param_off = list.push(param_off, cursor)
     sm = map.put_in_place(sm, puids[j].str, cursor * 16 + sk)
-    j = j + 1
-  }
-  let fnnode = ctx.nodes[f.node]
-  mut body = -1
-  j = 0
-  while j < fnnode.kids.len {
-    if ctx.nodes[fnnode.kids[j]].kind == 16 {
-      body = fnnode.kids[j]
-    }
     j = j + 1
   }
   mut local_uids: List<Int> = []
@@ -1940,7 +2493,7 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     let k = ctx.nodes[fnnode.kids[j]]
     if k.kind == 12 && ctx.aux_of[fnnode.kids[j]] != 0 {
       sm = map.put_in_place(sm, ctx.aux_of[fnnode.kids[j]].str,
-        result_off * 16)
+                            result_off * 16)
     }
     j = j + 1
   }
@@ -1948,43 +2501,52 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   cursor = ag_align16(cursor)
   let saved = a.chunks
   let fc = AC { meta: a.fc.meta, sites: a.fc.sites, gen_fn: fnidx,
-    result_off: result_off, epi_label: epi_label,
-    temp_cursor: cursor }
+                result_off: result_off, epi_label: epi_label,
+                temp_cursor: cursor }
   // body into a fresh chunk list first (frame size needs temp_max)
   mut cur = AS { chunks: [], label: next_label, strs: a.strs,
-    str_map: a.str_map, floats: a.floats,
-    float_map: a.float_map, slot_map: sm, temp_top: 0,
-    temp_max: 0, loops: a.loops, fc: fc }
-  cur = ag_diag_site(ctx, cur, f.node)
-  let r1 = ag_intern_str(cur, f.name)
-  let fname_id_s = r1.id.str
-  mut ch = r1.a.chunks
-  ch = list.push(ch, "    leaq .Lstr")
-  ch = list.push(ch, fname_id_s)
-  ch = list.push(ch, "(%rip), %rdi\n    call mou_depth_enter\n")
-  cur = ag_with_chunks(r1.a, ch)
-  mut nlimits = 0
-  j = 0
-  while j < f.effs.len {
-    if f.limits[j] >= 0 {
-      nlimits = nlimits + 1
-      let rb = ag_intern_str(cur, f.effs[j])
-      ch = rb.a.chunks
+                 str_map: a.str_map, floats: a.floats,
+                 float_map: a.float_map, ds_entries: a.ds_entries,
+                 ds_map: a.ds_map, slot_map: sm, temp_top: 0,
+                 temp_max: 0, loops: a.loops, fc: fc }
+  mut ch = cur.chunks
+  if need_depth || nlimits > 0 {
+    cur = ag_diag_site(ctx, cur, f.node)
+    let r1 = ag_intern_str(cur, f.name)
+    let fname_id_s = r1.id.str
+    cur = r1.a
+    ch = cur.chunks
+    if need_depth {
       ch = list.push(ch, "    leaq .Lstr")
       ch = list.push(ch, fname_id_s)
-      ch = list.push(ch, "(%rip), %rdi\n    leaq .Lstr")
-      ch = list.push(ch, rb.id.str)
-      ch = list.push(ch, "(%rip), %rsi\n    movabsq $")
-      ch = list.push(ch, f.limits[j].str)
-      ch = list.push(ch, ", %rdx\n    call mou_limit_push\n")
-      cur = ag_with_chunks(rb.a, ch)
+      ch = list.push(ch, "(%rip), %rdi\n    call mou_depth_enter\n")
     }
-    j = j + 1
+    cur = ag_with_chunks(cur, ch)
+    if nlimits > 0 {
+      j = 0
+      while j < f.effs.len {
+        if f.limits[j] >= 0 {
+          let rb = ag_intern_str(cur, f.effs[j])
+          ch = rb.a.chunks
+          ch = list.push(ch, "    leaq .Lstr")
+          ch = list.push(ch, fname_id_s)
+          ch = list.push(ch, "(%rip), %rdi\n    leaq .Lstr")
+          ch = list.push(ch, rb.id.str)
+          ch = list.push(ch, "(%rip), %rsi\n    movabsq $")
+          ch = list.push(ch, f.limits[j].str)
+          ch = list.push(ch, ", %rdx\n    call mou_limit_push\n")
+          cur = ag_with_chunks(rb.a, ch)
+        }
+        j = j + 1
+      }
+    }
+    ch = cur.chunks
   }
-  ch = cur.chunks
-  ch = list.push(ch, "    call mou_deferred_mark\n    movl %eax, ")
-  ch = list.push(ch, (0 - mark_off).str)
-  ch = list.push(ch, "(%rbp)\n")
+  if need_deferred {
+    ch = list.push(ch, "    call mou_deferred_mark\n    movl %eax, ")
+    ch = list.push(ch, (0 - mark_off).str)
+    ch = list.push(ch, "(%rbp)\n")
+  }
   cur = ag_with_chunks(cur, ch)
   j = 0
   while j < fnnode.kids.len {
@@ -2003,15 +2565,16 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   }
   let epi_s = cur.fc.epi_label.str
   ch = cur.chunks
-  ch = list.push(ch, "    jmp .L")
+  ch = list.push(ch, ".L")
   ch = list.push(ch, epi_s)
-  ch = list.push(ch, "\n.L")
-  ch = list.push(ch, epi_s)
-  ch = list.push(ch, ":\n    movl ")
-  ch = list.push(ch, (0 - mark_off).str)
-  ch = list.push(ch, "(%rbp), %edi\n    leaq ")
-  ch = list.push(ch, (0 - cur.fc.result_off).str)
-  ch = list.push(ch, "(%rbp), %rsi\n    call mou_asm_deferred_run\n")
+  ch = list.push(ch, ":\n")
+  if need_deferred {
+    ch = list.push(ch, "    movl ")
+    ch = list.push(ch, (0 - mark_off).str)
+    ch = list.push(ch, "(%rbp), %edi\n    leaq ")
+    ch = list.push(ch, (0 - cur.fc.result_off).str)
+    ch = list.push(ch, "(%rbp), %rsi\n    call mou_asm_deferred_run\n")
+  }
   cur = ag_with_chunks(cur, ch)
   j = 0
   while j < fnnode.kids.len {
@@ -2026,11 +2589,14 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     ch = list.push(ch, nlimits.str)
     ch = list.push(ch, ", %edi\n    call mou_limit_pop\n")
   }
-  ch = list.push(ch, "    call mou_depth_exit\n    leaq ")
+  if need_depth {
+    ch = list.push(ch, "    call mou_depth_exit\n")
+  }
+  ch = list.push(ch, "    leaq ")
   ch = list.push(ch, (0 - cur.fc.result_off).str)
   ch = list.push(ch, "(%rbp), %rsi\n    movq ")
   ch = list.push(ch, (0 - out_off).str)
-  ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+  ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
   let body_chunks = ch
   let frame = ag_align16(cur.fc.temp_cursor + cur.temp_max * 48)
   mut sym = "mou_fn_" + f.name
@@ -2078,8 +2644,7 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     if sk != 0 {
       ch = list.push(ch, "    movq ")
       ch = list.push(ch, ap_s)
-      ch = list.push(ch,
-        "(%rbp), %rax\n    movq 8(%rax), %rax\n    movq %rax, ")
+      ch = list.push(ch, "(%rbp), %rax\n    movq 8(%rax), %rax\n    movq %rax, ")
       ch = list.push(ch, (0 - param_off[j]).str)
       ch = list.push(ch, "(%rbp)\n")
     } else {
@@ -2087,14 +2652,15 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
       ch = list.push(ch, ap_s)
       ch = list.push(ch, "(%rbp), %rsi\n    leaq ")
       ch = list.push(ch, (0 - param_off[j]).str)
-      ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+      ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
     }
     j = j + 1
   }
-  ch = list.push(ch, "    leaq ")
-  ch = list.push(ch, (0 - cur.fc.result_off).str)
-  ch = list.push(ch,
-    "(%rbp), %rdi\n    xorl %eax, %eax\n    movl $5, %ecx\n    rep stosq\n")
+  if need_zero_result {
+    ch = list.push(ch, "    leaq ")
+    ch = list.push(ch, (0 - cur.fc.result_off).str)
+    ch = list.push(ch, "(%rbp), %rdi\n    xorl %eax, %eax\n    movl $5, %ecx\n    rep stosq\n")
+  }
   j = 0
   while j < body_chunks.len {
     ch = list.push(ch, body_chunks[j])
@@ -2131,12 +2697,13 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   cursor = ag_align16(cursor)
   let saved = a.chunks
   let fc = AC { meta: a.fc.meta, sites: a.fc.sites, gen_fn: site.fnidx,
-    result_off: result_off, epi_label: -1,
-    temp_cursor: cursor }
+                result_off: result_off, epi_label: -1,
+                temp_cursor: cursor }
   mut cur = AS { chunks: [], label: a.label, strs: a.strs,
-    str_map: a.str_map, floats: a.floats,
-    float_map: a.float_map, slot_map: sm, temp_top: 0,
-    temp_max: 0, loops: a.loops, fc: fc }
+                 str_map: a.str_map, floats: a.floats,
+                 float_map: a.float_map, ds_entries: a.ds_entries,
+                 ds_map: a.ds_map, slot_map: sm, temp_top: 0,
+                 temp_max: 0, loops: a.loops, fc: fc }
   let tr = ag_temp_claim(cur, 1)
   let toff = ag_temp_off(tr.a, tr.id)
   cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
@@ -2166,7 +2733,7 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   ch = list.push(ch, (0 - caps_off).str)
   ch = list.push(ch, "(%rbp)\n    leaq 16(%rbp), %rsi\n    leaq ")
   ch = list.push(ch, (0 - cur.fc.result_off).str)
-  ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+  ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
   j = 0
   while j < caps_list.len {
     let sk = ag_scalar_kind(ctx, ctx.ty_of[caps_list[j]])
@@ -2184,7 +2751,7 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
       ch = list.push(ch, (j * 40).str)
       ch = list.push(ch, "(%rax), %rsi\n    leaq ")
       ch = list.push(ch, (0 - cap_off[j]).str)
-      ch = list.push(ch, "(%rbp), %rdi\n    movl $5, %ecx\n    rep movsq\n")
+      ch = list.push(ch, "(%rbp), %rdi\n    call mou_copy40\n")
     }
     j = j + 1
   }
@@ -2287,8 +2854,61 @@ fn ag_gen_entry(ctx: Ctx, a: AS, main_idx: Int) -> AS {
   return ag_with_chunks(cur, ch)
 }
 
+fn ag_emit_asciz(ch_in: List<Str>, s: Str, oct: List<Str>) -> List<Str> {
+  mut ch = ch_in
+  let len = s.len
+  ch = list.push(ch, "    .asciz \"")
+  mut start = 0
+  mut k = 0
+  while k < len {
+    let b = str.byte_at(s, k)
+    if b >= 32 && b <= 126 && b != 34 && b != 92 {
+      k = k + 1
+    } else {
+      if k > start {
+        ch = list.push(ch, str.slice(s, start, k))
+      }
+      if b == 92 {
+        ch = list.push(ch, "\\\\")
+      } else {
+        if b == 34 {
+          ch = list.push(ch, "\\\"")
+        } else {
+          if b == 10 {
+            ch = list.push(ch, "\\n")
+          } else {
+            if b == 13 {
+              ch = list.push(ch, "\\r")
+            } else {
+              if b == 9 {
+                ch = list.push(ch, "\\t")
+              } else {
+                ch = list.push(ch, "\\")
+                ch = list.push(ch, oct[b / 64])
+                ch = list.push(ch, oct[(b / 8) % 8])
+                ch = list.push(ch, oct[b % 8])
+              }
+            }
+          }
+        }
+      }
+      k = k + 1
+      start = k
+    }
+  }
+  if start == 0 {
+    if len > 0 { ch = list.push(ch, s) }
+  } else {
+    if len > start {
+      ch = list.push(ch, str.slice(s, start, len))
+    }
+  }
+  ch = list.push(ch, "\"\n")
+  return ch
+}
+
 fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
-  cur_file: Str) -> Str
+              cur_file: Str) -> Str
   effects [io.write, sys]
   requires true
 {
@@ -2296,14 +2916,14 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   let sites = df_collect(caps, ctx, cur_file)
   let meta = ag_meta_build(ctx, sites)
   let fc = AC { meta: meta, sites: sites, gen_fn: -1,
-    result_off: 0, epi_label: 0, temp_cursor: 0 }
-  mut cur =
-    AS { chunks: ["# generated by mouc (x86-64 asm backend); do not edit\n",
-    "    .text\n"],
-    label: 0, strs: [], str_map: map.empty(),
-    floats: [], float_map: map.empty(),
-    slot_map: map.empty(), temp_top: 0, temp_max: 0,
-    loops: [], fc: fc }
+                result_off: 0, epi_label: 0, temp_cursor: 0 }
+  // mou_copy40 clobbers: %rax, %xmm0, %xmm1; preserves %r10, %r11 (local to this unit).
+  mut cur = AS { chunks: ["# generated by mouc (x86-64 asm backend); do not edit\n", "    .text\n", "    .section .text.mou_copy40,\"ax\",@progbits\n    .type mou_copy40, @function\nmou_copy40:\n    movups (%rsi), %xmm0\n    movups 16(%rsi), %xmm1\n    movq 32(%rsi), %rax\n    movups %xmm0, (%rdi)\n    movups %xmm1, 16(%rdi)\n    movq %rax, 32(%rdi)\n    ret\n    .size mou_copy40, .-mou_copy40\n\n"],
+                 label: 0, strs: [], str_map: map.empty(),
+                 floats: [], float_map: map.empty(),
+                 ds_entries: [], ds_map: map.empty(),
+                 slot_map: map.empty(), temp_top: 0, temp_max: 0,
+                 loops: [], fc: fc }
   mut i = 0
   while i < ctx.fns.len {
     cur = ag_gen_fn(ctx, cur, i)
@@ -2315,7 +2935,7 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     i = i + 1
   }
   cur = ag_gen_entry(ctx, cur, main_idx)
-  let byte_strs = cur.fc.meta.byte_strs
+  let oct = cur.fc.meta.oct_digits
   mut ch = cur.chunks
   ch = list.push(ch, "    .section .rodata\n")
   i = 0
@@ -2323,26 +2943,21 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     ch = list.push(ch, ".Lstr")
     ch = list.push(ch, i.str)
     ch = list.push(ch, ":\n")
-    let s = cur.strs[i]
-    let len = s.len
-    mut j = 0
-    while j <= len {
-      ch = list.push(ch, "    .byte ")
-      mut k = j
-      mut end = j + 16
-      if end > len + 1 { end = len + 1 }
-      while k < end {
-        if k > j { ch = list.push(ch, ",") }
-        if k < len {
-          ch = list.push(ch, byte_strs[str.byte_at(s, k)])
-        } else {
-          ch = list.push(ch, "0")
-        }
-        k = k + 1
-      }
-      ch = list.push(ch, "\n")
-      j = j + 16
-    }
+    ch = ag_emit_asciz(ch, cur.strs[i], oct)
+    i = i + 1
+  }
+  i = 0
+  while i < cur.ds_entries.len {
+    let d = cur.ds_entries[i]
+    ch = list.push(ch, "    .align 8\n.Lds")
+    ch = list.push(ch, i.str)
+    ch = list.push(ch, ":\n    .quad .Lstr")
+    ch = list.push(ch, d.file_id.str)
+    ch = list.push(ch, "\n    .long ")
+    ch = list.push(ch, d.line.str)
+    ch = list.push(ch, "\n    .long ")
+    ch = list.push(ch, d.col.str)
+    ch = list.push(ch, "\n")
     i = i + 1
   }
   i = 0
@@ -2351,7 +2966,7 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
     ch = list.push(ch, i.str)
     ch = list.push(ch, ":\n    .quad 0x")
     ch = list.push(ch, cur.floats[i])
-    ch = list.push(ch, "\n")
+    ch = list.push(ch, "\n    .quad 0\n")
     i = i + 1
   }
   cur = ag_with_chunks(cur, ch)

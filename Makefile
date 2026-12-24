@@ -42,7 +42,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
 	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         tests/m15_net_session.mou tests/m15_net_bytes.mou \
-         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou \
+         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -219,6 +219,7 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	else echo "FAIL m18 gc churn"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_fmt.sh > "$$TMP/fmt.log" 2>&1; then cat "$$TMP/fmt.log"; else cat "$$TMP/fmt.log"; echo "FAIL fmt suite"; fail=1; fi; \
 	if sh tests/run_lsp.sh > "$$TMP/lsp.log" 2>&1; then cat "$$TMP/lsp.log"; else cat "$$TMP/lsp.log"; echo "FAIL lsp suite"; fail=1; fi; \
+	if sh tests/run_m19.sh > "$$TMP/m19.log" 2>&1; then cat "$$TMP/m19.log"; else cat "$$TMP/m19.log"; echo "FAIL m19 suite"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \
