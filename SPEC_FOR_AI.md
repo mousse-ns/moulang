@@ -426,6 +426,11 @@ total = total + 1  // 只有 mut 可赋值
     longest-submatch、非 Python leftmost-first）；未参与或空组
     为 `""`，重复组取最后一次迭代；组数上限 32。`.` 不匹配
     `\n` 且无 DOTALL 标志，跨行懒惰捕获不可用。
+    `re.captures_borrowed(text, pattern)`→同 `re.captures`
+    签名与匹配语义，但结果为借用视图：复用静态缓冲、零
+    GC/arena 分配，适合逐行长批处理；**下一次
+    `re.captures_borrowed` 调用使上次结果失效**（与
+    borrowed Reader 行同理），要保留先 `str.copy`。
   - `csv.parse(body)`→`Result<List<List<Str>>, Err>`（第 3 轮）：
     RFC 4180/Python excel 语义——引号仅字段首有效、双写引号、
     引号内嵌逗号/换行、CRLF/LF/CR 行尾、空行得 `[]`、尾随

@@ -1063,3 +1063,16 @@ definition/references；单线程顺序处理，一份大文档检查
 read_chunk 调用）。下一步按路线评估：增量/分代回收治
 自编译时间、fmt 结构重排、以及上述摩擦（Result.or、
 str.rfind、read_chunk 非阻塞形）哪个先有场景证据。
+
+## PR #2 合并记录（2026-12-25）
+
+NineStars-H 的性能与安全修复（b2578bc）rebase 到 v1.6.0
+后合并（e3110a3）。内容：map 新键插入拷贝 key 字节
+（borrowed 视图作 key 跨缓冲复用不失效，真 bug 修复）；
+mou_alloc_uninit 溢出防护；re.captures_borrowed 借用
+视图零 GC/arena 分配（下次调用使上次结果失效，保留先
+str.copy，语义已同步 SPEC_FOR_AI.md）；两后端函数
+预扫描省叶子开销、诊断表去重、无失败模块调用消除。
+验收（隔离克隆复跑）：make test 零 FAIL（fmt 124/0、
+lsp 28、m19 8/8、selfhost A==B），make selfhost
+289/0，Stage-2 mouc 体积 -23.5% 与声称逐字一致。
