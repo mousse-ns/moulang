@@ -5,6 +5,30 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.7.0 — 2026-12-25（包管理第一步：vendoring + 哈希锁）
+
+每日进化第五期，工具链路线项，执行 M8 既定决议（先
+vendoring + 内容哈希锁定，不做注册中心）。新增
+`mouc vendor [--check]`（selfhost/vendor.mou，Moulang 写，
+bootstrap 存档无此命令）：项目根 `mou.json` 声明路径依赖
+`{"dependencies": {"libx": {"path": "../libx"}}}`，sync 把
+每个依赖的全部 `.mou` 按相对布局原子拷进 `vendor/<name>/`
+并写确定性 `mou.lock.json`（每包 source + 每文件 sha256）；
+重跑同步变更、删 stale、按旧锁清掉已删依赖的目录。
+`--check` 验 vendor 树与锁、manifest 与锁一致（逐条
+E_VENDOR_003、退出 1），不要求依赖源码在场。拷入后用既有
+import 引用 `import "vendor/<name>/..."`。新错误码
+E_VENDOR_001/002/003（只增不改义）。权限面不变：源经
+io.read_dir("/") 读、写经 io.write_dir(".") 逐调用复查，
+符号链接 .mou 拒绝。无版本解析/传递依赖/网络抓取（扩
+proc/net 能力需单独场景证明）。
+
+证据：tests/run_vendor.sh 19 PASS（拷贝/锁哈希/幂等/
+vendored import 真跑/篡改多余缺失/stale 与删依赖清理/
+源不在场 check/错误码/usage），make test 全绿，
+make selfhost A==B 289/0。平台仍仅 Linux x86-64，
+1.0 兼容承诺内。
+
 ## v1.6.0 — 2026-12-24（极简 LSP）
 
 每日进化第四期，工具链路线项。新增 `mouc lsp`：stdio

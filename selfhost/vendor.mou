@@ -1,0 +1,484 @@
+// mouc vendor: vendoring + content-hash lock (no registry).
+//
+// A project declares path dependencies in mou.json:
+//   {"dependencies": {"libx": {"path": "../libx"}}}
+// `mouc vendor` copies every .mou file of each dependency into
+// vendor/<name>/ (relative layout preserved) and writes
+// mou.lock.json pinning the sha256 of every copied file, so the
+// vendored tree can be committed and imported with the existing
+// import rule: import "vendor/libx/greet.mou". Re-running syncs:
+// changed files are rewritten, stale files under vendor/<name>/
+// are removed, and a dependency dropped from the manifest has
+// its vendor directory cleaned out (per the previous lock).
+//
+// `mouc vendor --check` verifies the vendored tree against the
+// lock and the manifest against the lock, without needing the
+// dependency sources present (a fresh clone can check itself).
+// It does not compare against the sources: source drift is
+// caught by re-running `mouc vendor` and diffing the lock.
+//
+// Permission surface is unchanged: sources are read through the
+// existing io.read_dir("/") cap, writes go through
+// io.write_dir(".") with per-call containment re-checks, so a
+// dependency can be read from anywhere the invoker points at but
+// nothing is ever written outside the project tree. Symlinked
+// .mou files in a dependency are refused, not followed: what is
+// hashed into the lock must be exactly what was copied.
+
+struct VDDeps { names: List<Str>, paths: List<Str> }
+struct VDFiles { rels: List<Str>, hashes: List<Str> }
+
+fn vd_usage(caps: Caps) effects [io.write, sys] requires true {
+  let prog = caps.sys.prog()
+  let r = caps.stderr.write("usage: " + prog + " vendor [--check]\n")
+  if r == ok(unit) { caps.sys.exit(2) }
+  caps.sys.exit(2)
+  return unit
+}
+
+fn vd_fatal(caps: Caps, code: Str, expected: Str, fix: Str,
+  msg: Str) effects [io.write, sys] requires true {
+  dg_fatal(caps, code, "mou.json", 0, 0, expected, fix, msg)
+  return unit
+}
+
+fn vd_name_ok(name: Str) -> Bool {
+  if name.len == 0 || name.len > 64 { return false }
+  let c0 = str.byte_at(name, 0)
+  if c0 < 97 || c0 > 122 { return false }
+  mut i = 1
+  while i < name.len {
+    let c = str.byte_at(name, i)
+    let okc = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+      c == 95 || c == 45
+    if !okc { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// Read a file in the working directory through the root read cap.
+fn vd_read_here(caps: Caps, name: Str) -> Result<Str, Err>
+  effects [io.read, sys] requires true
+{
+  let cwd = caps.sys.cwd()?
+  return caps.in_root.read(mn_rel_of_abs(cwd + "/" + name))
+}
+
+fn vd_manifest(caps: Caps) -> Result<VDDeps, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  let rd = vd_read_here(caps, "mou.json")
+  if !result.is_ok(rd) {
+    vd_fatal(caps, "E_VENDOR_001", "a mou.json manifest in the " +
+      "working directory",
+      "create mou.json like {\"dependencies\": {\"libx\": " +
+      "{\"path\": \"../libx\"}}} and run mouc vendor from the " +
+      "project root",
+      "cannot read mou.json")
+  }
+  let parsed = json.parse(rd?)
+  if !result.is_ok(parsed) {
+    vd_fatal(caps, "E_VENDOR_001", "valid JSON in mou.json",
+      "fix the JSON syntax in mou.json",
+      "mou.json is not valid JSON")
+  }
+  let doc = parsed?
+  let deps_r = json.get(doc, "dependencies")
+  if !result.is_ok(deps_r) ||
+    json.type_of(deps_r?) != "object" {
+    vd_fatal(caps, "E_VENDOR_001",
+      "mou.json with a \"dependencies\" object",
+      "write {\"dependencies\": {\"name\": {\"path\": \"../dir\"}}}",
+      "mou.json has no \"dependencies\" object")
+  }
+  let deps = deps_r?
+  let names = json.keys(deps)
+  mut paths: List<Str> = []
+  mut i = 0
+  while i < names.len {
+    let name = names[i]
+    if !vd_name_ok(name) {
+      vd_fatal(caps, "E_VENDOR_001",
+        "dependency names matching [a-z][a-z0-9_-]*",
+        "rename the dependency; the name becomes the " +
+        "vendor/<name> directory",
+        "invalid dependency name '" + name + "'")
+    }
+    let entry = json.get(deps, name)?
+    let path_r = json.get_str(entry, "path")
+    if !result.is_ok(path_r) || path_r?.len == 0 {
+      vd_fatal(caps, "E_VENDOR_001",
+        "each dependency an object with a non-empty \"path\"",
+        "write {\"path\": \"../dir\"} for dependency '" + name + "'",
+        "dependency '" + name + "' has no \"path\"")
+    }
+    paths = list.push(paths, path_r?)
+    i = i + 1
+  }
+  return ok(VDDeps { names: names, paths: paths })
+}
+
+// Absolute, normalized spelling of a manifest path (relative to
+// the project root = working directory).
+fn vd_source_abs(caps: Caps, path: Str) -> Result<Str, Err>
+  effects [sys] requires true
+{
+  if path.len > 0 && str.byte_at(path, 0) == 47 {
+    return ok(cm_normalize(path))
+  }
+  let cwd = caps.sys.cwd()?
+  return ok(cm_normalize(cwd + "/" + path))
+}
+
+// All .mou files under a dependency source, sorted, with hashes.
+// Reads each file once; sync re-reads for the copy so the lock
+// always describes bytes that were on disk at copy time.
+fn vd_collect(caps: Caps, name: Str, src_abs: Str)
+  -> Result<VDFiles, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  let rel = mn_rel_of_abs(src_abs)
+  let st = caps.in_root.stat(rel)
+  if !result.is_ok(st) || st? != 2 {
+    vd_fatal(caps, "E_VENDOR_002",
+      "dependency path naming an existing directory",
+      "check the \"path\" of dependency '" + name + "' in mou.json",
+      "dependency '" + name + "' source '" + src_abs +
+      "' is not a directory")
+  }
+  let walked = caps.in_root.walk(rel, 32, 100000)
+  if !result.is_ok(walked) {
+    vd_fatal(caps, "E_VENDOR_002", "a readable dependency tree",
+      "check permissions under the dependency path",
+      "cannot walk dependency '" + name + "' at '" + src_abs + "'")
+  }
+  let entries = walked?
+  let prefix = rel + "/"
+  mut rels: List<Str> = []
+  mut hashes: List<Str> = []
+  mut i = 0
+  while i < entries.len {
+    let e = entries[i]
+    if cm_ends(e, ".mou") {
+      let kind = caps.in_root.stat(e)
+      // stat follows links; a symlinked source is caught by its
+      // realpath escaping the source tree spelling
+      let rp = caps.in_root.realpath(e)
+      let sub0 = str.slice(e, prefix.len, e.len)
+      let src_rp = caps.in_root.realpath(rel)
+      let linked = !result.is_ok(rp) || !result.is_ok(src_rp) ||
+        rp? != src_rp? + "/" + sub0
+      if !result.is_ok(kind) || kind? != 1 || linked {
+        vd_fatal(caps, "E_VENDOR_002",
+          "regular .mou files in a dependency (no symlinks)",
+          "replace the symlink with the real file so the lock " +
+          "hashes exactly what is vendored",
+          "dependency '" + name + "' contains non-regular " +
+          "source '" + e + "'")
+      }
+      let body = caps.in_root.read(e)?
+      rels = list.push(rels, str.slice(e, prefix.len, e.len))
+      hashes = list.push(hashes, hash.sha256(body))
+    }
+    i = i + 1
+  }
+  if rels.len == 0 {
+    vd_fatal(caps, "E_VENDOR_002",
+      "a dependency containing at least one .mou file",
+      "point \"path\" at the directory holding the .mou sources",
+      "dependency '" + name + "' at '" + src_abs +
+      "' contains no .mou files")
+  }
+  return ok(VDFiles { rels: rels, hashes: hashes })
+}
+
+fn vd_mkdir_p(caps: Caps, rel: Str) -> Result<Unit, Err>
+  effects [io.write] requires true
+{
+  mut i = 0
+  while i <= rel.len {
+    mut j = str.find(rel, "/", i)
+    if j < 0 { j = rel.len }
+    if j > 0 {
+      let r = caps.out_dir.mkdir(str.slice(rel, 0, j))
+      if !result.is_ok(r) { return r }
+    }
+    if j >= rel.len { i = rel.len + 1 } else { i = j + 1 }
+  }
+  return ok(unit)
+}
+
+// Remove files under vendor/<name> that are not in keep (a set of
+// package-relative paths), then prune emptied directories.
+// keep empty removes the whole package directory contents.
+fn vd_prune(caps: Caps, name: Str, keep: Map<Str, Int>)
+  -> Result<Unit, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  let cwd = caps.sys.cwd()?
+  let base = "vendor/" + name
+  let rel = mn_rel_of_abs(cwd + "/" + base)
+  let st = caps.in_root.stat(rel)
+  if !result.is_ok(st) || st? != 2 { return ok(unit) }
+  let walked = caps.in_root.walk(rel, 32, 100000)
+  if !result.is_ok(walked) { return ok(unit) }
+  let entries = walked?
+  let prefix = rel + "/"
+  mut dirs: List<Str> = []
+  mut i = 0
+  while i < entries.len {
+    let e = entries[i]
+    let sub = str.slice(e, prefix.len, e.len)
+    let kind = caps.in_root.stat(e)
+    if result.is_ok(kind) && kind? == 2 {
+      dirs = list.push(dirs, sub)
+    } else {
+      if option.is_none(keep.get(sub)) {
+        let r = caps.out_dir.remove(base + "/" + sub)
+        if !result.is_ok(r) { return r }
+      }
+    }
+    i = i + 1
+  }
+  // deepest first (walk order is ascending; reverse prunes leaves)
+  mut d = dirs.len - 1
+  while d >= 0 {
+    let r = caps.out_dir.remove(base + "/" + dirs[d])
+    if result.is_ok(r) { }
+    d = d - 1
+  }
+  if keep.len == 0 {
+    let r = caps.out_dir.remove(base)
+    if result.is_ok(r) { }
+  }
+  return ok(unit)
+}
+
+// Package names recorded in an existing lock, empty if none or
+// unreadable (sync rewrites the lock either way).
+fn vd_old_lock_names(caps: Caps) -> Result<List<Str>, Err>
+  effects [io.read, sys] requires true
+{
+  let rd = vd_read_here(caps, "mou.lock.json")
+  if !result.is_ok(rd) {
+    mut none: List<Str> = []
+    return ok(none)
+  }
+  let parsed = json.parse(rd?)
+  if !result.is_ok(parsed) {
+    mut none: List<Str> = []
+    return ok(none)
+  }
+  let pkgs = json.get(parsed?, "packages")
+  if !result.is_ok(pkgs) {
+    mut none: List<Str> = []
+    return ok(none)
+  }
+  return ok(json.keys(pkgs?))
+}
+
+fn vd_sync(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  let old_names = vd_old_lock_names(caps)?
+  mut packages = json.object()
+  mut total = 0
+  mut i = 0
+  while i < deps.names.len {
+    let name = deps.names[i]
+    let src_abs = vd_source_abs(caps, deps.paths[i])?
+    let files = vd_collect(caps, name, src_abs)?
+    let base = "vendor/" + name
+    vd_mkdir_p(caps, base)?
+    mut keep: Map<Str, Int> = map.empty()
+    mut file_obj = json.object()
+    mut k = 0
+    while k < files.rels.len {
+      let sub = files.rels[k]
+      keep = map.put(keep, sub, 1)
+      let parent = cm_dir_of(base + "/" + sub)
+      vd_mkdir_p(caps, parent)?
+      let body = caps.in_root.read(
+        mn_rel_of_abs(src_abs + "/" + sub))?
+      caps.out_dir.write_atomic(base + "/" + sub, body)?
+      file_obj = json.put(file_obj, sub,
+        json.from_str(files.hashes[k]))?
+      k = k + 1
+    }
+    vd_prune(caps, name, keep)?
+    mut entry = json.object()
+    entry = json.put(entry, "source",
+      json.from_str(deps.paths[i]))?
+    entry = json.put(entry, "files", file_obj)?
+    packages = json.put(packages, name, entry)?
+    total = total + files.rels.len
+    i = i + 1
+  }
+  // dependencies dropped from the manifest: clean their dirs
+  mut o = 0
+  while o < old_names.len {
+    if !list.contains(deps.names, old_names[o]) &&
+      vd_name_ok(old_names[o]) {
+      mut keep: Map<Str, Int> = map.empty()
+      vd_prune(caps, old_names[o], keep)?
+    }
+    o = o + 1
+  }
+  mut lock = json.object()
+  lock = json.put(lock, "version", json.from_int(1))?
+  lock = json.put(lock, "packages", packages)?
+  caps.out_dir.write_atomic("mou.lock.json",
+    json.stringify_pretty(lock, 2) + "\n")?
+  let msg = "vendor: " + deps.names.len.str + " package(s), " +
+    total.str + " file(s) -> vendor/, lock mou.lock.json\n"
+  let r = caps.stdout.write(msg)
+  if !result.is_ok(r) { caps.sys.exit(1) }
+  return ok(unit)
+}
+
+fn vd_mismatch(caps: Caps, msg: Str) effects [io.write]
+  requires true
+{
+  dg_emit(caps, "error", "E_VENDOR_003", "mou.lock.json", 0, 0,
+    msg, "vendored tree matching mou.lock.json",
+    "run mouc vendor to re-sync, or restore the vendored files",
+    "[]", "", 0)
+  return unit
+}
+
+fn vd_check(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  let rd = vd_read_here(caps, "mou.lock.json")
+  if !result.is_ok(rd) {
+    vd_fatal(caps, "E_VENDOR_003", "a mou.lock.json to check " +
+      "against", "run mouc vendor first to create the lock",
+      "cannot read mou.lock.json")
+  }
+  let parsed = json.parse(rd?)
+  if !result.is_ok(parsed) {
+    vd_fatal(caps, "E_VENDOR_003", "valid JSON in mou.lock.json",
+      "run mouc vendor to regenerate the lock",
+      "mou.lock.json is not valid JSON")
+  }
+  let doc = parsed?
+  let ver = json.get_int(doc, "version")
+  if !result.is_ok(ver) || ver? != 1 {
+    vd_fatal(caps, "E_VENDOR_003", "lock version 1",
+      "run mouc vendor to regenerate the lock",
+      "unsupported mou.lock.json version")
+  }
+  let pkgs_r = json.get(doc, "packages")
+  if !result.is_ok(pkgs_r) {
+    vd_fatal(caps, "E_VENDOR_003", "a \"packages\" object in " +
+      "the lock", "run mouc vendor to regenerate the lock",
+      "mou.lock.json has no \"packages\" object")
+  }
+  let pkgs = pkgs_r?
+  mut bad = 0
+  mut total = 0
+  let lock_names = json.keys(pkgs)
+  if lock_names != deps.names {
+    vd_mismatch(caps, "manifest dependencies [" +
+      str.join(deps.names, ", ") + "] differ from lock [" +
+      str.join(lock_names, ", ") + "]")
+    bad = bad + 1
+  }
+  mut i = 0
+  while i < lock_names.len {
+    let name = lock_names[i]
+    let entry = json.get(pkgs, name)?
+    let src = json.get_str(entry, "source")
+    mut di = 0
+    mut want_src = ""
+    while di < deps.names.len {
+      if deps.names[di] == name { want_src = deps.paths[di] }
+      di = di + 1
+    }
+    if want_src.len > 0 &&
+      (!result.is_ok(src) || src? != want_src) {
+      vd_mismatch(caps, "dependency '" + name + "' source " +
+        "differs between mou.json and the lock")
+      bad = bad + 1
+    }
+    let files_r = json.get(entry, "files")
+    if !result.is_ok(files_r) {
+      vd_mismatch(caps, "package '" + name +
+        "' has no file table in the lock")
+      bad = bad + 1
+    } else {
+      let files = files_r?
+      let rels = json.keys(files)
+      mut keep: Map<Str, Int> = map.empty()
+      mut k = 0
+      while k < rels.len {
+        let sub = rels[k]
+        keep = map.put(keep, sub, 1)
+        let want = json.get_str(files, sub)
+        let body = vd_read_here(caps, "vendor/" + name + "/" + sub)
+        if !result.is_ok(body) {
+          vd_mismatch(caps, "vendored file missing: vendor/" +
+            name + "/" + sub)
+          bad = bad + 1
+        } else {
+          if !result.is_ok(want) ||
+            hash.sha256(body?) != want? {
+            vd_mismatch(caps, "vendored file modified: vendor/" +
+              name + "/" + sub)
+            bad = bad + 1
+          }
+        }
+        total = total + 1
+        k = k + 1
+      }
+      // extra files under vendor/<name> not in the lock
+      let cwd = caps.sys.cwd()?
+      let base = "vendor/" + name
+      let rel = mn_rel_of_abs(cwd + "/" + base)
+      let walked = caps.in_root.walk(rel, 32, 100000)
+      if result.is_ok(walked) {
+        let entries = walked?
+        let prefix = rel + "/"
+        mut e = 0
+        while e < entries.len {
+          let sub = str.slice(entries[e], prefix.len,
+            entries[e].len)
+          let kind = caps.in_root.stat(entries[e])
+          if result.is_ok(kind) && kind? != 2 &&
+            option.is_none(keep.get(sub)) {
+            vd_mismatch(caps, "vendored file not in lock: " +
+              base + "/" + sub)
+            bad = bad + 1
+          }
+          e = e + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  if bad > 0 { caps.sys.exit(1) }
+  let msg = "vendor: ok (" + lock_names.len.str +
+    " package(s), " + total.str + " file(s) match the lock)\n"
+  let r = caps.stdout.write(msg)
+  if !result.is_ok(r) { caps.sys.exit(1) }
+  return ok(unit)
+}
+
+fn vd_main(caps: Caps, argv: List<Str>) -> Result<Unit, Err>
+  effects [io.read, io.write, sys] requires true
+{
+  mut check = 0
+  mut i = 1
+  while i < argv.len {
+    if argv[i] == "--check" {
+      check = 1
+    } else {
+      vd_usage(caps)
+    }
+    i = i + 1
+  }
+  let deps = vd_manifest(caps)?
+  if check == 1 { return vd_check(caps, deps) }
+  return vd_sync(caps, deps)
+}

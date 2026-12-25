@@ -51,6 +51,25 @@ completion/definition、无增量同步，单线程顺序处理；
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。
+包管理（v1.7.0）：`./mouc vendor [--check]`，vendoring +
+内容哈希锁定，无注册中心、无网络抓取、无版本解析。项目根
+`mou.json` 声明路径依赖：
+`{"dependencies": {"libx": {"path": "../libx"}}}`（名字须
+`[a-z][a-z0-9_-]*`，path 相对项目根、可指树外）。`mouc vendor`
+把每个依赖的全部 `.mou` 文件按相对布局拷进 `vendor/<name>/`
+（原子写；非 .mou 文件不拷；符号链接的 .mou 拒绝，E_VENDOR_002），
+并写 `mou.lock.json`（`{"version":1,"packages":{name:
+{"source":path,"files":{rel:sha256}}}}`，键排序、pretty 2 空格、
+确定性字节）。重跑即同步：变更文件重写、`vendor/<name>/` 内
+不在新集合的文件删除、manifest 里删掉的依赖按旧锁清掉其
+vendor 目录。拷入后用既有 import 规则引用：
+`import "vendor/libx/greet.mou"`（import 仍限主文件目录树内，
+vendor 树随仓库提交后自包含）。`--check` 只验 vendor 树与锁
+一致（缺失/被改/多余文件逐条 E_VENDOR_003 诊断、退出 1）且
+manifest 与锁一致，不需要依赖源码在场；源码漂移靠重跑
+`mouc vendor` 后看锁 diff。权限面不变：源经 io.read_dir("/")
+读、写经 io.write_dir(".") 逐调用 containment 复查，永不写
+出项目树。vendor 只进 selfhost，bootstrap 存档无此命令。
 两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
 生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
 **平台（v1.0 定版）：仅 Linux x86-64**，C 后端与 asm 后端均是。
@@ -656,6 +675,9 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_IMPORT_002 | 循环 import（message 带链） |
 | E_IMPORT_003 | import 路径非法或逃出主文件目录树（含符号链接逃逸） |
 | E_IMPORT_004 | 导入文件里写了 program/budget/caps |
+| E_VENDOR_001 | mou.json 缺失/非法（无 dependencies 对象、名字或 path 不合法） |
+| E_VENDOR_002 | 依赖源不可用（路径非目录、无 .mou 文件、.mou 为符号链接） |
+| E_VENDOR_003 | vendor --check 不一致（锁缺失/非法、manifest 与锁不符、vendored 文件缺失/被改/多余） |
 | E_SEMA_001 | 未定义名字（带 candidates） |
 | E_SEMA_002 | 类型不匹配（含运算/比较/返回/实参） |
 | E_SEMA_003 | 参数个数不匹配 |

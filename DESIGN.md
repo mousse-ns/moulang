@@ -1076,3 +1076,45 @@ str.copy，语义已同步 SPEC_FOR_AI.md）；两后端函数
 验收（隔离克隆复跑）：make test 零 FAIL（fmt 124/0、
 lsp 28、m19 8/8、selfhost A==B），make selfhost
 289/0，Stage-2 mouc 体积 -23.5% 与声称逐字一致。
+
+## v1.7.0（2026-12-25 每日进化）：包管理第一步——vendoring + 哈希锁
+
+路线下一项工具链，执行 M8 节的既定决议：先 vendoring + 内容
+哈希锁定，不做注册中心。`mouc vendor [--check]`（selfhost/
+vendor.mou，Moulang 写，bootstrap 无此命令，通用 usage 不动）。
+项目根 `mou.json` 声明路径依赖
+`{"dependencies": {"libx": {"path": "../libx"}}}`；sync 把每个
+依赖的全部 `.mou` 按相对布局原子拷进 `vendor/<name>/`，写
+`mou.lock.json`（version 1、每包 source 原样 + 每文件 sha256，
+键排序 pretty 输出、确定性字节）。重跑即同步：变更重写、
+`vendor/<name>/` 内 stale 文件删除、manifest 删掉的依赖按旧锁
+清目录。`--check` 只验 vendor 树↔锁 + manifest↔锁（缺失/被改/
+多余逐条 E_VENDOR_003、退出 1），不要求依赖源码在场——新鲜
+clone 能自检；源码漂移靠重跑 sync 看锁 diff，不在 check 里
+偷偷比源（源不在场时语义必须不变）。
+
+决议与边界：①只路径依赖，无 git/网络抓取——mouc 能力面
+net_bytes 0、proc 仅 cc/as/ld，为抓包扩 proc/net 是权限面
+扩张，需单独场景证明，不顺手做；②无版本解析/传递依赖——
+模块仍是平铺合并、无命名空间，依赖的依赖靠它自己的文件
+布局或在 manifest 里平铺声明，命名冲突仍由 sema 重声明
+诊断兜底；③只拷 .mou（非源码资产不进 vendor）；④符号链接
+的 .mou 拒绝（E_VENDOR_002，realpath 对比识别，stat 跟随
+链接查不出）——锁里哈希的必须正是拷入的字节；⑤名字限
+`[a-z][a-z0-9_-]*`（名字即目录名，防路径注入）；⑥权限面
+不变：源经 io.read_dir("/") 读、写经 io.write_dir(".") 逐
+调用 containment 复查，永不写出项目树；prune 只动
+vendor/<name> 内文件、删依赖只认旧锁名单。
+
+证据：tests/run_vendor.sh 进 make test，19 PASS——sync 拷贝
+（含子目录、非 .mou 不拷）、锁哈希与 sha256sum 对上、幂等
+（锁逐字节不变）、vendored import 真 build+run、篡改/多余/
+缺失 check 逐项抓、stale 删除、源不在场 check 通过、删依赖
+清目录、坏名/坏源/符号链接/无 manifest 错误码、usage 退出 2。
+验收 make test 全绿、make selfhost A==B 289/0。输项如实：
+无版本/传递依赖/注册中心/网络抓取；check 不比源；依赖内
+同名顶层符号跨包冲突无命名空间隔离（平铺合并固有）；vendor
+目录内手放的非 .mou 文件 sync 时会被 prune（vendor/<name>
+是受管目录）。下一步评估：增量/分代回收、fmt 结构重排、
+摩擦项（Result.or、str.rfind、read_chunk 非阻塞形），或
+git 依赖（先场景证明再扩 proc 能力）。

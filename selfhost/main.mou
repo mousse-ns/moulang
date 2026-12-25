@@ -6,6 +6,7 @@ import "codegen_c.mou"
 import "codegen_asm.mou"
 import "fmt.mou"
 import "lsp.mou"
+import "vendor.mou"
 
 // Moulang compiler in Moulang (M6 self-hosting). Same CLI, diagnostics,
 // AST output and generated code (C and asm) as the C bootstrap
@@ -613,6 +614,9 @@ fn main(caps: Caps) -> Result<Unit, Err>
   }
   if argv.len >= 1 && argv[0] == "lsp" {
     return ls_main(caps, argv)
+  }
+  if argv.len >= 1 && argv[0] == "vendor" {
+    return vd_main(caps, argv)
   }
   mut srcpath = ""
   mut has_src = 0

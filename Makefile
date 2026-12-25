@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.6.0
+VERSION ?= 1.7.0
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 
@@ -14,7 +14,7 @@ bootstrap/mouc: bootstrap/main.c
 
 mouc: bootstrap/mouc runtime/mou_rt.o selfhost/main.mou selfhost/common.mou \
       selfhost/lexer.mou selfhost/parser.mou selfhost/sema.mou \
-      selfhost/codegen_c.mou selfhost/codegen_asm.mou selfhost/fmt.mou selfhost/lsp.mou
+      selfhost/codegen_c.mou selfhost/codegen_asm.mou selfhost/fmt.mou selfhost/lsp.mou selfhost/vendor.mou
 	./bootstrap/mouc build --backend=asm selfhost/main.mou -o $@
 
 # Prebuilt runtime object for the asm backend (bootstrap archive):
@@ -219,6 +219,7 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	else echo "FAIL m18 gc churn"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_fmt.sh > "$$TMP/fmt.log" 2>&1; then cat "$$TMP/fmt.log"; else cat "$$TMP/fmt.log"; echo "FAIL fmt suite"; fail=1; fi; \
 	if sh tests/run_lsp.sh > "$$TMP/lsp.log" 2>&1; then cat "$$TMP/lsp.log"; else cat "$$TMP/lsp.log"; echo "FAIL lsp suite"; fail=1; fi; \
+	if sh tests/run_vendor.sh > "$$TMP/vendor.log" 2>&1; then cat "$$TMP/vendor.log"; else cat "$$TMP/vendor.log"; echo "FAIL vendor suite"; fail=1; fi; \
 	if sh tests/run_m19.sh > "$$TMP/m19.log" 2>&1; then cat "$$TMP/m19.log"; else cat "$$TMP/m19.log"; echo "FAIL m19 suite"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
