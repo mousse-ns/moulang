@@ -1118,3 +1118,84 @@ vendor/<name> 内文件、删依赖只认旧锁名单。
 是受管目录）。下一步评估：增量/分代回收、fmt 结构重排、
 摩擦项（Result.or、str.rfind、read_chunk 非阻塞形），或
 git 依赖（先场景证明再扩 proc 能力）。
+
+## v1.8.0（2026-12-26 每日进化）：分代回收
+
+决议：执行 v1.4 节留的后续方向与 v1.7 节下一步评估第一项
+（增量/分代回收），选分代不选增量——值不可变使新分配只
+指向更老分配，老→young 边只能由改写老分配产生，审计面
+可枚举；增量要改标记状态机与全部 root 扫描节奏，风险面
+更大。设计：16 字节头 state 扩展（0 young / 1 young 已标记
+将晋升 / 2 free list / 3 old / 4 old dirty 已记住 / 5 major
+已标记 / 6 young root-held）。minor 只标记 young：根为
+栈/寄存器、可写全局、deferred 注册表（entries + 每 entry
+的 captures 数组 + 运行中 check 的 malloc entries 缓冲）、
+limit frames、io/net handle 注册表（逐 handle payload）、
+remembered set；young 索引基数排序 + exact-start hash，
+内部指针（slice 视图）二分查找保活整块；幸存者晋升 old，
+死 young 进 free list。major 即 v1.4 全量 mark-sweep，
+幸存者全 old，整块死亡归还只在此发生。触发：minor 看
+young 分配量超自适应上限 max(8MiB, young-live/2,
+old-live/4) 封顶 64MiB；major 看晋升量超 max(16MiB,
+old-live/2)，或 remembered set / young list OOM，或 mem_mb
+压力下 minor 后仍不够（先 minor、重试、再 major、再重试、
+才 panic，预算语义与全量回收一致）。MOU_GC_THRESHOLD_KB
+改钉 minor 上限，测试仍能强制频繁回收；MOU_GC_STATS 保留
+live/resident/threshold 字段含义并扩展 kind/promoted/old
+（minor 的 live 是 young 活集）。
+
+审计（老→young 路径逐处，结论同步写在 runtime 头部注释）：
+写屏障 gc_write_barrier（老容器 state 3→4 登记 remembered
+set，下轮 minor 扫其 payload 后清除；已 scratch-free/复用
+的 stale 条目 state!=4 跳过，只保留不误回收）覆盖：map
+treap 节点全部改写（persistent put/bump/remove/merge path
+copy、put_in_place/bump_in_place 原地 relink 与值覆写、
+旋转两节点、新 leaf key copy）、list items 数组（push/
+push_scratch 余量追加、sort/sort_by 结果）、intern 表槽
+插入与 rehash 链改写（表扫描只标槽头，每条 relink 的
+entry 自身登记）、json 树 node/keys/vals（parse builder、
+put、array、items 结果）、map keys/values 结果数组、regex
+AST 子链接、proc argv/envp/candidates 数组、net pager
+seen 数组追加（handle 扫描标数组、不标老数组后的 cursor
+串）、asm map put_in_place/bump_in_place 复用旧 header box
+原地写新 root。显式扫描覆盖：deferred captures（构造期
+靠 root-held，见下）、handle 全部缓冲（reader/writer/
+chunk_items 视图/pager cursor/session cap 串）、limit
+frames（无 arena 指针仍扫）。全局扫描覆盖：全局变量、
+written_paths、re cache/pool/pike、captures_borrowed 静态
+items、json_sort_keys_ctx、intern 表头。root-held 规则：
+仅栈/寄存器可达的 young 幸存者不晋升、留 young 下轮重扫，
+同时被堆/全局/注册表可达的才晋升——覆盖生成代码构造
+窗口（C 后端 struct _bs 数组与 deferred _dc 数组逐字段
+boxing 填充，嵌套字段会分配、窗口期只有栈槽引用），也
+覆盖 runtime builder 局部持有期；构造完成存入堆后由写
+屏障接管。scratch 存指针者即上述屏障点 + chunk_items +
+sort/unique/glob/keys_by_value 临时结构（持有源容器仍可达
+的副本/视图，且在下一次可能回收的分配前 scratch-free 或
+源仍为根）；其余 scratch 为字节/整数。slice 视图两向：
+young 视图在老容器靠屏障/dirty 扫描的内部指针查找保活
+基块，old 视图指 young 基块靠改写屏障或构造期 root-held。
+
+证据：tests/m20_gc_generational.mou 新增进 make test——
+先建大 map/list/struct 熬过回收晋升，再 put_in_place 覆写
+与插入、bump_in_place、list.push 余量、intern 新串（部分
+仅 intern 表持有）、young/old slice 视图存老 map、json
+parse 后 churn 再 put、reader handle 跨 churn 读长行、
+deferred capture 跨 churn，最后同尺寸 churn 覆写验证并
+以小 mem_mb 压 old 垃圾 major 回收；双后端 plain +
+MOU_GC_THRESHOLD_KB=64 全过。敏感性：临时禁用写屏障后
+asm 钉阈值直接崩溃，证明测试真压 remembered set。开发中
+审计漏边三处均由自编译崩溃定位并修复（intern rehash 链、
+deferred 运行中 entries 缓冲、asm map header box 复用），
+net seen 数组为审计补项。自编译同机 3 轮中位：GC 开
+2.35s / RSS 约 249MiB（v1.7 约 2.7–3.0s / 约 318MiB），
+GC 关 1.42s / 359MiB；22 minor + 4 major（v1.7 为 9 次
+全量）。make test 617 PASS 全绿，make selfhost A==B
+292/0。输项如实：GC 开仍比关慢约 65%——编译器活集大且
+young 幸存者大半晋升，minor 仍付根扫描 + 幸存者标记；
+old 垃圾驻留到 major，峰值 RSS 高于理想分代；root-held
+幸存者每轮 minor 重扫 payload（靠自适应上限摊销）；钉小
+阈值时 minor 频率极高、编译明显变慢（仅测试用途）。
+下一步评估：fmt 结构重排、摩擦项（Result.or、str.rfind、
+read_chunk 非阻塞形）、git 依赖（先场景证明），或 major
+增量化（活集继续涨时再议）。

@@ -321,6 +321,15 @@ void mou_deferred_push(MouDeferredCheck check, MouVal *caps,
   deferred[ndeferred++] = (Deferred){check, caps, fn, contract, file, line, col};
 }
 int mou_deferred_mark(void) { return ndeferred; }
+/* entries being run live in a malloc buffer while check functions
+   allocate, so the collector scans active run buffers as roots
+   (nested runs form a list) */
+typedef struct DeferredRun {
+  Deferred *entries;
+  int count;
+  struct DeferredRun *next;
+} DeferredRun;
+static DeferredRun *deferred_runs;
 void mou_deferred_run(int mark, MouVal result) {
   int count = ndeferred - mark;
   if (count <= 0) return;
@@ -330,33 +339,37 @@ void mou_deferred_run(int mark, MouVal result) {
   if (!entries) mou_panic_expected("E_BUDGET", "out of memory", oom_expected());
   memcpy(entries, deferred + mark, (size_t)count * sizeof(Deferred));
   ndeferred = mark;
+  DeferredRun run = {entries, count, deferred_runs};
+  deferred_runs = &run;
   for (int i = 0; i < count; i++)
     if (!entries[i].check(entries[i].caps, result))
       mou_contract_panic(entries[i].fn, entries[i].contract,
                          entries[i].line, entries[i].col, entries[i].file);
+  deferred_runs = run.next;
   free(entries);
 }
 
-/* M8 block arena + v1.4 conservative mark-sweep GC.
-   Bump-allocate from 4MiB blocks instead of a calloc per allocation
-   (2.7M callocs when the compiler compiles itself). Allocations are
-   16-byte aligned and zero-filled, as calloc guaranteed. Every
-   allocation carries a 16-byte header: capacity, then GC state
-   (0 = unmarked, 1 = marked, 2 = on a free list).
+/* M8 block arena + v1.4 conservative mark-sweep GC, generational
+   since v1.8. Bump-allocate from 4MiB blocks instead of a calloc
+   per allocation (2.7M callocs when the compiler compiles itself).
+   Allocations are 16-byte aligned and zero-filled, as calloc
+   guaranteed. Every allocation carries a 16-byte header: capacity,
+   then GC state (0 = young, 1 = young marked, 2 = on a free list,
+   3 = old, 4 = old dirty/remembered, 5 = old-or-young marked in a
+   major collection, 6 = young root-held marked in a minor).
    Until v1.3 values were never freed, so a long batch that churned
    per-line captures grew resident memory without bound (1M lines of
    re.captures: 308MiB RSS) and mem_mb, which counts arena-resident
    bytes, eventually panicked on work whose live set was tiny.
-   v1.4 collects: when resident bytes cross a threshold (or a bump
-   would exceed mem_mb), mark from the stack, registers (setjmp),
-   writable globals and the malloc'd deferred/limit registries,
-   scanning live payloads word by word; unmarked allocations go to
-   size-classed free lists for reuse and wholly-dead blocks return
-   to the OS. Conservative scanning is sound here because values are
-   immutable, pointers are never hidden (no xor/offset encoding;
-   interior pointers from str.slice views mark their allocation),
-   there are no threads, and every long-lived registry is either a
-   global or scanned explicitly. False positives only retain.
+   v1.4 collects: mark from the stack, registers (setjmp), writable
+   globals and the malloc'd deferred/limit registries, scanning live
+   payloads word by word; unmarked allocations go to size-classed
+   free lists for reuse and wholly-dead blocks return to the OS.
+   Conservative scanning is sound here because values are immutable,
+   pointers are never hidden (no xor/offset encoding; interior
+   pointers from str.slice views mark their allocation), there are
+   no threads, and every long-lived registry is either a global or
+   scanned explicitly. False positives only retain.
    mem_mb keeps its round-6 meaning -- arena-resident bytes -- so a
    churn loop now passes a small budget when its live set is small;
    reuse of a freed block counts nothing, releasing a dead block
@@ -365,7 +378,108 @@ void mou_deferred_run(int mark, MouVal result) {
    MOU_GC=off disables collection (operator escape hatch, for A/B
    measurement); MOU_GC_THRESHOLD_KB pins a small threshold so tests
    can force frequent collection. Under AddressSanitizer collection
-   is off: scanning stack redzones would trip the sanitizer. */
+   is off: scanning stack redzones would trip the sanitizer.
+
+   v1.8 generational split, to stop paying a full mark of a large
+   live set (self-compile: 9 full collections, live set to 191MiB,
+   GC roughly doubling compile time) for every few MiB of churn.
+   New allocations are young (free-list reuse counts as young too).
+   A minor collection marks only the young generation: roots are
+   the stack/registers, writable globals, the deferred registry
+   (entries plus each entry's captures array), limit frames, the
+   io/net handle registry (each handle's payload), and the
+   remembered set (below). Young survivors promote to old, dead
+   young go to the free lists, old allocations are neither marked
+   nor swept. A major collection is the v1.4 full mark-sweep over
+   both generations (and the only place wholly-dead blocks return
+   to the OS); it runs when promotions since the last major exceed
+   max(16MiB, old-live/2), or under mem_mb pressure when a minor
+   did not free enough (so budget semantics are unchanged: a minor
+   never makes a program panic that a full collection would pass).
+   Minor trigger: young allocation volume since the last minor
+   crossing an adaptive limit (max(8MiB, young-live/2));
+   MOU_GC_THRESHOLD_KB pins that limit, so tests still force
+   frequent collection.
+
+   Soundness rests on covering every old -> young edge, because a
+   minor does not traverse old payloads. Values are immutable and
+   a new allocation only points at older ones, so an old -> young
+   edge can only be created by mutating an old allocation, or by
+   a young container that was promoted while still being built.
+   The audit (each site also carries a gc_write_barrier call or a
+   note; keep this list current when adding mutation):
+   - Remembered set via gc_write_barrier(payload): called after
+     every runtime write of a pointer into an arena allocation
+     that may already be old. Sites: map treap nodes (persistent
+     put/bump/remove/merge path copies, put_in_place/bump_in_place
+     in-place relink and value overwrite, rotations), list items
+     arrays (push/push_scratch spare-capacity append, sort/sort_by
+     result), interned-string table slot insert and rehash chain
+     relinks (the table scan only marks slot heads, so each
+     relinked entry is remembered itself), json tree
+     node/keys/vals (parse builder, put, array, items result),
+     map keys/values result arrays, regex AST child links,
+     proc argv/envp/candidate arrays, the net pager seen array
+     append (the handle scan marks the array, not the cursor
+     strings behind an old one), and the asm map
+     put_in_place/bump_in_place helpers, which reuse the old
+     header box in place and write the new root into it. The barrier records the
+     container once (state 3 -> 4); the next minor scans its
+     payload as roots, then clears it. A dirty container that was
+     scratch-freed or reused meanwhile has state != 4 and is
+     skipped, so stale entries only ever retain.
+   - Explicit registry scans every collection: deferred entries
+     and their captures arrays (the captures array is mutated by
+     generated C code before mou_deferred_push, then only read),
+     plus the malloc'd entry buffers of deferred runs in progress
+     (check functions allocate while sibling entries wait),
+     limit frames (no arena pointers, scanned anyway), and every
+     io/net handle payload (handles are mutated constantly --
+     reader/writer buffers, chunk_items views, pager cursor/seen
+     array, session cap strings -- and are reachable only through
+     the registry once old; scanning the payload marks the young
+     buffers/strings directly). Handle buffers are byte scratch
+     except chunk_items, whose views point into the chunk buffer
+     the same handle scan marks.
+   - Writable globals are scanned every collection, which covers
+     global variables, written_paths, the re cache (pattern copy +
+     compiled states; states hold no pointers), re pool chunks and
+     pike buffers (capture offsets / thread state indices; thread
+     caps pointers aim into the pool chunks the same scan marks),
+     captures_borrowed static items, json_sort_keys_ctx (aims at a
+     json node's keys array, whose young key strings are covered
+     by the parse/put barriers), and the interned table head
+     (slot inserts carry the barrier above).
+   - Root-held young survivors do not promote. A young allocation
+     referenced only from the stack/registers at minor time stays
+     young (state 6 -> 0) and is rescanned next minor; one that is
+     also heap/global/registry-reachable promotes after all, so an
+     old container never ends up pointing at a still-young
+     allocation past the minor that scanned it. This
+     covers construction windows no runtime barrier can see:
+     generated C code boxes a struct into a fresh MouVal array
+     (_bs) and fills deferred captures (_dc) field by field, and
+     boxing a nested field allocates, so a collection can run
+     mid-construction with the array reachable only from a stack
+     slot -- exactly the reference the conservative root scan
+     already relies on to keep it alive at all. It also covers
+     runtime builders held in locals (json node, list header,
+     treap copy) for the same reason; their heap-only children
+     still get barriers. Cost: payloads of root-held young
+     allocations are rescanned each minor, amortized by the
+     adaptive young limit.
+   - Scratch buffers that hold pointers are exactly the barrier
+     sites above (list items, json keys/vals, interned table,
+     proc arrays) plus chunk_items (handle scan) and sort/unique/
+     glob/keys_by_value temporaries, which hold copies/views of
+     values still reachable from their source container and are
+     scratch-freed before any later allocation could collect
+     without the source also being a root; all other scratch is
+     bytes or integers. Slice views (interior pointers) mark
+     their allocation through the sorted young index in a minor
+     and the full index in a major, whichever generation the view
+     holder is in, as long as the holder is scanned -- which the
+     cases above guarantee. */
 #define MOU_ARENA_BLOCK (4u * 1024u * 1024u)
 #define MOU_GC_CLASSES 160 /* 4 classes per octave from 16 bytes */
 static char *arena_cur, *arena_end;
@@ -379,9 +493,63 @@ typedef struct GcBlock {
 } GcBlock;
 static GcBlock *gc_blocks, *gc_cur_block;
 static int gc_in_progress;
-static int64_t gc_threshold = 8 * 1024 * 1024;
+static int64_t gc_threshold = 8 * 1024 * 1024; /* resident, stats/major */
 static int gc_env_checked, gc_disabled, gc_threshold_pinned, gc_stats;
 static int64_t gc_collections;
+/* v1.8 generational state: young allocation volume since the last
+   minor and its trigger limit; old live bytes at the last major
+   and promotions since, which schedule the next major. The young
+   list holds every allocation made since the last collection
+   (plus root-held survivors carried over); duplicates from
+   scratch-free/reuse are removed when the minor index is built.
+   The dirty list is the remembered set: old containers mutated
+   since the last collection (state 4), scanned by the next minor. */
+static int64_t gc_young_bytes;
+static int64_t gc_young_limit = 8 * 1024 * 1024;
+static int64_t gc_old_live;
+static int64_t gc_promoted_since_major;
+static char **gc_young_list;
+static size_t gc_young_len, gc_young_cap;
+static char **gc_dirty_list;
+static size_t gc_dirty_len, gc_dirty_cap;
+static int gc_dirty_overflow; /* remembered-set OOM: next collect is major */
+static void gc_env_init(void) {
+  if (gc_env_checked) return;
+  gc_env_checked = 1;
+#if defined(__SANITIZE_ADDRESS__)
+  gc_disabled = 1;
+  return;
+#endif
+  if (getenv("MOU_GC_STATS")) gc_stats = 1;
+  const char *off = getenv("MOU_GC");
+  if (off && !strcmp(off, "off")) gc_disabled = 1;
+  const char *th = getenv("MOU_GC_THRESHOLD_KB");
+  if (th) {
+    long kb = strtol(th, NULL, 10);
+    if (kb > 0) {
+      gc_threshold = kb * 1024;
+      gc_young_limit = kb * 1024;
+      gc_threshold_pinned = 1;
+    }
+  }
+}
+/* write barrier: payload is an arena allocation that was just
+   mutated to (possibly) point at a young allocation. Only old
+   containers need remembering; young ones are traversed by the
+   next minor anyway, root-held ones stay young. */
+static void gc_write_barrier(void *payload) {
+  if (!payload) return;
+  size_t *state = (size_t *)((char *)payload - 8);
+  if (*state != 3) return; /* young, free, or already remembered */
+  *state = 4;
+  if (gc_dirty_len == gc_dirty_cap) {
+    gc_dirty_cap = gc_dirty_cap ? gc_dirty_cap * 2 : 256;
+    char **nl = realloc(gc_dirty_list, gc_dirty_cap * sizeof(char *));
+    if (!nl) { gc_dirty_overflow = 1; return; } /* next collect: major */
+    gc_dirty_list = nl;
+  }
+  gc_dirty_list[gc_dirty_len++] = (char *)payload;
+}
 /* size class of a capacity/request: ranges [16,20) [20,24) ... four
    per octave, so a block from the next class up always fits */
 static int gc_class(size_t n) {
@@ -441,25 +609,45 @@ static char *arena_bump(size_t n) {
   arena_cur += want;
   return p;
 }
-static void mou_gc_collect(void); /* below, after the allocator */
+static void mou_gc_collect(int force_major); /* below the allocator */
+/* register a fresh allocation (bump or free-list reuse) as young */
+static void gc_young_register(void *p) {
+  if (gc_disabled) return;
+  gc_young_bytes += (int64_t)(*(size_t *)((char *)p - 16) + 16);
+  if (gc_young_len == gc_young_cap) {
+    gc_young_cap = gc_young_cap ? gc_young_cap * 2 : 8192;
+    char **nl = realloc(gc_young_list, gc_young_cap * sizeof(char *));
+    if (!nl) { gc_dirty_overflow = 1; return; } /* major next time;
+      the allocation itself is still young-state and a major finds
+      it by walking blocks, so nothing is lost */
+    gc_young_list = nl;
+  }
+  gc_young_list[gc_young_len++] = (char *)p;
+}
 static void *mou_alloc_uninit(size_t n) {
   size_t want = n ? n : 1;
+  gc_env_init();
+  if (!gc_in_progress && !gc_disabled &&
+      gc_young_bytes >= gc_young_limit)
+    mou_gc_collect(0); /* minor, or major when promotions are due */
   void *p = gc_free_pop(want);
-  if (p) return p; /* reuse: resident bytes already counted */
-  if (!gc_in_progress && mou_budget.mem_bytes_used >= gc_threshold) {
-    mou_gc_collect();
-    p = gc_free_pop(want);
-    if (p) return p;
+  if (p) { /* reuse: resident bytes already counted, still young */
+    gc_young_register(p);
+    return p;
   }
   if (mou_budget.mem_mb_limit >= 0) {
     int64_t limit_bytes = mou_budget.mem_mb_limit > INT64_MAX / 1048576
       ? INT64_MAX : mou_budget.mem_mb_limit * 1048576;
     if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
-      /* last chance: collect, then retry reuse before panicking */
+      /* last chance: minor, retry reuse, then major before
+         panicking, so mem_mb semantics match a full collection */
       if (!gc_in_progress) {
-        mou_gc_collect();
+        mou_gc_collect(0);
         p = gc_free_pop(want);
-        if (p) return p;
+        if (p) { gc_young_register(p); return p; }
+        mou_gc_collect(1);
+        p = gc_free_pop(want);
+        if (p) { gc_young_register(p); return p; }
       }
       if (n > (size_t)(limit_bytes - mou_budget.mem_bytes_used)) {
         char msg[256], exp[64];
@@ -484,6 +672,7 @@ static void *mou_alloc_uninit(size_t n) {
   p = base + 16;
   mou_budget.mem_bytes_used += (int64_t)n;
   if (gc_cur_block) gc_cur_block->counted += (int64_t)n;
+  gc_young_register(p);
   return p;
 }
 void *mou_alloc(size_t n) {
@@ -518,28 +707,51 @@ static void *mou_scratch_grow(void *old, size_t *cap, size_t need) {
   return nb;
 }
 
-/* ---------- conservative mark-sweep collector ---------- */
+/* ---------- generational conservative mark-sweep collector ---------- */
 #include <setjmp.h>
 #include <pthread.h>
 extern char __data_start, _end; /* writable globals + bss (GNU ld) */
 typedef struct { char *start; size_t cap; } GcAlloc;
-static GcAlloc *gc_index;      /* every allocation, sorted by start */
-static size_t gc_index_len;
+static GcAlloc *gc_index;      /* allocations in scope, sorted by start */
+static size_t gc_index_len, gc_index_cap;
 static uintptr_t *gc_start_hash; /* open-address set of alloc starts */
-static size_t gc_hash_mask;
+static size_t gc_hash_mask, gc_hash_cap;
 static uintptr_t gc_heap_lo, gc_heap_hi;
 static char **gc_worklist;
 static size_t gc_work_len, gc_work_cap;
 static int64_t gc_live_bytes;
+static int gc_major_mode;  /* marking both generations */
+static int gc_root_held_phase; /* scanning stack/registers in a minor */
+static void gc_scan_handles(void); /* defined with the handle registry */
 static void gc_mark_alloc(char *start, size_t cap) {
   size_t *state = (size_t *)(start + 8);
-  if (*state != 0) return; /* marked, or free (stale pointer) */
-  *state = 1;
+  if (gc_major_mode) {
+    if (*state != 0 && *state != 3 && *state != 4) return;
+    *state = 5;
+  } else {
+    if (*state == 6 && !gc_root_held_phase) {
+      /* root-held but also heap/global/registry-reachable: promote
+         after all. Only stack-only young survivors stay young;
+         otherwise an old container pointing at a root-held young
+         allocation would be scanned once (remembered set) or
+         promoted past it, and the next minor would miss the edge.
+         Construction windows are stack-only until complete, and
+         runtime mutation of a promoted builder carries a barrier,
+         so upgrading here keeps those cases sound. */
+      *state = 1;
+      return; /* already counted and on the worklist */
+    }
+    if (*state != 0) return; /* old, free, or already marked */
+    /* directly stack/register-referenced young survivors stay
+       young (construction windows, see the design note above) */
+    *state = gc_root_held_phase ? 6 : 1;
+  }
   gc_live_bytes += (int64_t)(cap + 16);
   if (gc_work_len == gc_work_cap) {
     gc_work_cap = gc_work_cap ? gc_work_cap * 2 : 4096;
-    gc_worklist = realloc(gc_worklist, gc_work_cap * sizeof(char *));
-    if (!gc_worklist) return; /* OOM: leak this cycle, never corrupt */
+    char **nl = realloc(gc_worklist, gc_work_cap * sizeof(char *));
+    if (!nl) return; /* OOM: leak this cycle, never corrupt */
+    gc_worklist = nl;
   }
   gc_worklist[gc_work_len++] = start;
 }
@@ -576,67 +788,17 @@ static int gc_block_cmp(const void *a, const void *b) {
   const GcBlock *ba = *(GcBlock *const *)a, *bb = *(GcBlock *const *)b;
   return ba->base < bb->base ? -1 : ba->base > bb->base;
 }
-static void mou_gc_collect(void) {
-  if (gc_in_progress) return;
-#if defined(__SANITIZE_ADDRESS__)
-  return;
-#endif
-  if (!gc_env_checked) {
-    gc_env_checked = 1;
-    if (getenv("MOU_GC_STATS")) gc_stats = 1;
-    const char *off = getenv("MOU_GC");
-    if (off && !strcmp(off, "off")) gc_disabled = 1;
-    const char *th = getenv("MOU_GC_THRESHOLD_KB");
-    if (th) {
-      long kb = strtol(th, NULL, 10);
-      if (kb > 0) { gc_threshold = kb * 1024; gc_threshold_pinned = 1; }
-    }
-  }
-  if (gc_disabled || !gc_blocks) return;
-  gc_in_progress = 1;
-  if (gc_cur_block) gc_cur_block->used = (size_t)(arena_cur - gc_cur_block->base);
-  /* index every allocation, blocks in address order */
-  size_t nblocks = 0;
-  for (GcBlock *b = gc_blocks; b; b = b->next) nblocks++;
-  GcBlock **sorted = malloc(nblocks * sizeof(GcBlock *));
-  size_t index_cap = 1 << 16;
-  gc_index = malloc(index_cap * sizeof(GcAlloc));
-  if (!sorted || !gc_index) { free(sorted); free(gc_index); gc_index = NULL;
-                              gc_in_progress = 0; return; }
-  size_t bi = 0;
-  for (GcBlock *b = gc_blocks; b; b = b->next) sorted[bi++] = b;
-  qsort(sorted, nblocks, sizeof(GcBlock *), gc_block_cmp);
-  gc_index_len = 0;
-  gc_heap_lo = (uintptr_t)sorted[0]->base;
-  gc_heap_hi = 0;
-  size_t *block_first = malloc(nblocks * sizeof(size_t));
-  if (!block_first) { free(sorted); free(gc_index); gc_index = NULL;
-                      gc_in_progress = 0; return; }
-  for (size_t i = 0; i < nblocks; i++) {
-    GcBlock *b = sorted[i];
-    block_first[i] = gc_index_len;
-    if ((uintptr_t)(b->base + b->used) > gc_heap_hi)
-      gc_heap_hi = (uintptr_t)(b->base + b->used);
-    for (size_t off = 0; off + 16 <= b->used;) {
-      size_t cap = *(size_t *)(b->base + off);
-      if (gc_index_len == index_cap) {
-        index_cap *= 2;
-        GcAlloc *ni = realloc(gc_index, index_cap * sizeof(GcAlloc));
-        if (!ni) { free(sorted); free(block_first); free(gc_index);
-                   gc_index = NULL; gc_index_len = 0;
-                   gc_in_progress = 0; return; }
-        gc_index = ni;
-      }
-      gc_index[gc_index_len++] = (GcAlloc){b->base + off, cap};
-      off += 16 + cap;
-    }
-  }
+/* build the start hash over gc_index[0..gc_index_len) */
+static int gc_build_hash(void) {
   size_t hash_cap = 1024;
   while (hash_cap < gc_index_len * 2) hash_cap *= 2;
-  gc_start_hash = calloc(hash_cap, sizeof(uintptr_t));
-  if (!gc_start_hash) { free(sorted); free(block_first); free(gc_index);
-                        gc_index = NULL; gc_index_len = 0;
-                        gc_in_progress = 0; return; }
+  if (hash_cap > gc_hash_cap) {
+    uintptr_t *nh = realloc(gc_start_hash, hash_cap * sizeof(uintptr_t));
+    if (!nh) return 0;
+    gc_start_hash = nh;
+    gc_hash_cap = hash_cap;
+  }
+  memset(gc_start_hash, 0, hash_cap * sizeof(uintptr_t));
   gc_hash_mask = hash_cap - 1;
   for (size_t i = 0; i < gc_index_len; i++) {
     uintptr_t start = (uintptr_t)gc_index[i].start;
@@ -645,11 +807,17 @@ static void mou_gc_collect(void) {
     while (gc_start_hash[h]) h = (h + 1) & gc_hash_mask;
     gc_start_hash[h] = start;
   }
-  /* roots: registers, stack, globals, malloc'd registries */
+  return 1;
+}
+/* scan every root set and traverse marked payloads. Stack and
+   registers go first so root-held young allocations are marked
+   state 6 before any heap/global path can promote them. */
+static void gc_mark_roots(void) {
   gc_live_bytes = 0;
   gc_work_len = 0;
   jmp_buf regs;
   (void)setjmp(regs);
+  gc_root_held_phase = !gc_major_mode;
   gc_scan_range((const char *)regs, (const char *)regs + sizeof regs);
   pthread_attr_t attr;
   void *stack_base = NULL;
@@ -663,17 +831,196 @@ static void mou_gc_collect(void) {
     if (rsp < (char *)stack_base) rsp = (char *)stack_base;
     gc_scan_range(rsp, (char *)stack_base + stack_size);
   }
+  gc_root_held_phase = 0;
   gc_scan_range(&__data_start, &_end);
-  if (deferred) gc_scan_range((const char *)deferred,
-                              (const char *)(deferred + ndeferred));
+  if (deferred) {
+    gc_scan_range((const char *)deferred,
+                  (const char *)(deferred + ndeferred));
+    /* each entry's captures array: generated code fills it before
+       the push and only reads it after, so scan its payload */
+    for (int i = 0; i < ndeferred; i++) {
+      char *caps = (char *)deferred[i].caps;
+      if (caps) gc_scan_range(caps, caps + *(size_t *)(caps - 16));
+    }
+  }
+  for (DeferredRun *run = deferred_runs; run; run = run->next) {
+    gc_scan_range((const char *)run->entries,
+                  (const char *)(run->entries + run->count));
+    for (int i = 0; i < run->count; i++) {
+      char *caps = (char *)run->entries[i].caps;
+      if (caps) gc_scan_range(caps, caps + *(size_t *)(caps - 16));
+    }
+  }
   if (limit_frames) gc_scan_range((const char *)limit_frames,
                                   (const char *)(limit_frames + nlimit_frames));
+  gc_scan_handles();
+  if (!gc_major_mode) {
+    /* remembered set: old containers mutated since the last
+       collection; scan their payloads for young pointees */
+    for (size_t i = 0; i < gc_dirty_len; i++) {
+      char *payload = gc_dirty_list[i];
+      if (*(size_t *)(payload - 8) != 4) continue; /* freed/reused */
+      *(size_t *)(payload - 8) = 3;
+      gc_scan_range(payload, payload + *(size_t *)(payload - 16));
+    }
+  }
+  gc_dirty_len = 0;
   /* mark: traverse live payloads */
   while (gc_work_len) {
     char *start = gc_worklist[--gc_work_len];
     size_t cap = *(size_t *)start;
     gc_scan_range(start + 16, start + 16 + cap);
   }
+}
+static void gc_stats_line(const char *kind, int64_t promoted) {
+  if (!gc_stats) return;
+  fprintf(stderr,
+          "gc #%lld live=%lldKiB resident=%lldKiB threshold=%lldKiB "
+          "kind=%s promoted=%lldKiB old=%lldKiB\n",
+          (long long)gc_collections, (long long)(gc_live_bytes / 1024),
+          (long long)(mou_budget.mem_bytes_used / 1024),
+          (long long)(gc_young_limit / 1024), kind,
+          (long long)(promoted / 1024),
+          (long long)(gc_old_live / 1024));
+}
+/* minor: mark the young generation only, promote heap-reachable
+   survivors, keep root-held survivors young, free the dead young.
+   Old allocations are assumed live and are not swept. */
+static void gc_collect_minor(void) {
+  if (gc_cur_block) gc_cur_block->used = (size_t)(arena_cur - gc_cur_block->base);
+  /* index the young generation: sort the young list (radix, the
+     list is allocation order, not address order), drop duplicates
+     and entries no longer young (scratch-freed or reused) */
+  size_t n = gc_young_len;
+  if (n > gc_index_cap) {
+    size_t ncap = gc_index_cap ? gc_index_cap : 65536;
+    while (ncap < n) ncap *= 2;
+    GcAlloc *ni = realloc(gc_index, ncap * sizeof(GcAlloc));
+    if (!ni) { gc_dirty_overflow = 1; return; } /* major next time */
+    gc_index = ni;
+    gc_index_cap = ncap;
+  }
+  uintptr_t *starts = malloc((n ? n : 1) * sizeof(uintptr_t));
+  uintptr_t *tmp = malloc((n ? n : 1) * sizeof(uintptr_t));
+  if (!starts || !tmp) {
+    free(starts); free(tmp);
+    gc_dirty_overflow = 1;
+    return;
+  }
+  for (size_t i = 0; i < n; i++)
+    starts[i] = (uintptr_t)(gc_young_list[i] - 16);
+  /* 3 passes of 16-bit counting sort (addresses are < 2^48) */
+  for (int pass = 0; pass < 3; pass++) {
+    static size_t count[65536];
+    memset(count, 0, sizeof count);
+    int shift = pass * 16;
+    for (size_t i = 0; i < n; i++) count[(starts[i] >> shift) & 0xFFFF]++;
+    size_t sum = 0;
+    for (int i = 0; i < 65536; i++) {
+      size_t c = count[i];
+      count[i] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; i++)
+      tmp[count[(starts[i] >> shift) & 0xFFFF]++] = starts[i];
+    uintptr_t *swap = starts;
+    starts = tmp;
+    tmp = swap;
+  }
+  gc_index_len = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (i && starts[i] == starts[i - 1]) continue; /* duplicate */
+    char *start = (char *)starts[i];
+    if (*(size_t *)(start + 8) != 0) continue; /* no longer young */
+    gc_index[gc_index_len++] = (GcAlloc){start, *(size_t *)start};
+  }
+  free(starts);
+  free(tmp);
+  gc_heap_lo = UINTPTR_MAX;
+  gc_heap_hi = 0;
+  for (GcBlock *b = gc_blocks; b; b = b->next) {
+    if ((uintptr_t)b->base < gc_heap_lo) gc_heap_lo = (uintptr_t)b->base;
+    if ((uintptr_t)(b->base + b->used) > gc_heap_hi)
+      gc_heap_hi = (uintptr_t)(b->base + b->used);
+  }
+  if (!gc_build_hash()) { gc_dirty_overflow = 1; return; }
+  gc_major_mode = 0;
+  gc_mark_roots();
+  /* sweep the young generation only */
+  int64_t promoted = 0;
+  size_t keep = 0;
+  for (size_t i = 0; i < gc_index_len; i++) {
+    char *start = gc_index[i].start;
+    size_t state = *(size_t *)(start + 8);
+    if (state == 1) {
+      *(size_t *)(start + 8) = 3; /* promote */
+      promoted += (int64_t)(gc_index[i].cap + 16);
+    } else if (state == 6) {
+      *(size_t *)(start + 8) = 0; /* root-held: stays young */
+      gc_young_list[keep++] = start + 16;
+    } else {
+      gc_free_push(start + 16);
+    }
+  }
+  gc_young_len = keep;
+  gc_young_bytes = 0;
+  gc_promoted_since_major += promoted;
+  if (!gc_threshold_pinned) {
+    /* amortize the minor (root scan + young traversal) over churn
+       proportional to the live set: young-live/2, or old-live/4
+       once the old generation is large (root scans and dirty-set
+       scans grow with it), clamped to [8MiB, 64MiB] so resident
+       garbage stays bounded */
+    int64_t grow = gc_live_bytes / 2;
+    if (gc_old_live / 4 > grow) grow = gc_old_live / 4;
+    if (grow < 8 * 1024 * 1024) grow = 8 * 1024 * 1024;
+    if (grow > 64 * 1024 * 1024) grow = 64 * 1024 * 1024;
+    gc_young_limit = grow;
+  }
+  gc_collections++;
+  gc_stats_line("minor", promoted);
+}
+/* major: the v1.4 full mark-sweep over both generations; the only
+   place wholly-dead blocks return to the OS. Survivors are old. */
+static void gc_collect_major(void) {
+  if (gc_cur_block) gc_cur_block->used = (size_t)(arena_cur - gc_cur_block->base);
+  /* index every allocation, blocks in address order */
+  size_t nblocks = 0;
+  for (GcBlock *b = gc_blocks; b; b = b->next) nblocks++;
+  GcBlock **sorted = malloc(nblocks * sizeof(GcBlock *));
+  size_t *block_first = malloc(nblocks * sizeof(size_t));
+  if (!sorted || !block_first) {
+    free(sorted); free(block_first);
+    return; /* leak this cycle, never corrupt */
+  }
+  size_t bi = 0;
+  for (GcBlock *b = gc_blocks; b; b = b->next) sorted[bi++] = b;
+  qsort(sorted, nblocks, sizeof(GcBlock *), gc_block_cmp);
+  gc_index_len = 0;
+  gc_heap_lo = (uintptr_t)sorted[0]->base;
+  gc_heap_hi = 0;
+  for (size_t i = 0; i < nblocks; i++) {
+    GcBlock *b = sorted[i];
+    block_first[i] = gc_index_len;
+    if ((uintptr_t)(b->base + b->used) > gc_heap_hi)
+      gc_heap_hi = (uintptr_t)(b->base + b->used);
+    for (size_t off = 0; off + 16 <= b->used;) {
+      size_t cap = *(size_t *)(b->base + off);
+      if (gc_index_len == gc_index_cap) {
+        size_t ncap = gc_index_cap ? gc_index_cap * 2 : 65536;
+        GcAlloc *ni = realloc(gc_index, ncap * sizeof(GcAlloc));
+        if (!ni) { free(sorted); free(block_first); return; }
+        gc_index = ni;
+        gc_index_cap = ncap;
+      }
+      gc_index[gc_index_len++] = (GcAlloc){b->base + off, cap};
+      off += 16 + cap;
+    }
+  }
+  if (!gc_build_hash()) { free(sorted); free(block_first); return; }
+  gc_major_mode = 1;
+  gc_mark_roots();
+  gc_major_mode = 0;
   /* sweep: rebuild free lists; release wholly-dead non-current blocks */
   memset(gc_free_list, 0, sizeof gc_free_list);
   gc_blocks = NULL;
@@ -683,7 +1030,7 @@ static void mou_gc_collect(void) {
     size_t last = i + 1 < nblocks ? block_first[i + 1] : gc_index_len;
     int any_live = 0;
     for (size_t k = first; k < last; k++)
-      if (*(size_t *)(gc_index[k].start + 8) == 1) { any_live = 1; break; }
+      if (*(size_t *)(gc_index[k].start + 8) == 5) { any_live = 1; break; }
     if (!any_live && b != gc_cur_block) {
       mou_budget.mem_bytes_used -= b->counted;
       free(b->base);
@@ -692,7 +1039,7 @@ static void mou_gc_collect(void) {
     }
     for (size_t k = first; k < last; k++) {
       char *start = gc_index[k].start;
-      if (*(size_t *)(start + 8) == 1) *(size_t *)(start + 8) = 0;
+      if (*(size_t *)(start + 8) == 5) *(size_t *)(start + 8) = 3;
       else gc_free_push(start + 16);
     }
     b->next = gc_blocks;
@@ -700,25 +1047,32 @@ static void mou_gc_collect(void) {
   }
   free(sorted);
   free(block_first);
-  free(gc_start_hash);
-  gc_start_hash = NULL;
-  free(gc_index);
-  gc_index = NULL;
-  gc_index_len = 0;
+  gc_young_len = 0;
+  gc_young_bytes = 0;
+  gc_old_live = gc_live_bytes;
+  gc_promoted_since_major = 0;
+  gc_dirty_overflow = 0;
   if (!gc_threshold_pinned) {
-    /* grow by half the live set (at least 8MiB) before collecting
-       again: a large live set (the compiler compiling itself) must
-       not pay a full mark for every few MiB of churn */
     int64_t grow = gc_live_bytes / 2;
     if (grow < 8 * 1024 * 1024) grow = 8 * 1024 * 1024;
     gc_threshold = mou_budget.mem_bytes_used + grow;
   }
   gc_collections++;
-  if (gc_stats)
-    fprintf(stderr, "gc #%lld live=%lldKiB resident=%lldKiB threshold=%lldKiB\n",
-            (long long)gc_collections, (long long)(gc_live_bytes / 1024),
-            (long long)(mou_budget.mem_bytes_used / 1024),
-            (long long)(gc_threshold / 1024));
+  gc_stats_line("major", 0);
+}
+static void mou_gc_collect(int force_major) {
+  if (gc_in_progress) return;
+  gc_env_init();
+  if (gc_disabled || !gc_blocks) return;
+  gc_in_progress = 1;
+  int64_t major_interval = gc_old_live / 2;
+  if (major_interval < 16 * 1024 * 1024)
+    major_interval = 16 * 1024 * 1024;
+  if (force_major || gc_dirty_overflow ||
+      gc_promoted_since_major >= major_interval)
+    gc_collect_major();
+  else
+    gc_collect_minor();
   gc_in_progress = 0;
 }
 
@@ -908,6 +1262,10 @@ MouStr mou_str_intern(MouStr s) {
         Interned *nx = e->next;
         size_t slot = (size_t)e->hash & mask;
         e->next = nt[slot];
+        /* rehash relinks old entries onto possibly young ones;
+           the new table scan only marks slot heads, so each
+           relinked entry needs its own remembered-set entry */
+        gc_write_barrier(e);
         nt[slot] = e;
         e = nx;
       }
@@ -931,6 +1289,7 @@ MouStr mou_str_intern(MouStr s) {
   e->hash = h;
   e->next = interned_tab[slot];
   interned_tab[slot] = e;
+  gc_write_barrier(interned_tab);
   interned_count++;
   return e->s;
 }
@@ -1254,12 +1613,16 @@ static MouMapNode *map_rotate_r(MouMapNode *n) {
   MouMapNode *l = n->l;
   n->l = l->r;
   l->r = n;
+  gc_write_barrier(n);
+  gc_write_barrier(l);
   return l;
 }
 static MouMapNode *map_rotate_l(MouMapNode *n) {
   MouMapNode *r = n->r;
   n->r = r->l;
   r->l = n;
+  gc_write_barrier(n);
+  gc_write_barrier(r);
   return r;
 }
 /* persistent insert/update; *added set when the key is new;
@@ -1272,6 +1635,7 @@ static MouMapNode *map_put_rec(MouMapNode *n, MouStr key, MouVal v,
     c->val = v;
     c->prio = prio;
     *added = 1;
+    gc_write_barrier(c);
     return c;
   }
   int cmp = mou_str_cmp(key, n->key);
@@ -1283,9 +1647,11 @@ static MouMapNode *map_put_rec(MouMapNode *n, MouStr key, MouVal v,
   MouMapNode *c = map_node_copy(n);
   if (cmp < 0) {
     c->l = map_put_rec(n->l, key, v, prio, added);
+    gc_write_barrier(c);
     if (c->l->prio > c->prio) return map_rotate_r(c);
   } else {
     c->r = map_put_rec(n->r, key, v, prio, added);
+    gc_write_barrier(c);
     if (c->r->prio > c->prio) return map_rotate_l(c);
   }
   return c;
@@ -1323,6 +1689,7 @@ MouList mou_list_push(MouList xs, MouVal v) {
     xs.cap = ncap;
   }
   xs.items[xs.len++] = v;
+  gc_write_barrier(xs.items);
   return xs;
 }
 static int val_cmp(MouVal a, MouVal b) {
@@ -1343,6 +1710,7 @@ static MouList mou_list_push_scratch(MouList xs, MouVal v) {
     xs.cap = ncap;
   }
   xs.items[xs.len++] = v;
+  gc_write_barrier(xs.items);
   return xs;
 }
 /* stable ping-pong merge sort of a copy; element type is Int or Str (sema) */
@@ -1379,6 +1747,7 @@ MouList mou_list_sort(MouList xs) {
     sort_pp(r.items, tmp, 0, r.len, 1);
     mou_scratch_free(tmp, bytes);
   }
+  gc_write_barrier(r.items);
   return r;
 }
 /* M8 list.sort_by(xs, keys): stable sort of xs by parallel Int/Str
@@ -1437,6 +1806,7 @@ MouList mou_list_sort_by(MouList xs, MouList keys) {
     mou_scratch_free(tmp, bytes);
     mou_scratch_free(ktmp, bytes);
   }
+  gc_write_barrier(r.items);
   return r;
 }
 
@@ -1526,6 +1896,7 @@ MouList mou_map_keys(MouMap m) {
   r.items = mou_alloc_uninit(sizeof(MouVal) * (size_t)m.len);
   r.cap = m.len;
   mou_map_foreach((MouMapNode *)m.root, map_keys_cb, &r);
+  gc_write_barrier(r.items);
   return r; /* inorder: already ascending, no sort pass */
 }
 /* M8 str.split / str.join (List<Str>) */
@@ -2512,6 +2883,14 @@ typedef struct MouHandle {
 static MouHandle *mou_handles;
 static MouHandle *mou_last_handle;
 static pid_t mou_handles_pid;
+/* GC root scan: handles are mutated constantly (buffers, pager
+   cursor/seen, session strings) and, once old, are reachable only
+   through this registry, so every collection scans each handle
+   payload directly -- that marks its young buffers/strings. */
+static void gc_scan_handles(void) {
+  for (MouHandle *h = mou_handles; h; h = h->next)
+    gc_scan_range((const char *)h, (const char *)h + sizeof(MouHandle));
+}
 static void mou_handles_cleanup(void) {
   if (getpid() != mou_handles_pid) return;
   for (MouHandle *h = mou_handles; h; h = h->next) {
@@ -4547,6 +4926,8 @@ static void net_seen_add(MouHandle *h, const char *cursor) {
     h->seen_cap = ncap;
   }
   h->seen[h->seen_len++] = mou_dup(cursor, strlen(cursor) + 1);
+  gc_write_barrier(h->seen); /* handle scan marks the array, not
+                               the cursor strings behind an old one */
 }
 static MouResult net_pager_fail(MouHandle *h, const char *msg) {
   h->pager_failed = 1;
@@ -5014,6 +5395,7 @@ static MouResult proc_run_internal(MouCap cap, MouList args,
       if (!replaced) envp[total++] = entry;
     }
     envp[total] = NULL;
+    gc_write_barrier(envp);
     if (!strchr(cap.scope, '/')) {
       const char *path = getenv("PATH");
       if (!path || !*path) path = "/usr/bin:/bin";
@@ -5035,6 +5417,7 @@ static MouResult proc_run_internal(MouCap cap, MouList args,
           start = p + 1;
         }
       }
+      gc_write_barrier(candidates);
     }
   }
   /* build argv before fork: scope + copied NUL-terminated arguments */
@@ -5051,6 +5434,7 @@ static MouResult proc_run_internal(MouCap cap, MouList args,
     argv[i + 1] = copy;
   }
   argv[args.len + 1] = NULL;
+  gc_write_barrier(argv);
 
   int sigchld_fd = proc_sigchld_fd(); /* before fork: no lost wakeup */
   int out_pipe[2], err_pipe[2], exec_pipe[2], in_pipe[2] = {-1, -1};
@@ -5641,6 +6025,7 @@ static MouResult json_parse_value(JsonParser *p) {
           if (mou_str_eq(node->keys[i], key)) found = i;
         if (found >= 0) {
           node->vals[found] = vr.val; /* duplicate key: last wins */
+          gc_write_barrier(node->vals);
         } else {
           if (node->len == capn) {
             int64_t ncap = capn ? capn * 2 : 8;
@@ -5659,6 +6044,9 @@ static MouResult json_parse_value(JsonParser *p) {
           node->keys[node->len] = key;
           node->vals[node->len] = vr.val;
           node->len++;
+          gc_write_barrier(node);
+          gc_write_barrier(node->keys);
+          gc_write_barrier(node->vals);
         }
       } else {
         if (node->len == capn) {
@@ -5672,6 +6060,8 @@ static MouResult json_parse_value(JsonParser *p) {
           capn = ncap;
         }
         node->vals[node->len++] = vr.val;
+        gc_write_barrier(node);
+        gc_write_barrier(node->vals);
       }
       json_ws(p);
       if (p->pos < p->body.len && p->body.data[p->pos] == ',') {
@@ -6011,6 +6401,8 @@ MouJson mou_json_array(MouList xs) {
     node->vals = mou_alloc(sizeof(MouVal) * (size_t)xs.len);
     memcpy(node->vals, xs.items, sizeof(MouVal) * (size_t)xs.len);
   }
+  gc_write_barrier(node);
+  gc_write_barrier(node->vals);
   return json_node_val(node);
 }
 /* returns a new object; the input tree is never mutated (value
@@ -6040,6 +6432,9 @@ MouResult mou_json_put(MouJson j, MouStr key, MouJson v) {
     node->keys[old->len] = key;
     node->vals[old->len] = v;
   }
+  gc_write_barrier(node);
+  gc_write_barrier(node->keys);
+  gc_write_barrier(node->vals);
   return mou_result_ok(json_node_val(node));
 }
 
@@ -6403,6 +6798,7 @@ static ReAst *re_parse_atom(ReParser *p) {
     ReAst *a = re_ast_new(p, RA_GROUP);
     a->group = group;
     a->l = inner;
+    gc_write_barrier(a);
     return a;
   }
   if (c == '[') {
@@ -6508,6 +6904,7 @@ static ReAst *re_parse_repeat(ReParser *p) {
   if (re_peek(p) == '?') p->pos++; /* lazy suffix: longest wins anyway */
   ReAst *a = re_ast_new(p, kind);
   a->l = atom;
+  gc_write_barrier(a);
   a->rep_min = mn;
   a->rep_max = mx;
   return a;
@@ -6525,6 +6922,7 @@ static ReAst *re_parse_concat(ReParser *p) {
       ReAst *cat = re_ast_new(p, RA_CAT);
       cat->l = acc;
       cat->r = piece;
+      gc_write_barrier(cat);
       acc = cat;
     }
   }
@@ -6541,6 +6939,7 @@ static ReAst *re_parse_alt(ReParser *p) {
     ReAst *alt = re_ast_new(p, RA_ALT);
     alt->l = left;
     alt->r = right;
+    gc_write_barrier(alt);
     left = alt;
   }
   return left;
@@ -7871,6 +8270,7 @@ static MouMapNode *map_bump_rec(MouMapNode *n, MouStr key, int64_t by,
     c->val = mou_box_int(by);
     c->prio = mou_key_hash(key);
     *added = 1;
+    gc_write_barrier(c);
     return c;
   }
   int cmp = mou_str_cmp(key, n->key);
@@ -7882,9 +8282,11 @@ static MouMapNode *map_bump_rec(MouMapNode *n, MouStr key, int64_t by,
   MouMapNode *c = map_node_copy(n);
   if (cmp < 0) {
     c->l = map_bump_rec(n->l, key, by, added);
+    gc_write_barrier(c);
     if (c->l->prio > c->prio) return map_rotate_r(c);
   } else {
     c->r = map_bump_rec(n->r, key, by, added);
+    gc_write_barrier(c);
     if (c->r->prio > c->prio) return map_rotate_l(c);
   }
   return c;
@@ -7916,18 +8318,22 @@ static MouMapNode *map_put_in_place_rec(MouMapNode *n, MouStr key,
     c->val = v;
     c->prio = mou_key_hash(key);
     *added = 1;
+    gc_write_barrier(c);
     return c;
   }
   int cmp = mou_str_cmp(key, n->key);
   if (cmp == 0) {
     n->val = v;
+    gc_write_barrier(n);
     return n;
   }
   if (cmp < 0) {
     n->l = map_put_in_place_rec(n->l, key, v, added);
+    gc_write_barrier(n);
     if (n->l->prio > n->prio) return map_rotate_r(n);
   } else {
     n->r = map_put_in_place_rec(n->r, key, v, added);
+    gc_write_barrier(n);
     if (n->r->prio > n->prio) return map_rotate_l(n);
   }
   return n;
@@ -7947,6 +8353,7 @@ static MouMapNode *map_bump_in_place_rec(MouMapNode *n, MouStr key,
     c->val = mou_box_int(by);
     c->prio = mou_key_hash(key);
     *added = 1;
+    gc_write_barrier(c);
     return c;
   }
   int cmp = mou_str_cmp(key, n->key);
@@ -7956,9 +8363,11 @@ static MouMapNode *map_bump_in_place_rec(MouMapNode *n, MouStr key,
   }
   if (cmp < 0) {
     n->l = map_bump_in_place_rec(n->l, key, by, added);
+    gc_write_barrier(n);
     if (n->l->prio > n->prio) return map_rotate_r(n);
   } else {
     n->r = map_bump_in_place_rec(n->r, key, by, added);
+    gc_write_barrier(n);
     if (n->r->prio > n->prio) return map_rotate_l(n);
   }
   return n;
@@ -7982,6 +8391,7 @@ MouList mou_map_values(MouMap m) {
   r.items = mou_alloc(sizeof(MouVal) * (size_t)m.len);
   r.cap = m.len;
   mou_map_foreach((MouMapNode *)m.root, map_values_cb, &r);
+  gc_write_barrier(r.items);
   return r;
 }
 static MouMapNode *map_merge_rec(MouMapNode *a, MouMapNode *b) {
@@ -7990,10 +8400,12 @@ static MouMapNode *map_merge_rec(MouMapNode *a, MouMapNode *b) {
   if (a->prio > b->prio) {
     MouMapNode *c = map_node_copy(a);
     c->r = map_merge_rec(a->r, b);
+    gc_write_barrier(c);
     return c;
   }
   MouMapNode *c = map_node_copy(b);
   c->l = map_merge_rec(a, b->l);
+  gc_write_barrier(c);
   return c;
 }
 static MouMapNode *map_remove_rec(MouMapNode *n, MouStr key,
@@ -8007,6 +8419,7 @@ static MouMapNode *map_remove_rec(MouMapNode *n, MouStr key,
   MouMapNode *c = map_node_copy(n);
   if (cmp < 0) c->l = map_remove_rec(n->l, key, removed);
   else c->r = map_remove_rec(n->r, key, removed);
+  gc_write_barrier(c);
   return c;
 }
 MouMap mou_map_remove(MouMap m, MouStr key) {
@@ -8107,6 +8520,7 @@ MouList mou_json_items(MouJson j) {
   if (node->kind == 2) {
     memcpy(r.items, node->vals, sizeof(MouVal) * (size_t)node->len);
     r.len = node->len;
+    gc_write_barrier(r.items);
     return r;
   }
   int64_t *idx = json_sorted_obj_idx(node);
@@ -8114,6 +8528,7 @@ MouList mou_json_items(MouJson j) {
     r.items[i] = node->vals[idx[i]];
   r.len = node->len;
   mou_scratch_free(idx, sizeof(int64_t) * (size_t)node->len);
+  gc_write_barrier(r.items);
   return r;
 }
 MouResult mou_json_get_int(MouJson j, MouStr key) {
@@ -10169,6 +10584,7 @@ void mou_asm_map_put_in_place(MouVal *out, MouVal *m, MouVal *key,
   /* in-place contract: the old header is invalid after the call,
      so reuse its box instead of allocating a header per update */
   *(MouMap *)m->ptr = mou_map_put_in_place(map, k, val);
+  gc_write_barrier(m->ptr); /* reused box may be old, root young */
   *out = *m;
 }
 void mou_asm_map_bump_in_place(MouVal *out, MouVal *m, MouVal *key,
@@ -10177,6 +10593,7 @@ void mou_asm_map_bump_in_place(MouVal *out, MouVal *m, MouVal *key,
   MouStr k = key->s;
   int64_t d = by->i;
   *(MouMap *)m->ptr = mou_map_bump_in_place(map, k, d);
+  gc_write_barrier(m->ptr); /* reused box may be old, root young */
   *out = *m;
 }
 void mou_asm_cap_io_open_reader(MouVal *out, MouVal *cap) {

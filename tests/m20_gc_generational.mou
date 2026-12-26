@@ -1,0 +1,254 @@
+// v1.8 generational GC: old containers mutated to point at young
+// values must keep those values alive across minor collections.
+// Build large structures first and churn so they promote to the
+// old generation, then mutate them in place (map put_in_place /
+// bump_in_place, list.push into spare capacity, intern table,
+// json tree, reader handle buffers, slice views), churn again
+// with same-size allocations that would reuse and overwrite any
+// young value the remembered set missed, and verify contents.
+// The Makefile runs this on both backends, plain and with
+// MOU_GC_THRESHOLD_KB=64 forcing frequent minor collections.
+// mem_mb is small enough that dropped promoted maps (old garbage)
+// must be reclaimed by a major collection under pressure.
+program m20_gc_generational {
+  budget { cpu_ms: 60000, mem_mb: 24, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+struct Inner { label: Str, nums: List<Int> }
+struct Keeper {
+  name: Str,
+  counts: Map<Str, Int>,
+  tags: List<Str>,
+  inner: Inner
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+
+// transient allocation churn: strings and containers sized like
+// the values stored into old containers below, so a missed
+// old -> young edge is overwritten, not just retained
+fn churn(rounds: Int) -> Int {
+  mut total = 0
+  mut i = 0
+  while i < rounds {
+    let s = f"young-value-{i}-padding-padding-padding"
+    let junk = [s, f"junk-{i}-padding-padding-padding-pad"]
+    mut m: Map<Str, Str> = map.empty()
+    m = map.put_in_place(m, f"k{i % 31}", s)
+    total = total + junk[0].len + junk[1].len +
+      option.or(m.get(f"k{i % 31}"), "").len
+    i = i + 1
+  }
+  return total
+}
+
+// deferred ensure capturing heap values across churn: the captures
+// array is filled by generated code, then only read at return
+fn deferred_probe(seed: Str) -> Str {
+  let box = Keeper {
+    name: seed,
+    counts: map.put(map.empty(), "seed", seed.len),
+    tags: [seed, seed + "-tag"],
+    inner: Inner { label: seed, nums: [seed.len, seed.len + 1] }
+  }
+  ensure result == box.name + "-done" &&
+    option.or(box.counts.get("seed"), -1) == seed.len &&
+    box.tags[1] == seed + "-tag" &&
+    box.inner.nums[1] == seed.len + 1
+  let t = churn(4000)
+  if t < 0 { return "unreachable" }
+  return seed + "-done"
+}
+
+fn main(caps: Caps) -> Result<Unit, Err>
+  effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+
+  // phase 1: build the keeper structures, then churn so they
+  // promote to the old generation
+  mut counts: Map<Str, Int> = map.empty()
+  mut tags: List<Str> = []
+  mut j = 0
+  while j < 300 {
+    counts = map.bump(counts, f"key-{j}", j)
+    tags = list.push(tags, f"tag-{j}-padding-padding")
+    j = j + 1
+  }
+  mut keeper = Keeper {
+    name: "keeper",
+    counts: counts,
+    tags: tags,
+    inner: Inner { label: "inner", nums: [1, 2, 3] }
+  }
+  mut vals: Map<Str, Str> = map.empty()
+  j = 0
+  while j < 200 {
+    vals = map.put(vals, f"slot-{j}", f"old-value-{j}-padding-pad")
+    j = j + 1
+  }
+  let t1 = churn(30000)
+  f = check(f, t1 > 0, "churn1")
+
+  // phase 2: mutate old containers to point at young values
+  // put_in_place overwrite + insert into the promoted treap
+  j = 0
+  while j < 200 {
+    vals = map.put_in_place(vals, f"slot-{j}",
+      f"young-value-{j}-padding-padding-padding")
+    j = j + 1
+  }
+  j = 0
+  while j < 100 {
+    vals = map.put_in_place(vals, f"fresh-{j}",
+      f"young-fresh-{j}-padding-padding-padding")
+    j = j + 1
+  }
+  counts = map.bump_in_place(counts, "key-7", 1000)
+  counts = map.bump_in_place(counts, "brand-new", 42)
+  keeper = { ..keeper, counts: counts }
+  // list.push into spare capacity of the promoted items array
+  j = 0
+  while j < 40 {
+    tags = list.push(tags,
+      f"young-tag-{j}-padding-padding-padding")
+    j = j + 1
+  }
+  keeper = { ..keeper, tags: tags }
+  // intern new strings; after this loop only the intern table
+  // (and vals, for a few) references them
+  j = 0
+  while j < 100 {
+    let s = str.intern(f"interned-{j}-padding-padding-padding")
+    if j % 10 == 0 {
+      vals = map.put_in_place(vals, f"intern-{j}", s)
+    }
+    j = j + 1
+  }
+  // slice view into a young string, stored in the old map; and a
+  // slice of an old string stored the same way
+  let young_base = "0123456789young-base-string-padding-padding"
+  vals = map.put_in_place(vals, "young-view",
+    str.slice(young_base, 10, 20))
+  vals = map.put_in_place(vals, "old-view",
+    str.slice(option.or(vals.get("slot-3"), ""), 0, 11))
+  // json tree built now, stored into the old map as text after a
+  // put on the promoted tree
+  mut tree = json.parse("{\"a\": [1, 2, 3], \"b\": \"old\"}")?
+  let t2 = churn(30000)
+  f = check(f, t2 > 0, "churn2")
+  tree = json.put(tree, "b",
+    json.from_str("young-json-value-padding-padding"))?
+  tree = json.put(tree, "c",
+    json.from_str("young-json-fresh-padding-padding"))?
+  vals = map.put_in_place(vals, "json-b",
+    json.as_str(json.get(tree, "b")?)?)
+  vals = map.put_in_place(vals, "json-c",
+    json.as_str(json.get(tree, "c")?)?)
+
+  // reader handle opened before churn, read across it: buffers
+  // regrow young while the handle itself is old
+  caps.out_dir.write_atomic("m20_lines.txt",
+    "first-line-padding-padding-padding\n" +
+    "second-line-is-much-longer-than-the-first-one-padding-padding-padding-padding-padding\n" +
+    "third-line-padding-padding-padding\n")?
+  let reader = caps.inp.open_reader("m20_lines.txt")?
+  let line1 = str.copy(option.or(reader.next_line()?, ""))
+  vals = map.put_in_place(vals, "line1", line1)
+  let t3 = churn(30000)
+  f = check(f, t3 > 0, "churn3")
+  let line2 = str.copy(option.or(reader.next_line()?, ""))
+  let line3 = str.copy(option.or(reader.next_line()?, ""))
+  reader.close()?
+
+  // deferred ensure captures across churn
+  let probe = deferred_probe("probe-seed-padding")
+  f = check(f, probe == "probe-seed-padding-done", "deferred")
+
+  // phase 3: dropped promoted maps are old garbage; mem_mb must
+  // still pass via major collection under pressure
+  mut round = 0
+  while round < 24 {
+    mut big: Map<Str, Str> = map.empty()
+    mut k = 0
+    while k < 4000 {
+      big = map.put_in_place(big, f"garbage-{k}",
+        f"garbage-value-{k}-padding-padding")
+      k = k + 1
+    }
+    let t4 = churn(2000)
+    if t4 < 0 { f = check(f, false, "churn4") }
+    if option.or(big.get("garbage-3999"), "") !=
+        "garbage-value-3999-padding-padding" {
+      f = check(f, false, "garbage-map")
+    }
+    round = round + 1
+  }
+
+  // final churn, then verify everything mutated in phase 2
+  let t5 = churn(30000)
+  f = check(f, t5 > 0, "churn5")
+  j = 0
+  while j < 200 {
+    if option.or(vals.get(f"slot-{j}"), "") !=
+        f"young-value-{j}-padding-padding-padding" {
+      f = check(f, false, f"slot-{j}")
+    }
+    j = j + 1
+  }
+  j = 0
+  while j < 100 {
+    if option.or(vals.get(f"fresh-{j}"), "") !=
+        f"young-fresh-{j}-padding-padding-padding" {
+      f = check(f, false, f"fresh-{j}")
+    }
+    if str.intern(f"interned-{j}-padding-padding-padding") !=
+        f"interned-{j}-padding-padding-padding" {
+      f = check(f, false, f"intern-{j}")
+    }
+    j = j + 1
+  }
+  f = check(f, option.or(vals.get("intern-50"), "") ==
+    "interned-50-padding-padding-padding", "intern-stored")
+  f = check(f, option.or(vals.get("young-view"), "") == "young-base",
+    "young-view")
+  f = check(f, option.or(vals.get("old-view"), "") == "young-value",
+    "old-view")
+  f = check(f, option.or(vals.get("json-b"), "") ==
+    "young-json-value-padding-padding", "json-b")
+  f = check(f, option.or(vals.get("json-c"), "") ==
+    "young-json-fresh-padding-padding", "json-c")
+  f = check(f, option.or(vals.get("line1"), "") ==
+    "first-line-padding-padding-padding", "line1")
+  f = check(f, line2 ==
+    "second-line-is-much-longer-than-the-first-one-padding-padding-padding-padding-padding",
+    "line2")
+  f = check(f, line3 == "third-line-padding-padding-padding",
+    "line3")
+  f = check(f, keeper.name == "keeper", "keeper-name")
+  f = check(f, option.or(keeper.counts.get("key-7"), -1) == 1007,
+    "bump-in-place-old")
+  f = check(f, option.or(keeper.counts.get("brand-new"), -1) == 42,
+    "bump-in-place-new")
+  f = check(f, option.or(keeper.counts.get("key-299"), -1) == 299,
+    "keeper-counts")
+  f = check(f, keeper.tags.len == 340 &&
+    keeper.tags[0] == "tag-0-padding-padding" &&
+    keeper.tags[299] == "tag-299-padding-padding" &&
+    keeper.tags[300] == "young-tag-0-padding-padding-padding" &&
+    keeper.tags[339] == "young-tag-39-padding-padding-padding",
+    "keeper-tags")
+  f = check(f, keeper.inner.label == "inner" &&
+    keeper.inner.nums[2] == 3, "keeper-inner")
+  caps.stdout.write(f"m20 failures=[{f}]\n")?
+  return ok(unit)
+}

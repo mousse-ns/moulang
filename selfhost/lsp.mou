@@ -34,7 +34,7 @@ struct LDoc { uri: Str, path: Str, text: Str, version: Int,
 struct LSt { docs: List<LDoc>, initialized: Int, shutdown: Int }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.7.0" }
+fn ls_version() -> Str { return "1.8.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {

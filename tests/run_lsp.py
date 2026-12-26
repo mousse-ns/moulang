@@ -135,7 +135,7 @@ def main():
           and caps.get("documentFormattingProvider") is True
           and caps.get("documentSymbolProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.7.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.8.0",
           str(r))
     c.notify("initialized", {})
 

@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.7.0
+VERSION ?= 1.8.0
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 
@@ -42,7 +42,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
 	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         tests/m15_net_session.mou tests/m15_net_bytes.mou \
-         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou \
+         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou tests/m20_gc_generational.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -217,6 +217,18 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	   grep -q 'm18 failures=\[\]' "$$TMP/out"; then \
 	  echo "PASS m18 gc churn (both backends, forced collection)"; \
 	else echo "FAIL m18 gc churn"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
+	if ./mouc build tests/m20_gc_generational.mou -o build/m20_gc_generational 2>"$$TMP/err" && \
+	   (cd "$$TMP" && "$(CURDIR)/build/m20_gc_generational") > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm20 failures=\[\]' "$$TMP/out" && \
+	   (cd "$$TMP" && MOU_GC_THRESHOLD_KB=64 "$(CURDIR)/build/m20_gc_generational") > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm20 failures=\[\]' "$$TMP/out" && \
+	   ./mouc build --backend=asm tests/m20_gc_generational.mou -o build/m20_gc_generational_asm 2>"$$TMP/err" && \
+	   (cd "$$TMP" && "$(CURDIR)/build/m20_gc_generational_asm") > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm20 failures=\[\]' "$$TMP/out" && \
+	   (cd "$$TMP" && MOU_GC_THRESHOLD_KB=64 "$(CURDIR)/build/m20_gc_generational_asm") > "$$TMP/out" 2>"$$TMP/err" && \
+	   grep -q 'm20 failures=\[\]' "$$TMP/out"; then \
+	  echo "PASS m20 generational gc (both backends, forced minor collection)"; \
+	else echo "FAIL m20 generational gc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_fmt.sh > "$$TMP/fmt.log" 2>&1; then cat "$$TMP/fmt.log"; else cat "$$TMP/fmt.log"; echo "FAIL fmt suite"; fail=1; fi; \
 	if sh tests/run_lsp.sh > "$$TMP/lsp.log" 2>&1; then cat "$$TMP/lsp.log"; else cat "$$TMP/lsp.log"; echo "FAIL lsp suite"; fail=1; fi; \
 	if sh tests/run_vendor.sh > "$$TMP/vendor.log" 2>&1; then cat "$$TMP/vendor.log"; else cat "$$TMP/vendor.log"; echo "FAIL vendor suite"; fail=1; fi; \

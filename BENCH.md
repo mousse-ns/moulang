@@ -599,3 +599,18 @@ GC 开 2.22s / 221MiB，GC 关 1.26s / 283MiB——RSS 首次低于
 程序回收买内存付时间；增量/分代回收是后续方向，未做。
 `tests/m18_gc_churn.mou`（mem_mb 16、20 万次 churn、活结构
 穿过回收验完整）双后端 + MOU_GC_THRESHOLD_KB=64 强压通过。
+
+## v1.8.0：分代回收（2026-12-26）
+
+自编译（asm 后端编 selfhost/main.mou，同机 3 轮中位，RSS 为
+子进程 ru_maxrss，分进程测）：GC 开 2.35s / 峰值 RSS 约
+249MiB，GC 关 1.42s / 359MiB。v1.7 同命令约 2.7–3.0s /
+约 318MiB（9 次全量回收，活集涨到约 190MiB）；v1.8 为
+22 minor + 4 major。GC 开仍比关慢约 65%（v1.4 时 +76%）：
+编译器 young 幸存者大半晋升，minor 仍付根扫描与幸存者
+标记，old 垃圾驻留到 major。young 上限放大可再换时间
+（钉 64MiB 时约 2.02s / RSS 约 276MiB），默认自适应
+max(8MiB, young-live/2, old-live/4) 封顶 64MiB 取平衡。
+`tests/m20_gc_generational.mou` 双后端 plain +
+MOU_GC_THRESHOLD_KB=64 强压通过；禁用写屏障时崩溃，
+证明 remembered set 路径被真压到。

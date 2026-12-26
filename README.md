@@ -56,15 +56,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.7.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.8.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.7.0-linux-x86_64.tar.gz`）：
+`moulang-1.8.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.7.0-linux-x86_64/
+moulang-1.8.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,13 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.8.0（2026-12-26）：分代回收——minor 只标记 young 代，
+old 代假定存活，major 全量回收周期性触发；老容器改写指向
+young 的路径全审计（remembered set 写屏障 + 注册表显式扫描
++ root-held 不晋升）。自编译 GC 开约 2.35s（v1.7 约 2.7–3.0s）、
+峰值 RSS 约 250MiB（v1.7 约 318MiB）；mem_mb 口径与宿主逃生口
+不变。验收 m20 分代回收双后端（plain + 钉阈值）、make test
+全绿、make selfhost A==B。
 v1.7.0（2026-12-25）：包管理第一步——`mouc vendor [--check]`
 路径依赖 vendoring + mou.lock.json 内容哈希锁（无注册中心、
 无网络抓取）；vendor 树进仓库后 import "vendor/<name>/..."。

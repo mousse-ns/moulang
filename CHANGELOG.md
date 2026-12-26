@@ -5,6 +5,44 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.8.0 — 2026-12-26（分代回收：generational GC）
+
+每日进化第六期，执行 v1.4/v1.7 既定方向（增量/分代回收治
+自编译时间）。运行时 GC 分代：新分配为 young（free-list
+复用亦然），minor 回收只标记 young 代、幸存者晋升 old、
+old 代假定存活不标记不 sweep；major 为 v1.4 全量 mark-sweep，
+晋升量超 max(16MiB, old-live/2) 或 mem_mb 压力下 minor 不够
+时触发，整块死亡归还只在 major。minor 触发为 young 分配量
+超自适应上限（max(8MiB, young-live/2, old-live/4)，封顶
+64MiB）。老→young 边全审计：remembered set 写屏障覆盖
+map treap 节点（path copy / put_in_place / bump_in_place /
+旋转）、list items、intern 表槽插入与 rehash 链改写、json
+树、map keys/values、regex AST、proc argv/envp、net pager
+seen 数组、asm map put_in_place/bump_in_place 复用旧 header
+box 原地写 root；deferred 注册表（含运行中 check 的 entries
+缓冲）/ limit frames / io-net handle 注册表每轮显式扫描；
+仅栈/寄存器可达的 young 幸存者不晋升（root-held），覆盖
+生成代码构造窗口（C 后端 _bs/_dc 逐字段填充）。语义不变：
+mem_mb 口径（arena 驻留）、诊断、错误码、权限面、语言面
+零变化；宿主逃生口不变，MOU_GC_THRESHOLD_KB 改钉 minor
+上限（仍强制频繁回收），MOU_GC_STATS 保留原字段并扩展
+kind/promoted/old（minor 的 live 为 young 活集，major 为
+总活集；threshold 为 minor 上限）。
+
+证据：新增 tests/m20_gc_generational.mou（老容器晋升后
+put_in_place/bump_in_place/push/intern/json/reader handle/
+slice 视图塞 young 值，同尺寸 churn 覆写验证，双后端
+plain + MOU_GC_THRESHOLD_KB=64 全过；临时禁用写屏障时
+asm 钉阈值崩溃，证明真压到 remembered set）。自编译
+（asm 后端编 selfhost/main.mou，同机 3 轮中位）：GC 开
+2.35s / 峰值 RSS 约 249MiB（v1.7 约 2.7–3.0s / 约
+318MiB），GC 关 1.42s / 359MiB；回收 22 minor + 4 major
+（v1.7 为 9 次全量，活集涨到约 190MiB）。make test 全绿
+（617 PASS）、make selfhost A==B 292/0。输项如实：GC 开
+仍比关慢约 65%（活集大且大半晋升，minor 仍要标记幸存者
++ 根扫描）；old 垃圾只在 major 回收，驻留峰值高于纯
+minor 理想值。平台仍仅 Linux x86-64，1.0 兼容承诺内。
+
 ## v1.7.0 — 2026-12-25（包管理第一步：vendoring + 哈希锁）
 
 每日进化第五期，工具链路线项，执行 M8 既定决议（先

@@ -614,10 +614,14 @@ cpu 检查摊销（M8）：检查点每 1024 次才读一次时钟（首次必�
 `cpu_ms: 0` 仍立即失败），超限检出延迟至多 1023 个检查点；超限仍
 panic `E_BUDGET`，预算语义不变，只是精度放宽到该粒度。
 **`mem_mb` 按 arena 驻留计（第 6 轮口径，v1.4 起 GC 回收，
-CHANGELOG 明示）**：运行时带保守式 mark-sweep GC（栈/寄存器/
-全局为根，内部指针如 `str.slice` 视图也保活其分配），驻留越过
-阈值（初始 8MiB，之后按活集增长）或 bump 将超 `mem_mb` 时回收：
-死分配进 size-class free list 复用（不重复计数），整块死亡归还
+v1.8 起分代，CHANGELOG 明示）**：运行时带保守式分代 GC
+（栈/寄存器/全局为根，内部指针如 `str.slice` 视图也保活其
+分配）：新分配为 young，minor 回收只标记 young 代、幸存者
+晋升 old、old 代假定存活；major 全量 mark-sweep 周期性触发
+（晋升量超阈值或 `mem_mb` 压力下 minor 不够时），整块死亡
+归还只在 major。young 分配量超自适应上限（初始 8MiB，之后
+按活集增长）或 bump 将超 `mem_mb` 时回收：死分配进
+size-class free list 复用（不重复计数），整块死亡归还
 OS 并扣减计数。所以预算按**峰值驻留/活集**估，不再按累计分配
 估：逐行 `re.captures` 这类每轮产生新值但不保留的写法，活集小
 即可用小预算跑长批处理（30 万次 captures、累计约 190MiB 分配，
@@ -627,8 +631,11 @@ OS 并扣减计数。所以预算按**峰值驻留/活集**估，不再按累计
 稳态仍是 O(chunk)，预算可按 chunk 大小估。`next_line` 每行仍有
 Result/Option 装箱分配（asm 后端约 96B/行），长批处理优先
 `next_lines`。宿主侧逃生口（非程序能力）：`MOU_GC=off` 关回收、
-`MOU_GC_THRESHOLD_KB` 钉阈值、`MOU_GC_STATS=1` 向 stderr 打每轮
-回收的活集/驻留；AddressSanitizer 构建下回收自动关闭。
+`MOU_GC_THRESHOLD_KB` 钉 minor 上限（强制频繁回收）、
+`MOU_GC_STATS=1` 向 stderr 打每轮回收的活集/驻留（扩展字段
+kind=minor|major、promoted、old；minor 的 live 为 young 活集，
+major 为总活集，threshold 为 minor 上限）；AddressSanitizer
+构建下回收自动关闭。
 cpu/mem 在纯计算路径上没有 Result 可传播，故 panic；net 与 `@limit`
 在 Result 路径上返回 Err——同一错误码 `E_BUDGET`，退出行为按路径区分
 （Err 传播到 main 退出 1，panic 退出 3）。子进程（curl/proc）的 CPU 与
