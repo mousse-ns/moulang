@@ -1199,3 +1199,62 @@ old 垃圾驻留到 major，峰值 RSS 高于理想分代；root-held
 下一步评估：fmt 结构重排、摩擦项（Result.or、str.rfind、
 read_chunk 非阻塞形）、git 依赖（先场景证明），或 major
 增量化（活集继续涨时再议）。
+
+## v1.9.0（2026-12-27 每日进化）：moufmt 结构重排
+
+决议：执行 v1.5/v1.8 节留的「fmt 结构重排（展开单行块）」。
+场景证据：v1.5 的 token 流重排只修间距，多语句挤在一行的块
+（如一行 fn 体含 let+if+return）fmt 后仍挤一行；全仓 121 个
+.mou 中 1147 行含非空单行 {...}，大半是仓库惯用的单语句
+一行块（if cond { return x }、fn f() -> Int { return 1 }、
+struct 声明、budget 一行），所以规则只治多语句挤压、不全
+展开，保住现有风格。规则：「块」只指语句块（fn 函数体、
+if/else/while/for 的体），struct 声明/字面量、record
+update、program/budget/caps 块不展开、行为保持 v1.5 现状。
+语句块顶层含 ≥2 条语句、或含一条带块的嵌套语句
+（if/while/for）时强制展开：{ 在行尾、每条语句各自起一行
+（缩进 +1 级）、} 独占一行回基缩进，} else { 同行，嵌套
+递归同规则。单语句块可保持内联；作者已写多行的单语句块
+保持多行——只展开挤压、永不合并作者断行。展开块内相邻
+语句永不共行；顶层多个声明（import/program/struct/fn）
+挤在一行时各另起一行。注释保留：独立注释独占一行、语句
+尾随注释留该语句行；分号 token 保留，a; b 展开两行。
+
+实现：token 层递归扫描（selfhost/fmt.mou 的 fm_scan_*，
+镜像 parser 上下文分类 brace 与语句边界：fn 契约
+effects/requires/ensures 之后才是函数体、struct 字面量靠
+大写名+{、record update 靠 { ..、泛型只在类型位、@limit
+在 effects 括号内跳过、f-string 原子 token），只记录
+强制断行位置，布局阶段与作者断行取或；token 等价仍由
+构造保证。附带修 fm_indents：{ 后跟尾随注释不再把块括号
+误判为续行括号（两层 { // 注释 嵌套时内层缩进少一级）。
+硬约束不变：token 序列逐字等价、幂等、AST 等价；语法
+无效仍以编译器诊断拒绝、语义错误不挡格式化；权限面
+不扩（写回仍 io.write_dir(".") containment）；bootstrap
+不动；CLI 诊断逐字节不变；语言面/语义零变化。LSP
+formatting 复用 fmt 核心自动获得新行为，现有 LSP 测试
+期望（单语句内联）不变、无需改。
+
+证据：tests/run_fmt.sh 新增 19 项结构用例（挤压的
+fn/if-else/while/for 展开、嵌套、单语句内联保留、多行
+单语句不合并、struct 字面量与 record update 不展开、
+caps/budget 不变、注释与分号、顶层声明分离、契约头、
+泛型与条件中 struct 字面量、require/ensure、空块与
+纯注释块、空行保留；每项精确输出 + 幂等），fmt 套件
+145 PASS（119 语料 + 7 CLI + 19 结构）。dogfood 全仓
+fmt -w：111 个可格式化文件改动 4 个、+207/-119 行
+（净 +88），其中结构展开 3 个 selfhost 文件 +203/-115
+（多为 kind = N plen = 2、helper = ... helper_args = N
+这类两赋值挤一行被拆开），tests/m20 的 4 行是 v1.5
+规则下既有续行缩进漂移、非本次结构改动；之后
+fmt --check 全仓干净（8 个语法无效 err 文件仍被诊断
+拒绝）。make test 全绿（634 PASS、0 FAIL），make
+selfhost A==B 292/0 逐字节一致。输项如实：单语句块
+仍可挤一行（惯例保留，非缺陷）；长单语句仍靠 80 列
+折行、无折点的超长行原样；{ 后尾随注释留在 { 行
+（不算独立注释独占行）；@limit 前空格（sys @limit=3）
+是 v1.5 既有间距、本次未动；语言无 else-if 语法
+（else 后直接跟块，else if 被 parser 拒绝），
+} else if 同行规则无适用输入。下一步评估：摩擦项
+（Result.or、str.rfind、read_chunk 非阻塞形）、git
+依赖（先场景证明），或 major 增量化。

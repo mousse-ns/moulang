@@ -16,13 +16,19 @@
 // being reformatted. Semantic errors do not block formatting.
 //
 // Layout rules (style sampled from this repository, see DESIGN.md
-// v1.5 section): 2-space indent per block level, continuation lines
-// one extra level, `} else {` on one line, canonical spacing around
-// operators/commas/colons, at most one blank line, no trailing
-// whitespace, final newline, lines wrapped at 80 columns (bytes)
-// after commas inside brackets or after a top-level binary
-// operator. Author line breaks are otherwise preserved: inline
-// blocks are not exploded and wrapped lines are not rejoined.
+// v1.5 and v1.9 sections): 2-space indent per block level,
+// continuation lines one extra level, `} else {` on one line,
+// canonical spacing around operators/commas/colons, at most one
+// blank line, no trailing whitespace, final newline, lines wrapped
+// at 80 columns (bytes) after commas inside brackets or after a
+// top-level binary operator. Structural expansion (v1.9): a
+// statement block (fn/if/else/while/for body) whose top level
+// holds >= 2 statements, or one block-bearing statement
+// (if/while/for), is exploded one statement per line with the
+// closing brace on its own line, and squeezed top-level
+// declarations are separated. Single-statement blocks may stay
+// inline (repository convention); author line breaks are otherwise
+// preserved and never rejoined.
 
 struct FT { text: Str, kind: Int, line: Int, blank: Int }
 // FT kinds: 0 ident 1 keyword 2 int 3 float 4 string/f-string
@@ -358,6 +364,10 @@ fn fm_indents(toks: List<FT>, roles: List<Int>,
       if tt == "{" || tt == "(" || tt == "[" {
         mut is_block = 0
         if k == idxs.len - 1 { is_block = 1 }
+        // a trailing comment does not demote a block bracket
+        if k == idxs.len - 2 && toks[idxs[idxs.len - 1]].kind == 5 {
+          is_block = 1
+        }
         stack_block = list.push(stack_block, is_block)
       } else {
         if tt == "}" || tt == ")" || tt == "]" {
@@ -466,6 +476,409 @@ fn fm_wrap(toks: List<FT>, roles: List<Int>, idxs: List<Int>,
   return pieces
 }
 
+// ---------- structural expansion (v1.9) ----------
+// A token-level walk mirroring the parser's contexts classifies
+// braces: only fn/if/else/while/for bodies are statement blocks;
+// struct declarations/literals, record updates and
+// program/budget/caps blocks are not. A statement block expands
+// when its top level holds >= 2 statements or one block-bearing
+// statement (if/while/for); the walk records forced line breaks
+// before the block's statement-start tokens and its closing
+// brace, plus before every top-level declaration after the first.
+// Layout ORs forced breaks with author breaks, so token
+// equivalence still holds by construction. Input has passed the
+// real parser, so the walk may assume well-formed syntax; loops
+// still guard progress so a desync can never hang the formatter.
+
+struct FSt { pos: Int, brks: List<Int> }
+struct FStmt { st: FSt, nested: Int }
+
+fn fm_code_idx(toks: List<FT>, i: Int) -> Int {
+  mut j = i
+  while j < toks.len && toks[j].kind == 5 { j = j + 1 }
+  return j
+}
+fn fm_peek(toks: List<FT>, st: FSt) -> Str {
+  let j = fm_code_idx(toks, st.pos)
+  if j >= toks.len { return "" }
+  return toks[j].text
+}
+fn fm_adv(toks: List<FT>, st: FSt) -> FSt {
+  return FSt { pos: fm_code_idx(toks, st.pos) + 1, brks: st.brks }
+}
+fn fm_eat(toks: List<FT>, st: FSt, text: Str) -> FSt {
+  if fm_peek(toks, st) == text { return fm_adv(toks, st) }
+  return st
+}
+
+// field list after '{' through '}': name ':' expr, comma separated
+fn fm_scan_fields(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = st
+  mut more = true
+  while more {
+    let p = fm_peek(toks, cur)
+    if p == "}" || p == "" {
+      more = false
+    } else {
+      cur = fm_adv(toks, cur)
+      cur = fm_eat(toks, cur, ":")
+      cur = fm_scan_expr(toks, cur)
+      if fm_peek(toks, cur) == "," {
+        cur = fm_adv(toks, cur)
+      } else {
+        more = false
+      }
+    }
+  }
+  return fm_eat(toks, cur, "}")
+}
+
+fn fm_scan_primary(toks: List<FT>, st: FSt) -> FSt {
+  let j = fm_code_idx(toks, st.pos)
+  if j >= toks.len { return st }
+  let t = toks[j]
+  if t.text == "(" {
+    let cur = fm_scan_expr(toks, fm_adv(toks, st))
+    return fm_eat(toks, cur, ")")
+  }
+  if t.text == "[" {
+    mut cur = fm_adv(toks, st)
+    if fm_peek(toks, cur) != "]" {
+      cur = fm_scan_expr(toks, cur)
+      while fm_peek(toks, cur) == "," {
+        cur = fm_adv(toks, cur)
+        if fm_peek(toks, cur) != "]" {
+          cur = fm_scan_expr(toks, cur)
+        }
+      }
+    }
+    return fm_eat(toks, cur, "]")
+  }
+  if t.text == "{" {
+    // record update { ..base, field: value }
+    mut cur = fm_adv(toks, st)
+    cur = fm_eat(toks, cur, "..")
+    cur = fm_scan_expr(toks, cur)
+    while fm_peek(toks, cur) == "," {
+      cur = fm_adv(toks, cur)
+      if fm_peek(toks, cur) != "}" {
+        cur = fm_adv(toks, cur)
+        cur = fm_eat(toks, cur, ":")
+        cur = fm_scan_expr(toks, cur)
+      }
+    }
+    return fm_eat(toks, cur, "}")
+  }
+  mut cur = fm_adv(toks, st)
+  if t.text.len > 0 && cm_is_upper(str.byte_at(t.text, 0)) &&
+    fm_peek(toks, cur) == "{" {
+    // struct literal Point { x: 1 }
+    cur = fm_scan_fields(toks, fm_adv(toks, cur))
+  }
+  return cur
+}
+
+fn fm_scan_postfix(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_scan_primary(toks, st)
+  mut more = true
+  while more {
+    let p = fm_peek(toks, cur)
+    if p == "." {
+      cur = fm_adv(toks, fm_adv(toks, cur))
+    } else {
+      if p == "(" {
+        cur = fm_adv(toks, cur)
+        if fm_peek(toks, cur) != ")" {
+          cur = fm_scan_expr(toks, cur)
+          while fm_peek(toks, cur) == "," {
+            cur = fm_adv(toks, cur)
+            cur = fm_scan_expr(toks, cur)
+          }
+        }
+        cur = fm_eat(toks, cur, ")")
+      } else {
+        if p == "[" {
+          cur = fm_scan_expr(toks, fm_adv(toks, cur))
+          cur = fm_eat(toks, cur, "]")
+        } else {
+          if p == "?" {
+            cur = fm_adv(toks, cur)
+          } else {
+            more = false
+          }
+        }
+      }
+    }
+  }
+  return cur
+}
+
+fn fm_scan_unary(toks: List<FT>, st: FSt) -> FSt {
+  let p = fm_peek(toks, st)
+  if p == "-" || p == "!" {
+    return fm_scan_unary(toks, fm_adv(toks, st))
+  }
+  return fm_scan_postfix(toks, st)
+}
+
+// precedence levels mirror the parser: 0 ||, 1 &&, 2 ==/!=,
+// 3 comparisons, 4 +/-, 5 */% over unary
+fn fm_is_binop(level: Int, text: Str) -> Bool {
+  if level == 0 { return text == "||" }
+  if level == 1 { return text == "&&" }
+  if level == 2 { return text == "==" || text == "!=" }
+  if level == 3 {
+    return text == "<" || text == ">" || text == "<=" ||
+      text == ">="
+  }
+  if level == 4 { return text == "+" || text == "-" }
+  return text == "*" || text == "/" || text == "%"
+}
+fn fm_scan_bin(toks: List<FT>, st: FSt, level: Int) -> FSt {
+  mut cur = st
+  if level >= 5 {
+    cur = fm_scan_unary(toks, st)
+  } else {
+    cur = fm_scan_bin(toks, st, level + 1)
+  }
+  while fm_is_binop(level, fm_peek(toks, cur)) {
+    cur = fm_adv(toks, cur)
+    if level >= 5 {
+      cur = fm_scan_unary(toks, cur)
+    } else {
+      cur = fm_scan_bin(toks, cur, level + 1)
+    }
+  }
+  return cur
+}
+fn fm_scan_expr(toks: List<FT>, st: FSt) -> FSt {
+  return fm_scan_bin(toks, st, 0)
+}
+
+fn fm_scan_type(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_adv(toks, st)
+  if fm_peek(toks, cur) == "<" {
+    cur = fm_scan_type(toks, fm_adv(toks, cur))
+    while fm_peek(toks, cur) == "," {
+      cur = fm_scan_type(toks, fm_adv(toks, cur))
+    }
+    cur = fm_eat(toks, cur, ">")
+  }
+  return cur
+}
+
+fn fm_scan_block(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_eat(toks, st, "{")
+  mut starts: List<Int> = []
+  mut nested = 0
+  mut more = true
+  while more {
+    let j = fm_code_idx(toks, cur.pos)
+    if j >= toks.len || toks[j].text == "}" {
+      more = false
+    } else {
+      starts = list.push(starts, j)
+      let r = fm_scan_stmt(toks, cur)
+      cur = r.st
+      if r.nested == 1 { nested = 1 }
+      if fm_code_idx(toks, cur.pos) <= j {
+        cur = fm_adv(toks, cur)
+      }
+    }
+  }
+  let close = fm_code_idx(toks, cur.pos)
+  cur = fm_eat(toks, cur, "}")
+  if starts.len >= 2 || nested == 1 {
+    mut brks = cur.brks
+    mut k = 0
+    while k < starts.len {
+      brks = list.push(brks, starts[k])
+      k = k + 1
+    }
+    if close < toks.len { brks = list.push(brks, close) }
+    cur = FSt { pos: cur.pos, brks: brks }
+  }
+  return cur
+}
+
+fn fm_scan_stmt(toks: List<FT>, st: FSt) -> FStmt {
+  let p = fm_peek(toks, st)
+  if p == "let" || p == "mut" {
+    mut cur = fm_adv(toks, fm_adv(toks, st))
+    if fm_peek(toks, cur) == ":" {
+      cur = fm_scan_type(toks, fm_adv(toks, cur))
+    }
+    cur = fm_eat(toks, cur, "=")
+    cur = fm_scan_expr(toks, cur)
+    cur = fm_eat(toks, cur, ";")
+    return FStmt { st: cur, nested: 0 }
+  }
+  if p == "return" {
+    mut cur = fm_adv(toks, st)
+    let q = fm_peek(toks, cur)
+    if q != "}" && q != ";" && q != "" {
+      cur = fm_scan_expr(toks, cur)
+    }
+    cur = fm_eat(toks, cur, ";")
+    return FStmt { st: cur, nested: 0 }
+  }
+  if p == "require" || p == "ensure" {
+    mut cur = fm_scan_expr(toks, fm_adv(toks, st))
+    cur = fm_eat(toks, cur, ";")
+    return FStmt { st: cur, nested: 0 }
+  }
+  if p == "if" {
+    mut cur = fm_scan_expr(toks, fm_adv(toks, st))
+    cur = fm_scan_block(toks, cur)
+    if fm_peek(toks, cur) == "else" {
+      cur = fm_scan_block(toks, fm_adv(toks, cur))
+    }
+    return FStmt { st: cur, nested: 1 }
+  }
+  if p == "while" {
+    mut cur = fm_scan_expr(toks, fm_adv(toks, st))
+    cur = fm_scan_block(toks, cur)
+    return FStmt { st: cur, nested: 1 }
+  }
+  if p == "for" {
+    mut cur = fm_adv(toks, fm_adv(toks, st))
+    cur = fm_eat(toks, cur, "in")
+    cur = fm_scan_expr(toks, cur)
+    cur = fm_scan_block(toks, cur)
+    return FStmt { st: cur, nested: 1 }
+  }
+  if p == "break" || p == "continue" {
+    let cur = fm_eat(toks, fm_adv(toks, st), ";")
+    return FStmt { st: cur, nested: 0 }
+  }
+  mut cur = fm_scan_expr(toks, st)
+  if fm_peek(toks, cur) == "=" {
+    cur = fm_scan_expr(toks, fm_adv(toks, cur))
+  }
+  cur = fm_eat(toks, cur, ";")
+  return FStmt { st: cur, nested: 0 }
+}
+
+fn fm_scan_fn(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_adv(toks, fm_adv(toks, st))
+  cur = fm_eat(toks, cur, "(")
+  mut more = true
+  while more {
+    let p = fm_peek(toks, cur)
+    if p == ")" || p == "" {
+      more = false
+    } else {
+      cur = fm_adv(toks, cur)
+      cur = fm_eat(toks, cur, ":")
+      cur = fm_scan_type(toks, cur)
+      if fm_peek(toks, cur) == "," {
+        cur = fm_adv(toks, cur)
+      } else {
+        more = false
+      }
+    }
+  }
+  cur = fm_eat(toks, cur, ")")
+  if fm_peek(toks, cur) == "->" {
+    cur = fm_scan_type(toks, fm_adv(toks, cur))
+  }
+  if fm_peek(toks, cur) == "effects" {
+    cur = fm_eat(toks, fm_adv(toks, cur), "[")
+    while fm_peek(toks, cur) != "]" && fm_peek(toks, cur) != "" {
+      cur = fm_adv(toks, cur)
+    }
+    cur = fm_eat(toks, cur, "]")
+  }
+  mut contracts = true
+  while contracts {
+    let p = fm_peek(toks, cur)
+    if p == "requires" || p == "ensures" {
+      cur = fm_scan_expr(toks, fm_adv(toks, cur))
+    } else {
+      contracts = false
+    }
+  }
+  return fm_scan_block(toks, cur)
+}
+
+fn fm_scan_struct(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_adv(toks, fm_adv(toks, st))
+  cur = fm_eat(toks, cur, "{")
+  mut more = true
+  while more {
+    let p = fm_peek(toks, cur)
+    if p == "}" || p == "" {
+      more = false
+    } else {
+      cur = fm_adv(toks, cur)
+      cur = fm_eat(toks, cur, ":")
+      cur = fm_scan_type(toks, cur)
+      if fm_peek(toks, cur) == "," {
+        cur = fm_adv(toks, cur)
+      } else {
+        more = false
+      }
+    }
+  }
+  return fm_eat(toks, cur, "}")
+}
+
+fn fm_scan_program(toks: List<FT>, st: FSt) -> FSt {
+  mut cur = fm_adv(toks, fm_adv(toks, st))
+  cur = fm_eat(toks, cur, "{")
+  mut more = true
+  while more {
+    let p = fm_peek(toks, cur)
+    if p == "}" || p == "" {
+      more = false
+    } else {
+      cur = fm_adv(toks, cur)
+      cur = fm_scan_fields(toks, fm_eat(toks, cur, "{"))
+    }
+  }
+  return fm_eat(toks, cur, "}")
+}
+
+fn fm_forced_breaks(toks: List<FT>) -> List<Int> {
+  mut cur = FSt { pos: 0, brks: [] }
+  mut first = true
+  mut more = true
+  while more {
+    let j = fm_code_idx(toks, cur.pos)
+    if j >= toks.len {
+      more = false
+    } else {
+      if !first {
+        cur = FSt { pos: cur.pos, brks: list.push(cur.brks, j) }
+      }
+      first = false
+      let p = toks[j].text
+      if p == "import" {
+        cur = fm_adv(toks, fm_adv(toks, cur))
+        cur = fm_eat(toks, cur, ";")
+      } else {
+        if p == "program" {
+          cur = fm_scan_program(toks, cur)
+        } else {
+          if p == "fn" {
+            cur = fm_scan_fn(toks, cur)
+          } else {
+            if p == "struct" {
+              cur = fm_scan_struct(toks, cur)
+            } else {
+              cur = fm_adv(toks, cur)
+            }
+          }
+        }
+      }
+      if fm_code_idx(toks, cur.pos) <= j {
+        cur = fm_adv(toks, cur)
+      }
+    }
+  }
+  return list.sort(cur.brks)
+}
+
 struct FMR { text: Str, diags: List<Diag> }
 fn fm_format(caps: Caps, src: Str, file: Str) -> Str
   effects [io.write, sys]
@@ -494,13 +907,17 @@ fn fm_format_cap(caps: Caps, src: Str, file: Str, cap: Int) -> FMR
   let toks = fm_tokenize(caps, src, file)
   if toks.len == 0 { return FMR { text: "", diags: [] } }
   let roles = fm_roles(toks)
-  // group into lines, preserving author breaks except } else {
+  let forced = fm_forced_breaks(toks)
+  mut fp = 0
+  // group into lines, preserving author breaks except } else {,
+  // and adding forced structural breaks (v1.9)
   mut lines: List<List<Int>> = []
   mut blanks: List<Int> = []
   mut cur: List<Int> = [0]
   mut cur_blank = 0
   mut i = 1
   while i < toks.len {
+    while fp < forced.len && forced[fp] < i { fp = fp + 1 }
     let prev = toks[i - 1]
     let t = toks[i]
     mut brk = false
@@ -526,6 +943,10 @@ fn fm_format_cap(caps: Caps, src: Str, file: Str, cap: Int) -> FMR
           }
         }
       }
+    }
+    if fp < forced.len && forced[fp] == i && !brk {
+      brk = true
+      blank = 0
     }
     if brk {
       lines = list.push(lines, cur)

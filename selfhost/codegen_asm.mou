@@ -13,7 +13,7 @@ struct AM {
   struct_foffs: List<List<Int>>,
   struct_fmaps: List<Map<Str, Int>>,
   oct_digits: List<Str>
-}
+  }
 struct AC {
   meta: AM,
   sites: List<Site>,
@@ -432,7 +432,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     let base = ctx.nodes[callee].kids[0]
     let m = ctx.nodes[callee].text
     if ctx.nodes[base].kind == 21 && ctx.uid_of[base] == 0 &&
-       sm_is_module(ctx.nodes[base].text) {
+      sm_is_module(ctx.nodes[base].text) {
       let mod = ctx.nodes[base].text
       mut aa = a
       if !ag_is_infallible_mod_call(mod, m) {
@@ -497,12 +497,15 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     mut helper_args = 0
     if bkind == 11 && bname == "Net" {
       if m == "request" {
-        helper = "mou_asm_cap_net_request" helper_args = 4
+        helper = "mou_asm_cap_net_request"
+        helper_args = 4
       } else {
         if m == "open_session" {
-          helper = "mou_asm_cap_net_open_session" helper_args = 5
+          helper = "mou_asm_cap_net_open_session"
+          helper_args = 5
         } else {
-          helper = "mou_asm_cap_net_get" helper_args = 1
+          helper = "mou_asm_cap_net_get"
+          helper_args = 1
         }
       }
     }
@@ -515,26 +518,33 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       }
     }
     if bkind == 11 && bname == "Pager" {
-      helper = "mou_asm_cap_pager_" + m helper_args = 0
+      helper = "mou_asm_cap_pager_" + m
+      helper_args = 0
     }
     if bkind == 11 && bname == "Clock" && m == "sleep_ms" {
-      helper = "mou_asm_cap_clock_sleep_ms" helper_args = 1
+      helper = "mou_asm_cap_clock_sleep_ms"
+      helper_args = 1
     }
     if bkind == 11 && bname == "IoWrite" {
       if m == "append" {
-        helper = "mou_asm_cap_io_append" helper_args = 1
+        helper = "mou_asm_cap_io_append"
+        helper_args = 1
       } else {
         if m == "remove" {
-          helper = "mou_asm_cap_io_remove" helper_args = 0
+          helper = "mou_asm_cap_io_remove"
+          helper_args = 0
         } else {
           if m == "open_writer" || m == "open_appender" ||
-             m == "open_atomic" || m == "lock" || m == "try_lock" {
-            helper = "mou_asm_cap_io_" + m helper_args = 0
+            m == "open_atomic" || m == "lock" || m == "try_lock" {
+            helper = "mou_asm_cap_io_" + m
+            helper_args = 0
           } else {
             if m == "write_atomic" {
-              helper = "mou_asm_cap_io_write_atomic" helper_args = 1
+              helper = "mou_asm_cap_io_write_atomic"
+              helper_args = 1
             } else {
-              helper = "mou_asm_cap_io_write" helper_args = 1
+              helper = "mou_asm_cap_io_write"
+              helper_args = 1
             }
           }
         }
@@ -542,9 +552,11 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     }
     if bkind == 11 && bname == "IoRead" {
       if m == "open_reader" {
-        helper = "mou_asm_cap_io_open_reader" helper_args = 0
+        helper = "mou_asm_cap_io_open_reader"
+        helper_args = 0
       } else {
-        helper = "mou_asm_cap_io_read" helper_args = 0
+        helper = "mou_asm_cap_io_read"
+        helper_args = 0
       }
     }
     if bkind == 11 && bname == "Reader" {
@@ -553,27 +565,34 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     }
     if bkind == 11 && (bname == "Writer" || bname == "AtomicWriter") {
       if m == "write" || m == "write_lines" {
-        helper = "mou_asm_cap_writer_" + m helper_args = 1
+        helper = "mou_asm_cap_writer_" + m
+        helper_args = 1
       } else {
         if m == "close" {
-          helper = "mou_asm_cap_writer_close" helper_args = 0
+          helper = "mou_asm_cap_writer_close"
+          helper_args = 0
         } else {
-          helper = "mou_asm_cap_atomic_" + m helper_args = 0
+          helper = "mou_asm_cap_atomic_" + m
+          helper_args = 0
         }
       }
     }
     if bkind == 11 && bname == "Lock" {
-      helper = "mou_asm_cap_lock_release" helper_args = 0
+      helper = "mou_asm_cap_lock_release"
+      helper_args = 0
     }
     if bkind == 11 && bname == "Proc" {
       if m == "run_with" {
-        helper = "mou_asm_cap_proc_run_with" helper_args = 4
+        helper = "mou_asm_cap_proc_run_with"
+        helper_args = 4
       } else {
-        helper = "mou_asm_cap_proc_run" helper_args = 1
+        helper = "mou_asm_cap_proc_run"
+        helper_args = 1
       }
     }
     if bkind == 11 && bname == "Args" {
-      helper = "mou_asm_cap_args_list" helper_args = 0
+      helper = "mou_asm_cap_args_list"
+      helper_args = 0
     }
     if bkind == 11 && bname == "IoReadDir" {
       if m == "read" { helper = "mou_asm_cap_io_read_dir" }
@@ -599,10 +618,12 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     }
     if bkind == 11 && bname == "IoWriteDir" {
       if m == "mkdir" {
-        helper = "mou_asm_cap_io_write_dir_mkdir" helper_args = 1
+        helper = "mou_asm_cap_io_write_dir_mkdir"
+        helper_args = 1
       } else {
         if m == "remove" {
-          helper = "mou_asm_cap_io_write_dir_remove" helper_args = 1
+          helper = "mou_asm_cap_io_write_dir_remove"
+          helper_args = 1
         } else {
           if m == "append" {
             helper = "mou_asm_cap_io_write_dir_append"
@@ -613,8 +634,8 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
               helper_args = 2
             } else {
               if m == "open_writer" || m == "open_appender" ||
-                 m == "open_atomic" || m == "lock" ||
-                 m == "try_lock" {
+                m == "open_atomic" || m == "lock" ||
+                m == "try_lock" {
                 helper = "mou_asm_cap_io_write_dir_" + m
                 helper_args = 1
               } else {
@@ -622,7 +643,8 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
                   helper = "mou_asm_cap_io_write_dir_write_atomic"
                   helper_args = 2
                 } else {
-                  helper = "mou_asm_cap_io_write_dir" helper_args = 2
+                  helper = "mou_asm_cap_io_write_dir"
+                  helper_args = 2
                 }
               }
             }
@@ -635,13 +657,15 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       if m == "exit" || m == "env" { helper_args = 1 }
     }
     if bkind == 8 {
-      helper = "mou_asm_map_get" helper_args = 1
+      helper = "mou_asm_map_get"
+      helper_args = 1
     }
     if bkind == 11 && m == "narrow" &&
-       (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
-        bname == "IoReadDir" || bname == "IoWriteDir" ||
-        bname == "Proc") {
-      helper = "mou_asm_cap_narrow" helper_args = 1
+      (bname == "Net" || bname == "IoRead" || bname == "IoWrite" ||
+      bname == "IoReadDir" || bname == "IoWriteDir" ||
+      bname == "Proc") {
+      helper = "mou_asm_cap_narrow"
+      helper_args = 1
     }
     if helper.len > 0 {
       mut cur = aa
@@ -738,7 +762,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       mut cur = ag_gen_expr(ctx, tr.a, base, ag_temp_off(tr.a, tr.id))
       if is_rand == 1 {
         cur = ag_gen_expr(ctx, cur, n.kids[1],
-                          ag_temp_off(cur, tr.id + 1))
+          ag_temp_off(cur, tr.id + 1))
       }
       mut ch = cur.chunks
       ch = list.push(ch, "    movq ")
@@ -769,7 +793,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     mut i = 0
     while i < nargs {
       cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-                        ag_temp_off(cur, tr.id + 1 + i))
+        ag_temp_off(cur, tr.id + 1 + i))
       i = i + 1
     }
     cur = ag_zero_slot(cur, dest)
@@ -866,7 +890,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     mut i = 0
     while i < nargs {
       cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-                        ag_temp_off(cur, tr.id + i))
+        ag_temp_off(cur, tr.id + i))
       i = i + 1
     }
     cur = ag_zero_slot(cur, dest)
@@ -877,7 +901,7 @@ fn ag_gen_call(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   mut i = 0
   while i < nargs {
     cur = ag_gen_expr(ctx, cur, n.kids[1 + i],
-                      ag_temp_off(cur, tr.id + 1 + i))
+      ag_temp_off(cur, tr.id + 1 + i))
     i = i + 1
   }
   cur = ag_zero_slot(cur, dest)
@@ -890,7 +914,8 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
   let bt = ctx.ty_of[base]
   let bkind = ctx.types[bt].kind
   let bname = ctx.types[bt].name
-  if n.text == "str" && ctx.nodes[base].kind == 21 && ctx.nodes[base].text != "unit" {
+  if n.text == "str" && ctx.nodes[base].kind == 21 && ctx.nodes[base].text !=
+    "unit" {
     let info = ag_slot_info(a, ctx.uid_of[base])
     let sk = info % 16
     if sk != 0 {
@@ -909,7 +934,8 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           ch = list.push(ch, "(%rbp), %rdi\n    call mou_int_str\n")
         }
       }
-      ch = list.push(ch, "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+      ch = list.push(ch,
+        "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
       ch = list.push(ch, ag_disp(dest, 0).str)
       ch = list.push(ch, "(%rbp)\n    movq %r10, ")
       ch = list.push(ch, ag_disp(dest, 8).str)
@@ -995,7 +1021,8 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
         ch = list.push(ch, "(%rbp), %rdi\n    call mou_int_str\n")
       }
     }
-    ch = list.push(ch, "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+    ch = list.push(ch,
+      "    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
     ch = list.push(ch, ag_disp(dest, 0).str)
     ch = list.push(ch, "(%rbp)\n    movq %r10, ")
     ch = list.push(ch, ag_disp(dest, 8).str)
@@ -1017,7 +1044,8 @@ fn ag_gen_member(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
       if n.text == "headers" {
         ch = list.push(ch, "    movq ")
         ch = list.push(ch, ag_disp(boff, 32).str)
-        ch = list.push(ch, "(%rbp), %rdi\n    call mou_str_from_cstr\n    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
+        ch = list.push(ch,
+          "(%rbp), %rdi\n    call mou_str_from_cstr\n    movq %rax, %r10\n    movq %rdx, %r11\n    movq $4, ")
         ch = list.push(ch, ag_disp(dest, 0).str)
         ch = list.push(ch, "(%rbp)\n    movq %r10, ")
         ch = list.push(ch, ag_disp(dest, 8).str)
@@ -1140,7 +1168,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     let ldone_s = ldone.str
     let tr = ag_temp_claim(lr2.a, 1)
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-                          ag_temp_off(tr.a, tr.id))
+      ag_temp_off(tr.a, tr.id))
     let toff = ag_temp_off(cur, tr.id)
     let tdisp_s = ag_disp(toff, 8).str
     mut ch = cur.chunks
@@ -1313,7 +1341,7 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
           ch = list.push(ch, (0 - roff).str)
           ch = list.push(ch, "(%rbp), %rsi\n")
           if lkind == 11 &&
-             option.or(cur.fc.meta.struct_map.get(ctx.types[lt].name), -1) >= 0 {
+            option.or(cur.fc.meta.struct_map.get(ctx.types[lt].name), -1) >= 0 {
             ch = list.push(ch, "    call mou_asm_struct_eq\n")
           } else {
             ch = list.push(ch, "    call mou_asm_val_eq_i\n")
@@ -1352,7 +1380,8 @@ fn ag_gen_binary(ctx: Ctx, a: AS, node: Int, dest: Int) -> AS {
     ch = list.push(ch, ag_disp(roff, 8).str)
     ch = list.push(ch, "(%rbp), %rdx\n    movq ")
     ch = list.push(ch, ag_disp(roff, 16).str)
-    ch = list.push(ch, "(%rbp), %rcx\n    call mou_str_cmp\n    cmpl $0, %eax\n    ")
+    ch = list.push(ch,
+      "(%rbp), %rcx\n    call mou_str_cmp\n    cmpl $0, %eax\n    ")
     mut cc = "setge"
     if op == "<" { cc = "setl" }
     if op == "<=" { cc = "setle" }
@@ -1527,19 +1556,19 @@ fn ag_is_pure_int_tree(ctx: Ctx, a: AS, node: Int) -> Bool {
     return info % 16 == 1
   }
   if n.kind == 23 && n.text == "-" &&
-     ctx.types[ctx.ty_of[n.kids[0]]].kind == 1 {
+    ctx.types[ctx.ty_of[n.kids[0]]].kind == 1 {
     return ag_is_pure_int_tree(ctx, a, n.kids[0])
   }
   if n.kind == 22 && ctx.types[ctx.ty_of[n.kids[0]]].kind == 1 {
     let op = n.text
     if op == "+" || op == "-" || op == "*" {
       return ag_is_pure_int_tree(ctx, a, n.kids[0]) &&
-             ag_is_pure_int_tree(ctx, a, n.kids[1])
+        ag_is_pure_int_tree(ctx, a, n.kids[1])
     }
     if op == "/" || op == "%" {
       return ctx.nodes[n.kids[1]].kind == 17 &&
-             ag_is_nonzero_nonneg1_imm32(ctx.nodes[n.kids[1]].text) != "" &&
-             ag_is_pure_int_tree(ctx, a, n.kids[0])
+        ag_is_nonzero_nonneg1_imm32(ctx.nodes[n.kids[1]].text) != "" &&
+        ag_is_pure_int_tree(ctx, a, n.kids[0])
     }
   }
   return false
@@ -2150,7 +2179,7 @@ fn ag_gen_cond_jump(ctx: Ctx, a: AS, cond: Int, label_s: Str) -> AS {
   if cn.kind == 22 {
     let op = cn.text
     if op == "==" || op == "!=" || op == "<" || op == "<=" ||
-       op == ">" || op == ">=" {
+      op == ">" || op == ">=" {
       let lk = ctx.types[ctx.ty_of[cn.kids[0]]].kind
       if lk == 1 || lk == 3 {
         let lop = ag_int_op_str(ctx, a, cn.kids[0])
@@ -2220,8 +2249,8 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
   if n.kind == 9 {
     mut idx = 0
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 21 &&
-       ctx.nodes[n.kids[idx]].has_text == 1 &&
-       ctx.nodes[n.kids[idx]].text == "mut" {
+      ctx.nodes[n.kids[idx]].has_text == 1 &&
+      ctx.nodes[n.kids[idx]].text == "mut" {
       idx = idx + 1
     }
     if idx < n.kids.len && ctx.nodes[n.kids[idx]].kind == 8 {
@@ -2298,7 +2327,8 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
       ch = list.push(ch, n.col.str)
       ch = list.push(ch, ", %r9d\n    pushq $0\n    leaq .Lstr")
       ch = list.push(ch, r3.id.str)
-      ch = list.push(ch, "(%rip), %rax\n    pushq %rax\n    call mou_deferred_push\n    addq $16, %rsp\n")
+      ch = list.push(ch,
+        "(%rip), %rax\n    pushq %rax\n    call mou_deferred_push\n    addq $16, %rsp\n")
       return ag_with_chunks(cur, ch)
     }
     mut kind = "ensure"
@@ -2393,7 +2423,7 @@ fn ag_gen_stmt(ctx: Ctx, a: AS, node: Int) -> AS {
     }
     let tr = ag_temp_claim(a, 1)
     mut cur = ag_gen_expr(ctx, tr.a, n.kids[0],
-                          ag_temp_off(tr.a, tr.id))
+      ag_temp_off(tr.a, tr.id))
     return ag_temp_release(cur, 1)
   }
   if n.kind == 31 {
@@ -2493,7 +2523,7 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     let k = ctx.nodes[fnnode.kids[j]]
     if k.kind == 12 && ctx.aux_of[fnnode.kids[j]] != 0 {
       sm = map.put_in_place(sm, ctx.aux_of[fnnode.kids[j]].str,
-                            result_off * 16)
+        result_off * 16)
     }
     j = j + 1
   }
@@ -2501,14 +2531,14 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   cursor = ag_align16(cursor)
   let saved = a.chunks
   let fc = AC { meta: a.fc.meta, sites: a.fc.sites, gen_fn: fnidx,
-                result_off: result_off, epi_label: epi_label,
-                temp_cursor: cursor }
+    result_off: result_off, epi_label: epi_label,
+    temp_cursor: cursor }
   // body into a fresh chunk list first (frame size needs temp_max)
   mut cur = AS { chunks: [], label: next_label, strs: a.strs,
-                 str_map: a.str_map, floats: a.floats,
-                 float_map: a.float_map, ds_entries: a.ds_entries,
-                 ds_map: a.ds_map, slot_map: sm, temp_top: 0,
-                 temp_max: 0, loops: a.loops, fc: fc }
+    str_map: a.str_map, floats: a.floats,
+    float_map: a.float_map, ds_entries: a.ds_entries,
+    ds_map: a.ds_map, slot_map: sm, temp_top: 0,
+    temp_max: 0, loops: a.loops, fc: fc }
   mut ch = cur.chunks
   if need_depth || nlimits > 0 {
     cur = ag_diag_site(ctx, cur, f.node)
@@ -2644,7 +2674,8 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
     if sk != 0 {
       ch = list.push(ch, "    movq ")
       ch = list.push(ch, ap_s)
-      ch = list.push(ch, "(%rbp), %rax\n    movq 8(%rax), %rax\n    movq %rax, ")
+      ch = list.push(ch,
+        "(%rbp), %rax\n    movq 8(%rax), %rax\n    movq %rax, ")
       ch = list.push(ch, (0 - param_off[j]).str)
       ch = list.push(ch, "(%rbp)\n")
     } else {
@@ -2659,7 +2690,8 @@ fn ag_gen_fn(ctx: Ctx, a: AS, fnidx: Int) -> AS {
   if need_zero_result {
     ch = list.push(ch, "    leaq ")
     ch = list.push(ch, (0 - cur.fc.result_off).str)
-    ch = list.push(ch, "(%rbp), %rdi\n    xorl %eax, %eax\n    movl $5, %ecx\n    rep stosq\n")
+    ch = list.push(ch,
+      "(%rbp), %rdi\n    xorl %eax, %eax\n    movl $5, %ecx\n    rep stosq\n")
   }
   j = 0
   while j < body_chunks.len {
@@ -2697,13 +2729,13 @@ fn ag_gen_deferred(ctx: Ctx, a: AS, site_idx: Int) -> AS {
   cursor = ag_align16(cursor)
   let saved = a.chunks
   let fc = AC { meta: a.fc.meta, sites: a.fc.sites, gen_fn: site.fnidx,
-                result_off: result_off, epi_label: -1,
-                temp_cursor: cursor }
+    result_off: result_off, epi_label: -1,
+    temp_cursor: cursor }
   mut cur = AS { chunks: [], label: a.label, strs: a.strs,
-                 str_map: a.str_map, floats: a.floats,
-                 float_map: a.float_map, ds_entries: a.ds_entries,
-                 ds_map: a.ds_map, slot_map: sm, temp_top: 0,
-                 temp_max: 0, loops: a.loops, fc: fc }
+    str_map: a.str_map, floats: a.floats,
+    float_map: a.float_map, ds_entries: a.ds_entries,
+    ds_map: a.ds_map, slot_map: sm, temp_top: 0,
+    temp_max: 0, loops: a.loops, fc: fc }
   let tr = ag_temp_claim(cur, 1)
   let toff = ag_temp_off(tr.a, tr.id)
   cur = ag_gen_expr(ctx, tr.a, n.kids[0], toff)
@@ -2908,7 +2940,7 @@ fn ag_emit_asciz(ch_in: List<Str>, s: Str, oct: List<Str>) -> List<Str> {
 }
 
 fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
-              cur_file: Str) -> Str
+  cur_file: Str) -> Str
   effects [io.write, sys]
   requires true
 {
@@ -2916,14 +2948,17 @@ fn ag_codegen(caps: Caps, ctx: Ctx, srcpath: Str,
   let sites = df_collect(caps, ctx, cur_file)
   let meta = ag_meta_build(ctx, sites)
   let fc = AC { meta: meta, sites: sites, gen_fn: -1,
-                result_off: 0, epi_label: 0, temp_cursor: 0 }
+    result_off: 0, epi_label: 0, temp_cursor: 0 }
   // mou_copy40 clobbers: %rax, %xmm0, %xmm1; preserves %r10, %r11 (local to this unit).
-  mut cur = AS { chunks: ["# generated by mouc (x86-64 asm backend); do not edit\n", "    .text\n", "    .section .text.mou_copy40,\"ax\",@progbits\n    .type mou_copy40, @function\nmou_copy40:\n    movups (%rsi), %xmm0\n    movups 16(%rsi), %xmm1\n    movq 32(%rsi), %rax\n    movups %xmm0, (%rdi)\n    movups %xmm1, 16(%rdi)\n    movq %rax, 32(%rdi)\n    ret\n    .size mou_copy40, .-mou_copy40\n\n"],
-                 label: 0, strs: [], str_map: map.empty(),
-                 floats: [], float_map: map.empty(),
-                 ds_entries: [], ds_map: map.empty(),
-                 slot_map: map.empty(), temp_top: 0, temp_max: 0,
-                 loops: [], fc: fc }
+  mut cur =
+    AS { chunks: ["# generated by mouc (x86-64 asm backend); do not edit\n",
+    "    .text\n",
+    "    .section .text.mou_copy40,\"ax\",@progbits\n    .type mou_copy40, @function\nmou_copy40:\n    movups (%rsi), %xmm0\n    movups 16(%rsi), %xmm1\n    movq 32(%rsi), %rax\n    movups %xmm0, (%rdi)\n    movups %xmm1, 16(%rdi)\n    movq %rax, 32(%rdi)\n    ret\n    .size mou_copy40, .-mou_copy40\n\n"],
+    label: 0, strs: [], str_map: map.empty(),
+    floats: [], float_map: map.empty(),
+    ds_entries: [], ds_map: map.empty(),
+    slot_map: map.empty(), temp_top: 0, temp_max: 0,
+    loops: [], fc: fc }
   mut i = 0
   while i < ctx.fns.len {
     cur = ag_gen_fn(ctx, cur, i)

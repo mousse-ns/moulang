@@ -188,7 +188,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
     let t4 = churn(2000)
     if t4 < 0 { f = check(f, false, "churn4") }
     if option.or(big.get("garbage-3999"), "") !=
-        "garbage-value-3999-padding-padding" {
+      "garbage-value-3999-padding-padding" {
       f = check(f, false, "garbage-map")
     }
     round = round + 1
@@ -200,7 +200,7 @@ fn main(caps: Caps) -> Result<Unit, Err>
   j = 0
   while j < 200 {
     if option.or(vals.get(f"slot-{j}"), "") !=
-        f"young-value-{j}-padding-padding-padding" {
+      f"young-value-{j}-padding-padding-padding" {
       f = check(f, false, f"slot-{j}")
     }
     j = j + 1
@@ -208,11 +208,11 @@ fn main(caps: Caps) -> Result<Unit, Err>
   j = 0
   while j < 100 {
     if option.or(vals.get(f"fresh-{j}"), "") !=
-        f"young-fresh-{j}-padding-padding-padding" {
+      f"young-fresh-{j}-padding-padding-padding" {
       f = check(f, false, f"fresh-{j}")
     }
     if str.intern(f"interned-{j}-padding-padding-padding") !=
-        f"interned-{j}-padding-padding-padding" {
+      f"interned-{j}-padding-padding-padding" {
       f = check(f, false, f"intern-{j}")
     }
     j = j + 1

@@ -22,7 +22,11 @@
 输出到 stdout；--check 列出会变的文件并以 1 退出；-w 原地写回，
 只许工作目录树内，越界报 E_IO_001）。token 流重排：注释与
 f-string 逐字保留、只改空白；2 空格缩进、续行多一级、
-`} else {`、超 80 列折行；作者断行其余保留（单行块不展开）。
+`} else {`、超 80 列折行；结构重排（v1.9）：顶层含 ≥2 条语句
+或含嵌套 if/while/for 语句的语句块（fn/if/else/while/for 的体）
+强制展开、一语句一行，单语句块可内联，struct 声明/字面量、
+record update、program/budget/caps 块不展开；作者断行其余保留
+（只展开挤压、永不合并）。
 语法无效文件以编译器诊断拒绝，语义错误不挡格式化。
 语言服务器：`./mouc lsp`（stdio，JSON-RPC，Content-Length 分帧；
 无参数，多余参数 usage 退出 2）。极简 LSP：initialize

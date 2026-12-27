@@ -625,47 +625,54 @@ fn lx_lex(caps: Caps, src: Str, file: Str, cap: Int) -> LXR
                 mut plen = 1
                 if c == 45 {
                   if i + 1 < n && str.byte_at(src, i + 1) == 62 {
-                    kind = 35 plen = 2
+                    kind = 35
+                    plen = 2
                   } else {
                     kind = 45
                   }
                 } else {
                   if c == 61 {
                     if i + 1 < n && str.byte_at(src, i + 1) == 61 {
-                      kind = 38 plen = 2
+                      kind = 38
+                      plen = 2
                     } else {
                       kind = 37
                     }
                   } else {
                     if c == 33 {
                       if i + 1 < n && str.byte_at(src, i + 1) == 61 {
-                        kind = 39 plen = 2
+                        kind = 39
+                        plen = 2
                       } else {
                         kind = 49
                       }
                     } else {
                       if c == 60 {
                         if i + 1 < n && str.byte_at(src, i + 1) == 61 {
-                          kind = 41 plen = 2
+                          kind = 41
+                          plen = 2
                         } else {
                           kind = 40
                         }
                       } else {
                         if c == 62 {
                           if i + 1 < n && str.byte_at(src, i + 1) == 61 {
-                            kind = 43 plen = 2
+                            kind = 43
+                            plen = 2
                           } else {
                             kind = 42
                           }
                         } else {
                           if c == 38 {
                             if i + 1 < n && str.byte_at(src, i + 1) == 38 {
-                              kind = 50 plen = 2
+                              kind = 50
+                              plen = 2
                             }
                           } else {
                             if c == 124 {
                               if i + 1 < n && str.byte_at(src, i + 1) == 124 {
-                                kind = 51 plen = 2
+                                kind = 51
+                                plen = 2
                               }
                             } else {
                               if c == 123 { kind = 24 } else {
@@ -690,7 +697,21 @@ fn lx_lex(caps: Caps, src: Str, file: Str, cap: Int) -> LXR
                                                             47 { kind = 47 } else {
                                                             if c ==
                                                               37 { kind = 48 }
-                                                          } } } } } } } } } } } } } } }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
                             }
                           }
                         }
