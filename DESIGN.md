@@ -1258,3 +1258,73 @@ selfhost A==B 292/0 逐字节一致。输项如实：单语句块
 } else if 同行规则无适用输入。下一步评估：摩擦项
 （Result.or、str.rfind、read_chunk 非阻塞形）、git
 依赖（先场景证明），或 major 增量化。
+
+## v1.10.0（2026-12-28 每日进化）：LSP hover + go-to-definition
+
+决议：执行 v1.6 节留的输项（无 hover/completion/definition）
+中的 hover 与 definition，completion 继续留作输项。场景：
+编辑器/agent 在 .mou 文件里把光标放在标识符上，hover 显示
+声明签名、definition 跳到声明处。验收标准先行钉死：fn 签名
+含 effects/requires/ensures 头、struct/program 声明、局部
+let/mut/参数的类型标注、for 变量；definition 覆盖同文件
+顶层 fn/struct/program、局部变量/参数、import（含传递
+import）文件中的顶层声明并返回该文件 URI+位置；initialize
+capabilities 声明 hoverProvider 与 definitionProvider；
+光标不在标识符上/符号未知/文档未打开时 hover 与 definition
+都返回 null（钉死为 null 而非空数组），不崩不杀 server；
+位置换算与诊断一致（UTF-16 character ↔ 字节列，中文行
+覆盖）；不扩权限面（import 只走既有 io.read_dir("/") 读
+路径）、语言面/语义/诊断/CLI 逐字节不变、bootstrap 不动。
+
+实现：selfhost/lsp.mou 新增 ls_resolve，AST + token 扫描
+混合（AST 有声明结构与位置、token 定光标词与分类）。主文档
+以 cap=1 lex+parse（同 documentSymbol）；光标 token 须为
+标识符或上下文关键字且文本与源码字节一致（拒 f-string
+合成 token 的同位假象），字符串/注释里无标识符 token，
+天然不误报。token 按 AST 节点位置分类：声明处（fn/struct/
+program/param/let/mut/for 名字，名字位置由关键字后源码
+间隙扫描定，合成的 _for_xs_N/_for_i_N 因名字与源码不符
+自动排除）、类型名/struct 字面量名（按 struct 解析）、
+标识符使用；字段名/方法名（'.' 后，record update 的
+..base 除外）、effect 名、budget/caps 段名、require/ensure
+语句关键字、无对应节点的标识符（如 @limit 的 limit）一律
+null。标识符使用先走作用域行走：fn 参数（含契约头可见、
+参数表内不可见）→ 块内 let/mut/for 按序入环境、内层优先，
+遮蔽与语言一致；let 在自身语句之后才可见、初始化器里看
+外层同名，for 变量从循环体首语句起可见、iterable 里看
+外层同名。节点无结束位置，行走用「下一兄弟/下一顶层
+声明/EOF」作区域界，间隙里不可能有标识符 token。顶层
+fn/struct 同文件先行，未命中再走 loader 合并声明表
+（mn_load_program_cap，import 约束与磁盘读与诊断同路，
+传递 import 自然覆盖）；program 只在声明处解析（代码中
+无引用形态）。hover 文本为声明原文：fn 头截到函数体
+'{'（含 effects/requires/ensures）、struct/program 整块
+原文、param/let/mut 带写明的类型标注（无标注不编造推断
+类型）、for 变量为 "for <name>"；markdown 代码块 + 光标
+token range。definition 返回单个 Location（声明名字
+range）。语法无效文档、未知符号、未打开文档、位置越界
+都回 null；untitled 文档本地解析照常、import 不解析
+（与诊断一致）。
+
+证据：tests/run_lsp.py 新增 25 项（capabilities 声明、
+fn 签名含契约头、同文件 definition、struct 类型标注与
+字面量、param/let/mut/for、program、import 与传递 import
+的 fn/struct definition、遮蔽内/外/初始化器、for
+iterable 看外层、字段/方法/字符串内/注释内 null、中文+
+astral 行上 hover/definition、未知符号/关键字/未打开
+null 后存活），LSP 套件 53 PASS；未知方法用例由 hover
+改 completion（仍 -32601）。make test 全绿（659 PASS、
+0 FAIL），make selfhost A==B 292/0 逐字节一致，改动的
+selfhost/lsp.mou 经 moufmt -w 后 --check 干净。
+
+输项如实：无 completion/references/rename；字段/方法/
+模块函数（x.len、map.get、str.find）hover/definition 为
+null，不给 builtin 签名；无标注 let/mut 与 for 变量不显示
+推断类型，ensures 里的 result 不解析；import 声明按磁盘
+文本解析（已打开的 import 文档未保存改动不反映，与诊断
+同口径），loader 失败（任一 import 坏）时跨文件解析回
+null；每次 hover/definition 重 lex+parse 主文档、跨文件
+时重跑 loader，无缓存；单线程与 600s CPU 会话上限不变。
+下一步评估：摩擦项（Result.or、str.rfind、read_chunk
+非阻塞形）、git 依赖（先场景证明）、completion，或
+major 增量化。

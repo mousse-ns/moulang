@@ -31,7 +31,8 @@ record update、program/budget/caps 块不展开；作者断行其余保留
 语言服务器：`./mouc lsp`（stdio，JSON-RPC，Content-Length 分帧；
 无参数，多余参数 usage 退出 2）。极简 LSP：initialize
 （textDocumentSync=1 全量同步、documentFormattingProvider、
-documentSymbolProvider，serverInfo 带版本）、initialized、
+documentSymbolProvider、hoverProvider、definitionProvider，
+serverInfo 带版本）、initialized、
 shutdown（回 null，之后请求回 -32600）、exit（shutdown 后
 退出 0，未 shutdown 为 1）、未知请求 -32601、未知通知与
 $/cancelRequest 忽略、initialize 前请求 -32002。
@@ -48,10 +49,21 @@ import 文件里的诊断发布到其 file URI 并在消失时清除；
 返回单个全文档 TextEdit（已格式化或语法无效返回空数组）；
 textDocument/documentSymbol 给顶层 program/struct/fn
 （kind 2/23/12，range/selectionRange 位置准确）。
+textDocument/hover 与 textDocument/definition（v1.10）：
+光标标识符按 AST 位置分类解析——声明处、类型名/struct
+字面量（按 struct）、标识符使用走作用域（参数、let/mut/for，
+内层遮蔽外层，let 初始化器与 for iterable 看外层同名），
+顶层 fn/struct 同文件先行、再经 loader 合并声明表解析
+import（含传递）文件中的声明；hover 返回 markdown 代码块
+（fn 头含 effects/requires/ensures、struct/program 原文、
+param/let/mut 写明类型标注、for 变量），definition 返回
+单个 Location（声明名字 range，跨文件带该文件 URI）；
+字段/方法/effect 名、字符串/注释内、未知符号、非标识符、
+未打开文档、语法无效文档都返回 null。
 file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
 -32700 并继续服务；缺失/非法/超大（>16MiB）Content-Length
-为不可恢复分帧错误，回 -32700 后以 1 退出。无 hover/
-completion/definition、无增量同步，单线程顺序处理；
+为不可恢复分帧错误，回 -32700 后以 1 退出。无 completion/
+references、无增量同步，单线程顺序处理；
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。

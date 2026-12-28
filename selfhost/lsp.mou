@@ -4,7 +4,8 @@
 // from the true lexer/parser/sema (imports resolved from disk
 // under the same constraints as the CLI; the main document is
 // the in-memory text), formatting via the fmt core, and
-// documentSymbol for top-level program/struct/fn.
+// documentSymbol for top-level program/struct/fn, and (v1.10)
+// hover + go-to-definition.
 //
 // Diagnostics are captured as values (cap=1 threaded through
 // lexer/parser/loader/sema, see common.mou Diag), never by
@@ -34,7 +35,7 @@ struct LDoc { uri: Str, path: Str, text: Str, version: Int,
 struct LSt { docs: List<LDoc>, initialized: Int, shutdown: Int }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.9.0" }
+fn ls_version() -> Str { return "1.10.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {
@@ -478,6 +479,589 @@ fn ls_formatting(caps: Caps, doc: LDoc) -> Result<Json, Err>
   return ok(json.array([o]))
 }
 
+// ---------- hover & definition (v1.10) ----------
+// Resolution is AST + token scan over the main document (lexed
+// and parsed in capture mode, like documentSymbol): the token
+// under the cursor is classified against AST node positions
+// (declaration sites, type names, struct literals, identifier
+// uses; field/method/effect names and contextual keywords used
+// as keywords resolve to null, as do strings and comments,
+// which produce no identifier token). Identifier uses resolve
+// through a scope walk of the enclosing fn/block structure --
+// params, then let/mut/for declarations in order, innermost
+// first, so shadowing follows the language; a let is visible
+// only after its own statement, never in its initializer.
+// Top-level fn/struct resolve in the same file first, then in
+// imported files via the loader's merged declarations (same
+// import constraints and disk reads as diagnostics; no new
+// capability). Hover text is the declaration as written: fn
+// header up to the body brace (effects/requires/ensures
+// included), struct/program block verbatim, param/let/mut with
+// the written type annotation when present (no inferred type
+// is invented), "for <name>" for loop variables. Definition
+// returns one Location (the declaration name), hover one
+// markdown code block; unknown symbol, non-identifier, syntax-
+// invalid document, and unopened document all return null.
+struct LDecl { found: Int, name: Str, hover: Str, uri: Str,
+  line: Int, sc: Int, ec: Int }
+struct LEnv { decls: List<LDecl> }
+struct LClass { kind: Int, decl: LDecl }
+struct LPos { line: Int, col: Int }
+struct LHit { decl: LDecl, tline: Int, tsc: Int, tec: Int }
+
+fn ls_no_decl() -> LDecl {
+  return LDecl { found: 0, name: "", hover: "", uri: "",
+    line: 0, sc: 0, ec: 0 }
+}
+fn ls_before(l1: Int, c1: Int, l2: Int, c2: Int) -> Bool {
+  if l1 != l2 { return l1 < l2 }
+  return c1 < c2
+}
+fn ls_line_starts(lines: List<Str>) -> List<Int> {
+  mut starts: List<Int> = []
+  mut off = 0
+  mut i = 0
+  while i < lines.len {
+    starts = list.push(starts, off)
+    off = off + lines[i].len + 1
+    i = i + 1
+  }
+  return starts
+}
+fn ls_offset(starts: List<Int>, line: Int, col: Int) -> Int {
+  if line < 1 || line > starts.len { return 0 }
+  return starts[line - 1] + col - 1
+}
+// inverse of ls_utf16_col: 0-based UTF-16 character -> 1-based
+// byte column, -1 when past the line or inside a surrogate pair
+fn ls_byte_col(line_text: Str, want: Int) -> Int {
+  if want < 0 { return -1 }
+  mut i = 0
+  mut u = 0
+  while i < line_text.len {
+    if u == want { return i + 1 }
+    let c = str.byte_at(line_text, i)
+    mut step = 1
+    mut units = 1
+    if c >= 194 && c <= 223 {
+      step = 2
+    } else {
+      if c >= 224 && c <= 239 {
+        step = 3
+      } else {
+        if c >= 240 && c <= 247 {
+          step = 4
+          units = 2
+        }
+      }
+    }
+    i = i + step
+    u = u + units
+    if u > want { return -1 }
+  }
+  if u == want { return i + 1 }
+  return -1
+}
+fn ls_tok_index(toks: List<Tok>, line: Int, col: Int) -> Int {
+  mut i = 0
+  while i < toks.len {
+    if toks[i].line == line && toks[i].col == col { return i }
+    i = i + 1
+  }
+  return -1
+}
+// name position after a declaration keyword: scan the source
+// gap (whitespace and // comments) from the keyword end
+fn ls_name_pos(text: Str, starts: List<Int>, line: Int, col: Int,
+  kwlen: Int) -> LPos {
+  mut i = ls_offset(starts, line, col) + kwlen
+  mut l = line
+  mut c = col + kwlen
+  mut scanning = true
+  while scanning && i < text.len {
+    let b = str.byte_at(text, i)
+    if b == 10 {
+      l = l + 1
+      c = 1
+      i = i + 1
+    } else {
+      if b == 32 || b == 9 || b == 13 {
+        c = c + 1
+        i = i + 1
+      } else {
+        if b == 47 && i + 1 < text.len &&
+          str.byte_at(text, i + 1) == 47 {
+          while i < text.len && str.byte_at(text, i) != 10 {
+            i = i + 1
+            c = c + 1
+          }
+        } else {
+          scanning = false
+        }
+      }
+    }
+  }
+  return LPos { line: l, col: c }
+}
+fn ls_type_text(nodes: List<Node>, idx: Int) -> Str {
+  let n = nodes[idx]
+  if n.kids.len == 0 { return n.text }
+  mut out = n.text + "<"
+  mut i = 0
+  while i < n.kids.len {
+    if i > 0 { out = out + ", " }
+    out = out + ls_type_text(nodes, n.kids[i])
+    i = i + 1
+  }
+  return out + ">"
+}
+fn ls_make_decl(name: Str, hover: Str, uri: Str, lines: List<Str>,
+  nline: Int, ncol: Int) -> LDecl {
+  let lt = ls_line_of(lines, nline)
+  return LDecl { found: 1, name: name, hover: hover, uri: uri,
+    line: nline - 1, sc: ls_utf16_col(lt, ncol),
+    ec: ls_utf16_col(lt, ncol + name.len) }
+}
+// declaration record for a fn/struct/program/param/let node;
+// text/lines/starts/toks describe the file the node came from
+fn ls_decl_build(nodes: List<Node>, toks: List<Tok>, text: Str,
+  lines: List<Str>, starts: List<Int>, uri: Str, idx: Int)
+  -> LDecl
+{
+  let n = nodes[idx]
+  if n.kind == 5 {
+    mut hover = n.text
+    if n.kids.len > 0 {
+      hover = hover + ": " + ls_type_text(nodes, n.kids[0])
+    }
+    return ls_make_decl(n.text, hover, uri, lines, n.line, n.col)
+  }
+  if n.kind == 9 {
+    let kw = str.slice(text, ls_offset(starts, n.line, n.col),
+      ls_offset(starts, n.line, n.col) + 3)
+    let np = ls_name_pos(text, starts, n.line, n.col, 3)
+    mut hover = kw + " " + n.text
+    mut i = 0
+    while i < n.kids.len {
+      if nodes[n.kids[i]].kind == 8 {
+        hover = hover + ": " + ls_type_text(nodes, n.kids[i])
+      }
+      i = i + 1
+    }
+    return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+  }
+  if n.kind == 3 {
+    let np = ls_name_pos(text, starts, n.line, n.col, 2)
+    mut hover = "fn " + n.text
+    if n.kids.len > 0 {
+      let body = nodes[n.kids[n.kids.len - 1]]
+      let slice = str.trim(str.slice(text,
+        ls_offset(starts, n.line, n.col),
+        ls_offset(starts, body.line, body.col)))
+      if slice.len > 0 { hover = slice }
+    }
+    return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+  }
+  mut kwlen = 6
+  if n.kind == 0 { kwlen = 7 }
+  let np = ls_name_pos(text, starts, n.line, n.col, kwlen)
+  mut hover = str.slice(text, ls_offset(starts, n.line, n.col),
+    ls_offset(starts, n.line, n.col) + kwlen) + " " + n.text
+  let ti = ls_tok_index(toks, n.line, n.col)
+  if ti >= 0 {
+    mut depth = 0
+    mut j = ti
+    mut end_line = n.line
+    mut end_col = n.col
+    mut done = false
+    while j < toks.len && !done {
+      if toks[j].kind == 24 { depth = depth + 1 }
+      if toks[j].kind == 25 {
+        depth = depth - 1
+        if depth == 0 {
+          end_line = toks[j].line
+          end_col = toks[j].col + 1
+          done = true
+        }
+      }
+      j = j + 1
+    }
+    if done {
+      let slice = str.trim(str.slice(text,
+        ls_offset(starts, n.line, n.col),
+        ls_offset(starts, end_line, end_col)))
+      if slice.len > 0 { hover = slice }
+    }
+  }
+  return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+}
+// classify the cursor token: 0 identifier use, 1 null,
+// 2 declaration site (decl set), 3 type/struct-literal name
+fn ls_classify(nodes: List<Node>, toks: List<Tok>, text: Str,
+  lines: List<Str>, starts: List<Int>, uri: Str, tidx: Int)
+  -> LClass
+{
+  let t = toks[tidx]
+  // member/field/method name after '.', except record-update
+  // base in { ..base, ... }
+  if tidx > 0 && toks[tidx - 1].kind == 33 &&
+    !(tidx > 1 && toks[tidx - 2].kind == 33) {
+    return LClass { kind: 1, decl: ls_no_decl() }
+  }
+  mut is_null = false
+  mut is_type = false
+  mut is_ident = false
+  mut decl = ls_no_decl()
+  mut i = 0
+  while i < nodes.len {
+    let n = nodes[i]
+    if n.line == t.line {
+      if (n.kind == 7 || n.kind == 6 || n.kind == 1 ||
+        n.kind == 2) && n.col == t.col {
+        is_null = true
+      }
+      if (n.kind == 11 || n.kind == 12) && n.text.len == 0 &&
+        n.col == t.col {
+        is_null = true
+      }
+      if n.kind == 5 && n.col == t.col && n.text == t.text {
+        decl = ls_decl_build(nodes, toks, text, lines, starts,
+          uri, i)
+      }
+      if (n.kind == 8 || n.kind == 29) && n.col == t.col &&
+        n.text == t.text {
+        is_type = true
+      }
+      if n.kind == 21 && n.col == t.col && n.text == t.text {
+        is_ident = true
+      }
+    }
+    if n.kind == 0 || n.kind == 3 || n.kind == 4 || n.kind == 9 {
+      mut kwlen = 3
+      if n.kind == 3 { kwlen = 2 }
+      if n.kind == 4 { kwlen = 6 }
+      if n.kind == 0 && n.text != "<file>" { kwlen = 7 }
+      if n.kind != 0 || n.text != "<file>" {
+        let np = ls_name_pos(text, starts, n.line, n.col, kwlen)
+        if np.line == t.line && np.col == t.col &&
+          n.text == t.text {
+          decl = ls_decl_build(nodes, toks, text, lines, starts,
+            uri, i)
+        }
+      }
+    }
+    i = i + 1
+  }
+  if is_null { return LClass { kind: 1, decl: ls_no_decl() } }
+  if decl.found == 1 { return LClass { kind: 2, decl: decl } }
+  if is_type { return LClass { kind: 3, decl: ls_no_decl() } }
+  if is_ident { return LClass { kind: 0, decl: ls_no_decl() } }
+  return LClass { kind: 1, decl: ls_no_decl() }
+}
+// scope walk: locals visible at the cursor. bound is the end
+// of the region the node was reached through (next sibling /
+// next top-level declaration / EOF), so no node end positions
+// are needed; identifier tokens cannot sit in the gaps.
+fn ls_env_walk(nodes: List<Node>, toks: List<Tok>, text: Str,
+  lines: List<Str>, starts: List<Int>, uri: Str, idx: Int,
+  cl: Int, cc: Int, env: List<LDecl>, bound: LPos) -> LEnv
+{
+  let n = nodes[idx]
+  if n.kind == 0 && n.text == "<file>" {
+    mut i = 0
+    while i < n.kids.len {
+      let kid = nodes[n.kids[i]]
+      mut kb = bound
+      if i + 1 < n.kids.len {
+        let nk = nodes[n.kids[i + 1]]
+        kb = LPos { line: nk.line, col: nk.col }
+      }
+      if !ls_before(cl, cc, kid.line, kid.col) &&
+        ls_before(cl, cc, kb.line, kb.col) {
+        return ls_env_walk(nodes, toks, text, lines, starts, uri,
+          n.kids[i], cl, cc, [], kb)
+      }
+      i = i + 1
+    }
+    return LEnv { decls: [] }
+  }
+  if n.kind == 3 {
+    mut params: List<LDecl> = []
+    mut i = 0
+    while i < n.kids.len {
+      if nodes[n.kids[i]].kind == 5 {
+        params = list.push(params, ls_decl_build(nodes, toks,
+          text, lines, starts, uri, n.kids[i]))
+      }
+      i = i + 1
+    }
+    if n.kids.len == 0 { return LEnv { decls: [] } }
+    let body = nodes[n.kids[n.kids.len - 1]]
+    if !ls_before(cl, cc, body.line, body.col) {
+      return ls_env_walk(nodes, toks, text, lines, starts, uri,
+        n.kids[n.kids.len - 1], cl, cc, params, bound)
+    }
+    // signature contracts see the params; the parameter list
+    // itself does not (declaration sites classify separately)
+    let ti = ls_tok_index(toks, n.line, n.col)
+    if ti >= 0 {
+      mut depth = 0
+      mut j = ti
+      mut close_line = 0
+      mut close_col = 0
+      while j < toks.len && close_line == 0 {
+        if toks[j].kind == 26 { depth = depth + 1 }
+        if toks[j].kind == 27 {
+          depth = depth - 1
+          if depth == 0 {
+            close_line = toks[j].line
+            close_col = toks[j].col
+          }
+        }
+        j = j + 1
+      }
+      if close_line > 0 &&
+        ls_before(close_line, close_col, cl, cc) {
+        return LEnv { decls: params }
+      }
+    }
+    return LEnv { decls: [] }
+  }
+  if n.kind == 13 {
+    // if: kids cond, then-block, else-block?
+    if n.kids.len < 2 { return LEnv { decls: env } }
+    let then = nodes[n.kids[1]]
+    if ls_before(cl, cc, then.line, then.col) {
+      return LEnv { decls: env }
+    }
+    if n.kids.len > 2 {
+      let els = nodes[n.kids[2]]
+      if ls_before(cl, cc, els.line, els.col) {
+        return ls_env_walk(nodes, toks, text, lines, starts, uri,
+          n.kids[1], cl, cc, env,
+          LPos { line: els.line, col: els.col })
+      }
+      return ls_env_walk(nodes, toks, text, lines, starts, uri,
+        n.kids[2], cl, cc, env, bound)
+    }
+    return ls_env_walk(nodes, toks, text, lines, starts, uri,
+      n.kids[1], cl, cc, env, bound)
+  }
+  if n.kind == 14 {
+    // while: kids cond, body-block
+    if n.kids.len < 2 { return LEnv { decls: env } }
+    let body = nodes[n.kids[1]]
+    if ls_before(cl, cc, body.line, body.col) {
+      return LEnv { decls: env }
+    }
+    return ls_env_walk(nodes, toks, text, lines, starts, uri,
+      n.kids[1], cl, cc, env, bound)
+  }
+  if n.kind == 16 && n.text == "block" {
+    mut cur = env
+    mut i = 0
+    while i < n.kids.len {
+      let stmt = nodes[n.kids[i]]
+      mut sb = bound
+      if i + 1 < n.kids.len {
+        let ns = nodes[n.kids[i + 1]]
+        sb = LPos { line: ns.line, col: ns.col }
+      }
+      if ls_before(cl, cc, stmt.line, stmt.col) {
+        return LEnv { decls: cur }
+      }
+      if ls_before(cl, cc, sb.line, sb.col) {
+        if stmt.kind == 13 || stmt.kind == 14 ||
+          (stmt.kind == 16 && stmt.text == "block") {
+          return ls_env_walk(nodes, toks, text, lines, starts,
+            uri, n.kids[i], cl, cc, cur, sb)
+        }
+        return LEnv { decls: cur }
+      }
+      if stmt.kind == 9 {
+        // synthetic for-temps (_for_xs_N/_for_i_N) are not
+        // source declarations; the loop variable's let is
+        let np = ls_name_pos(text, starts, stmt.line, stmt.col, 3)
+        let src_name = str.slice(text,
+          ls_offset(starts, np.line, np.col),
+          ls_offset(starts, np.line, np.col) + stmt.text.len)
+        if src_name == stmt.text {
+          // loop variable: visible from the first body
+          // statement, not in the iterable expression (its
+          // synthetic let sits at the for keyword)
+          mut visible = true
+          let kw = str.slice(text,
+            ls_offset(starts, stmt.line, stmt.col),
+            ls_offset(starts, stmt.line, stmt.col) + 3)
+          if kw == "for" {
+            visible = false
+            if i + 2 < n.kids.len {
+              let fb = nodes[n.kids[i + 2]]
+              if !ls_before(cl, cc, fb.line, fb.col) {
+                visible = true
+              }
+            }
+          }
+          if visible {
+            cur = list.push(cur, ls_decl_build(nodes, toks, text,
+              lines, starts, uri, n.kids[i]))
+          }
+        }
+      }
+      i = i + 1
+    }
+    return LEnv { decls: cur }
+  }
+  return LEnv { decls: env }
+}
+fn ls_top_same(nodes: List<Node>, toks: List<Tok>, text: Str,
+  lines: List<Str>, starts: List<Int>, uri: Str, root: Int,
+  name: Str, struct_only: Int) -> LDecl
+{
+  let r = nodes[root]
+  mut i = 0
+  while i < r.kids.len {
+    let kid = nodes[r.kids[i]]
+    if kid.text == name &&
+      (kid.kind == 4 || (kid.kind == 3 && struct_only == 0)) {
+      return ls_decl_build(nodes, toks, text, lines, starts, uri,
+        r.kids[i])
+    }
+    i = i + 1
+  }
+  return ls_no_decl()
+}
+// imported top-level declaration via the loader's merged node
+// table (transitive imports included, constraints unchanged)
+fn ls_top_import(caps: Caps, doc: LDoc, name: Str,
+  struct_only: Int) -> Result<LDecl, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  if doc.path.len == 0 { return ok(ls_no_decl()) }
+  let loaded = mn_load_program_cap(caps, doc.path, 1, doc.text,
+    1, 0)
+  if !result.is_ok(loaded) { return ok(ls_no_decl()) }
+  let lp = loaded?
+  let root = lp.nodes[lp.root]
+  mut i = 0
+  while i < root.kids.len {
+    let kid = lp.nodes[root.kids[i]]
+    if kid.file != lp.main_display && kid.text == name &&
+      (kid.kind == 4 || (kid.kind == 3 && struct_only == 0)) {
+      let rd = mn_read_source(caps, kid.file, kid.file, 1)
+      if !result.is_ok(rd) { return ok(ls_no_decl()) }
+      let text = rd?
+      let lexed = lx_lex(caps, text, kid.file, 1)
+      if lexed.diags.len > 0 { return ok(ls_no_decl()) }
+      let lines = str.split(text, "\n")
+      return ok(ls_decl_build(lp.nodes, lexed.toks, text, lines,
+        ls_line_starts(lines), ls_path_uri(kid.file),
+        root.kids[i]))
+    }
+    i = i + 1
+  }
+  return ok(ls_no_decl())
+}
+fn ls_resolve(caps: Caps, doc: LDoc, line0: Int, char0: Int)
+  -> Result<LHit, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let miss = LHit { decl: ls_no_decl(), tline: 0, tsc: 0, tec: 0 }
+  let lines = str.split(doc.text, "\n")
+  if line0 < 0 || line0 >= lines.len { return ok(miss) }
+  let byte_col = ls_byte_col(lines[line0], char0)
+  if byte_col < 0 { return ok(miss) }
+  mut display = doc.path
+  if display.len == 0 { display = "<untitled>" }
+  let lexed = lx_lex(caps, doc.text, display, 1)
+  if lexed.diags.len > 0 { return ok(miss) }
+  let toks = lexed.toks
+  let starts = ls_line_starts(lines)
+  // token under the cursor: identifier or contextual keyword,
+  // text must match the source bytes there (rejects synthetic
+  // f-string tokens sharing a position)
+  mut tidx = -1
+  mut i = 0
+  while i < toks.len && tidx < 0 {
+    let t = toks[i]
+    if (t.kind == 1 || t.kind == 6 || t.kind == 7 ||
+      t.kind == 12 || t.kind == 13 || t.kind == 16) &&
+      t.line == line0 + 1 && t.col <= byte_col &&
+      byte_col <= t.col + t.text.len {
+      let src = str.slice(doc.text,
+        ls_offset(starts, t.line, t.col),
+        ls_offset(starts, t.line, t.col) + t.text.len)
+      if src == t.text { tidx = i }
+    }
+    i = i + 1
+  }
+  if tidx < 0 { return ok(miss) }
+  let parsed = ps_file(caps, toks,
+    PS { pos: 0, nodes: [], fors: 0, end: toks.len - 1,
+    cap: 1, diags: [] })
+  if parsed.ps.diags.len > 0 { return ok(miss) }
+  let nodes = parsed.ps.nodes
+  let t = toks[tidx]
+  let hit = LHit { decl: ls_no_decl(), tline: line0,
+    tsc: ls_utf16_col(lines[line0], t.col),
+    tec: ls_utf16_col(lines[line0], t.col + t.text.len) }
+  let class = ls_classify(nodes, toks, doc.text, lines, starts,
+    doc.uri, tidx)
+  if class.kind == 1 { return ok(miss) }
+  if class.kind == 2 {
+    return ok(LHit { decl: class.decl, tline: hit.tline,
+      tsc: hit.tsc, tec: hit.tec })
+  }
+  if class.kind == 3 {
+    mut decl = ls_top_same(nodes, toks, doc.text, lines, starts,
+      doc.uri, parsed.node, t.text, 1)
+    if decl.found == 0 {
+      decl = ls_top_import(caps, doc, t.text, 1)?
+    }
+    return ok(LHit { decl: decl, tline: hit.tline,
+      tsc: hit.tsc, tec: hit.tec })
+  }
+  let eof = toks[toks.len - 1]
+  let env = ls_env_walk(nodes, toks, doc.text, lines, starts,
+    doc.uri, parsed.node, t.line, t.col, [],
+    LPos { line: eof.line, col: eof.col + 1 })
+  mut decl = ls_no_decl()
+  mut j = env.decls.len - 1
+  while j >= 0 && decl.found == 0 {
+    if env.decls[j].name == t.text { decl = env.decls[j] }
+    j = j - 1
+  }
+  if decl.found == 0 {
+    decl = ls_top_same(nodes, toks, doc.text, lines, starts,
+      doc.uri, parsed.node, t.text, 0)
+  }
+  if decl.found == 0 {
+    decl = ls_top_import(caps, doc, t.text, 0)?
+  }
+  return ok(LHit { decl: decl, tline: hit.tline, tsc: hit.tsc,
+    tec: hit.tec })
+}
+fn ls_hover_json(hit: LHit) -> Result<Json, Err> {
+  let value = "```moulang\n" + hit.decl.hover + "\n```"
+  mut contents = json.put(json.object(), "kind",
+    json.from_str("markdown"))?
+  contents = json.put(contents, "value", json.from_str(value))?
+  mut o = json.put(json.object(), "contents", contents)?
+  o = json.put(o, "range",
+    ls_range(hit.tline, hit.tsc, hit.tline, hit.tec)?)?
+  return ok(o)
+}
+fn ls_location_json(hit: LHit) -> Result<Json, Err> {
+  mut o = json.put(json.object(), "uri",
+    json.from_str(hit.decl.uri))?
+  o = json.put(o, "range",
+    ls_range(hit.decl.line, hit.decl.sc, hit.decl.line,
+    hit.decl.ec)?)?
+  return ok(o)
+}
+
 // ---------- dispatch ----------
 fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
   effects [io.write, io.read, sys]
@@ -511,6 +1095,10 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
     caps_o = json.put(caps_o, "documentFormattingProvider",
       json.from_bool(true))?
     caps_o = json.put(caps_o, "documentSymbolProvider",
+      json.from_bool(true))?
+    caps_o = json.put(caps_o, "hoverProvider",
+      json.from_bool(true))?
+    caps_o = json.put(caps_o, "definitionProvider",
       json.from_bool(true))?
     mut info = json.put(json.object(), "name",
       json.from_str("moulang-lsp"))?
@@ -573,6 +1161,29 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
       }
     }
     return ok(LSR { st: ls_drop_doc(st, uri), exit_code: -1 })
+  }
+  if method == "textDocument/hover" ||
+    method == "textDocument/definition" {
+    let td = ls_jget(params, "textDocument")?
+    let uri = ls_jstr(td, "uri")?
+    let idx = ls_find_doc(st, uri)
+    if idx < 0 {
+      ls_respond(caps, id, json.null())?
+      return ok(LSR { st: st, exit_code: -1 })
+    }
+    let pos = ls_jget(params, "position")?
+    let hit = ls_resolve(caps, st.docs[idx],
+      ls_jint(pos, "line")?, ls_jint(pos, "character")?)?
+    if hit.decl.found == 0 {
+      ls_respond(caps, id, json.null())?
+    } else {
+      if method == "textDocument/hover" {
+        ls_respond(caps, id, ls_hover_json(hit)?)?
+      } else {
+        ls_respond(caps, id, ls_location_json(hit)?)?
+      }
+    }
+    return ok(LSR { st: st, exit_code: -1 })
   }
   if method == "textDocument/formatting" ||
     method == "textDocument/documentSymbol" {

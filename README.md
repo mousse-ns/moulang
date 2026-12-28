@@ -51,20 +51,20 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ./mouc build examples/hello.mou -o build/hello
 ./mouc build --backend=asm examples/hello.mou -o build/hello  # 只调 as/ld
 ./mouc fmt --check selfhost/*.mou   # 格式化检查（-w 原地写回，- 读 stdin）
-./mouc lsp                          # 语言服务器（stdio，LSP：诊断/格式化/符号）
+./mouc lsp                          # 语言服务器（stdio，LSP：诊断/格式化/符号/hover/定义）
 ./mouc vendor [--check]             # 依赖 vendoring + 哈希锁（mou.json -> vendor/）
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.9.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.10.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.9.0-linux-x86_64.tar.gz`）：
+`moulang-1.10.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.9.0-linux-x86_64/
+moulang-1.10.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,13 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.10.0（2026-12-28）：LSP hover + go-to-definition——
+光标标识符按 AST 位置分类与作用域行走解析（遮蔽、let
+初始化器/for iterable 看外层），顶层声明同文件与 import
+（含传递）跨文件跳转，hover 给含契约头的声明原文；字段/
+方法/字符串/注释内不误报，未知回 null。验收 LSP 套件
+53 PASS、make test 全绿（659 PASS）、make selfhost
+A==B 292/0。
 v1.9.0（2026-12-27）：moufmt 结构重排——多语句挤在一行的
 语句块强制展开、一语句一行（单语句一行块惯例保留，struct/
 record update/caps/budget 不展开，只展开挤压永不合并作者

@@ -3,7 +3,8 @@
 
 Covers initialize/capabilities, diagnostics (syntax, semantic,
 import, UTF-16 columns incl. astral), didChange clearing,
-formatting, documentSymbol, unknown methods, malformed JSON,
+formatting, documentSymbol, hover/definition (locals,
+shadowing, imports, null cases), unknown methods, malformed JSON,
 multi-document survival, shutdown/exit codes, and a dogfood pass
 over selfhost/main.mou. Prints PASS/FAIL per check; exit 1 on any
 failure. Run via tests/run_lsp.sh (in make test)."""
@@ -133,9 +134,11 @@ def main():
     check("initialize-capabilities",
           caps.get("textDocumentSync") == 1
           and caps.get("documentFormattingProvider") is True
-          and caps.get("documentSymbolProvider") is True, str(r))
+          and caps.get("documentSymbolProvider") is True
+          and caps.get("hoverProvider") is True
+          and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.9.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.10.0",
           str(r))
     c.notify("initialized", {})
 
@@ -301,9 +304,220 @@ def main():
           names == ["demo", "Point", "area"] and kinds == [2, 23, 12]
           and sel_ok, str(r))
 
+    # hover + definition (v1.10): fn/struct/program/param/let/
+    # mut/for, shadowing, import + transitive import, null
+    # cases (field/method/string/comment/unknown/unopened),
+    # UTF-16 position after Chinese + astral text on the line
+    open(os.path.join(tmp, "hovlib2.mou"), "w").write(
+        "fn deep(x: Int) -> Int { return x + 1 }\n")
+    hovlib_path = os.path.join(tmp, "hovlib.mou")
+    open(hovlib_path, "w").write(
+        'import "hovlib2.mou"\n'
+        "struct Lib { v: Int }\n"
+        "fn twice(x: Int) -> Int effects [] requires x > 0 "
+        "ensures result > x { return deep(x) + x }\n")
+    hov_path = os.path.join(tmp, "hover.mou")
+    hov = (
+        'import "hovlib.mou"\n'
+        "program demo {\n"
+        "  budget { cpu_ms: 1000 }\n"
+        '  caps { stdout: io.write("/dev/stdout") }\n'
+        "}\n"
+        "struct Point { x: Int, y: Int }\n"
+        "fn area(p: Point, scale: Int) -> Int effects [] "
+        "requires scale > 0 ensures result >= 0 {\n"
+        "  let base: Int = p.x * p.y\n"
+        "  mut total = base * scale\n"
+        "  for item in [1, 2] {\n"
+        "    total = total + item\n"
+        "  }\n"
+        '  let msg = "中文中文 area Point base"\n'
+        "  let n = msg.len + twice(total) + deep(total)\n"
+        '  let zh = "中文\U0001F600中文" return n + base\n'
+        "}\n"
+        "fn shadow() -> Int {\n"
+        "  let x: Int = 1\n"
+        "  if x > 0 {\n"
+        "    let x: Str = x.str\n"
+        "    return x.len\n"
+        "  }\n"
+        "  return x\n"
+        "}\n"
+        "fn loop_shadow() -> Int {\n"
+        "  let item: Int = 9\n"
+        "  for item in [item] {\n"
+        "    return item\n"
+        "  }\n"
+        "  return item\n"
+        "}\n"
+        "fn main(caps: Caps) -> Result<Unit, Err> "
+        "effects [io.write] requires true {\n"
+        "  let pt = Point { x: 3, y: 4 }\n"
+        "  let v = area(pt, 2)\n"
+        "  let lib = Lib { v: v }\n"
+        '  caps.stdout.write("hi")?\n'
+        "  return ok(unit)\n"
+        "}\n"
+        "// area Point shadow\n")
+    open(hov_path, "w", encoding="utf-8").write(hov)
+    hov_uri = uri_of(hov_path)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": hov_uri, "languageId": "moulang",
+        "version": 1, "text": hov}})
+    c.diags_for(hov_uri)
+
+    def pos_of(needle, occ=1, offset=1):
+        seen = 0
+        for li, line in enumerate(hov.split("\n")):
+            start = 0
+            while True:
+                j = line.find(needle, start)
+                if j < 0:
+                    break
+                seen += 1
+                if seen == occ:
+                    prefix = line[:j + offset]
+                    return {"line": li, "character":
+                            len(prefix.encode("utf-16-le")) // 2}
+                start = j + 1
+        raise AssertionError("needle %r occ %d" % (needle, occ))
+
+    def hover_at(pos, uri=None):
+        r = c.request("textDocument/hover", {
+            "textDocument": {"uri": uri or hov_uri},
+            "position": pos})
+        res = r.get("result")
+        if res is None:
+            return None
+        return res["contents"]["value"]
+
+    def def_at(pos, uri=None):
+        r = c.request("textDocument/definition", {
+            "textDocument": {"uri": uri or hov_uri},
+            "position": pos})
+        return r.get("result")
+
+    def rng(line, sc, ec):
+        return {"start": {"line": line, "character": sc},
+                "end": {"line": line, "character": ec}}
+
+    h = hover_at(pos_of("area", 3))  # call site (decl, string, call)
+    check("hover-fn-signature",
+          h is not None and "fn area(p: Point, scale: Int) -> Int" in h
+          and "effects []" in h and "requires scale > 0" in h
+          and "ensures result >= 0" in h, str(h))
+    d = def_at(pos_of("area", 3))
+    check("definition-fn-same-file",
+          d == {"uri": hov_uri, "range": rng(6, 3, 7)}, str(d))
+    h = hover_at(pos_of("Point", 2))  # param type annotation
+    d = def_at(pos_of("Point", 4))  # struct literal
+    check("hover-struct-and-definition-lit",
+          h is not None and "struct Point { x: Int, y: Int }" in h
+          and d == {"uri": hov_uri, "range": rng(5, 7, 12)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("scale", 3))  # body use (param, requires, use)
+    d = def_at(pos_of("scale", 3))
+    check("hover-definition-param",
+          h is not None and "scale: Int" in h
+          and d == {"uri": hov_uri, "range": rng(6, 18, 23)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("base", 2))
+    d = def_at(pos_of("base", 2))
+    check("hover-definition-let-annotated",
+          h is not None and "let base: Int" in h
+          and d == {"uri": hov_uri, "range": rng(7, 6, 10)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("total", 2))
+    check("hover-mut", h is not None and "mut total" in h, str(h))
+    h = hover_at(pos_of("item", 2))
+    d = def_at(pos_of("item", 2))
+    check("hover-definition-for-var",
+          h is not None and "for item" in h
+          and d == {"uri": hov_uri, "range": rng(9, 6, 10)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("demo", 1))
+    d = def_at(pos_of("demo", 1))
+    check("hover-definition-program",
+          h is not None and "program demo" in h and "budget" in h
+          and d == {"uri": hov_uri, "range": rng(1, 8, 12)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("twice", 1))
+    d = def_at(pos_of("twice", 1))
+    check("hover-definition-import-fn",
+          h is not None and "fn twice(x: Int) -> Int" in h
+          and "requires x > 0" in h
+          and d == {"uri": uri_of(hovlib_path),
+                    "range": rng(2, 3, 8)}, "%s %s" % (h, d))
+    d = def_at(pos_of("Lib", 1))
+    check("definition-import-struct",
+          d == {"uri": uri_of(hovlib_path), "range": rng(1, 7, 10)},
+          str(d))
+    d = def_at(pos_of("deep", 1))
+    check("definition-transitive-import",
+          d == {"uri": uri_of(os.path.join(tmp, "hovlib2.mou")),
+                "range": rng(0, 3, 7)}, str(d))
+    h = hover_at(pos_of("return x.len", 1, 7))
+    d = def_at(pos_of("return x.len", 1, 7))
+    check("hover-shadow-inner",
+          h is not None and "let x: Str" in h
+          and d == {"uri": hov_uri, "range": rng(19, 8, 9)},
+          "%s %s" % (h, d))
+    h = hover_at(pos_of("return x", 2, 7))
+    check("hover-shadow-outer",
+          h is not None and "let x: Int" in h, str(h))
+    h = hover_at(pos_of("x.str", 1, 0))
+    check("hover-shadow-initializer-sees-outer",
+          h is not None and "let x: Int" in h, str(h))
+    h = hover_at(pos_of("[item]", 1, 1))
+    check("hover-for-iterable-sees-outer",
+          h is not None and "let item: Int" in h, str(h))
+    h = hover_at(pos_of("return item", 1, 7))
+    check("hover-for-body-var",
+          h is not None and "for item" in h, str(h))
+    check("hover-field-null",
+          hover_at(pos_of("p.x", 1, 2)) is None
+          and def_at(pos_of("p.x", 1, 2)) is None)
+    check("hover-method-null", hover_at(pos_of("len", 1)) is None)
+    check("hover-string-interior-null",
+          hover_at(pos_of("area", 2)) is None
+          and def_at(pos_of("area", 2)) is None)
+    check("hover-comment-interior-null",
+          hover_at(pos_of("shadow", 3)) is None)
+    # Chinese + astral text before the identifier on the line:
+    # position is UTF-16, definition range stays exact
+    h = hover_at(pos_of("base", 4))
+    d = def_at(pos_of("base", 4))
+    check("hover-definition-chinese-line",
+          h is not None and "let base: Int" in h
+          and d == {"uri": hov_uri, "range": rng(7, 6, 10)},
+          "%s %s" % (h, d))
+    # unknown symbol / keyword / unopened document -> null,
+    # server keeps serving afterwards
+    unk_path = os.path.join(tmp, "unk.mou")
+    unk = "fn f() -> Int { return nope + 1 }\n"
+    open(unk_path, "w").write(unk)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(unk_path), "languageId": "moulang",
+        "version": 1, "text": unk}})
+    c.diags_for(uri_of(unk_path))
+    nope_pos = {"line": 0, "character": unk.index("nope") + 1}
+    check("hover-unknown-null",
+          hover_at(nope_pos, uri_of(unk_path)) is None
+          and def_at(nope_pos, uri_of(unk_path)) is None)
+    check("hover-keyword-null",
+          hover_at({"line": 0, "character": 1},
+                   uri_of(unk_path)) is None)
+    ghost = uri_of(os.path.join(tmp, "ghost.mou"))
+    check("hover-definition-unopened-null",
+          hover_at({"line": 0, "character": 0}, ghost) is None
+          and def_at({"line": 0, "character": 0}, ghost) is None)
+    h = hover_at(pos_of("area", 3))
+    check("alive-after-hover-nulls",
+          h is not None and "fn area" in h, str(h))
+
     # unknown request -> -32601; unknown notification ignored;
     # server still alive afterwards (multi-doc survival incl. bad)
-    r = c.request("textDocument/hover", {"textDocument": {
+    r = c.request("textDocument/completion", {"textDocument": {
         "uri": uri_of(good_path)}, "position": {"line": 0,
                                                 "character": 0}})
     check("unknown-method-error",

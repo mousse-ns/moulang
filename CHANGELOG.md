@@ -5,6 +5,31 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.10.0 — 2026-12-28（LSP hover + go-to-definition）
+
+每日进化第八期，执行 v1.6 留的 LSP 输项。`mouc lsp` 新增
+textDocument/hover 与 textDocument/definition，capabilities
+声明 hoverProvider/definitionProvider。解析为 AST + token
+扫描（selfhost/lsp.mou）：光标 token 按 AST 节点位置分类
+（声明处/类型名/struct 字面量/标识符使用；字段、方法、
+effect 名、字符串与注释内一律不误报），标识符使用走
+作用域行走（参数、let/mut/for 按序、内层遮蔽外层，let
+初始化器与 for iterable 看外层同名），顶层 fn/struct
+同文件先行、再走 loader 合并声明表解析 import（含传递
+import）并返回该文件 URI。hover 给声明原文：fn 头含
+effects/requires/ensures、struct/program 整块、param/
+let/mut 的写明类型标注、for 变量；definition 返回单个
+Location。未知符号/非标识符/未打开文档/语法无效文档
+都回 null。位置换算与诊断一致（UTF-16 ↔ 字节列）。
+权限面不扩（import 读走既有 io.read_dir("/")）、语言面/
+语义/诊断/CLI 零变化、bootstrap 不动。
+
+证据：tests/run_lsp.py 新增 25 项（签名/同文件与跨文件
+definition/遮蔽/中文行/null 情形），LSP 套件 53 PASS；
+make test 全绿（659 PASS），make selfhost A==B 292/0。
+输项：无 completion/references；字段/方法/模块函数为
+null；无标注局部不显示推断类型；import 按磁盘文本解析。
+
 ## v1.9.0 — 2026-12-27（moufmt 结构重排）
 
 每日进化第七期，执行 v1.5/v1.8 既定方向（fmt 结构重排）。
