@@ -1328,3 +1328,88 @@ null；每次 hover/definition 重 lex+parse 主文档、跨文件
 下一步评估：摩擦项（Result.or、str.rfind、read_chunk
 非阻塞形）、git 依赖（先场景证明）、completion，或
 major 增量化。
+
+## v1.11.0（2026-12-29 每日进化）：LSP completion + references
+
+决议：执行 v1.10 节留的输项（无 completion/references/
+rename）中的 completion 与 references，rename 继续留作
+输项。场景：编辑器/agent 在 .mou 文件里打字时补全标识符
+与模块成员，并查一个符号在当前文件内的全部使用处。验收
+标准先行钉死：initialize capabilities 新增
+completionProvider（triggerCharacters ["."]）与
+referencesProvider；completion 在标识符位置返回 label/
+kind/detail 候选，来源为光标处作用域内局部（参数/let/
+mut/for，遮蔽正确、声明后才可见）、同文件顶层 fn/struct/
+program、import（含传递）顶层 fn/struct、关键字、内置
+类型名、stdlib 模块名，服务端按当前词前缀过滤、同名
+去重（内层遮蔽外层只留内层）；光标紧跟「模块名.」或
+「模块名.部分前缀」时只返回该模块成员，成员表与 sema
+实际接受的一致；字符串/注释内、数字后、未打开文档
+返回空数组 []（钉死为空数组不是 null），不崩不杀
+server；打字中文档常语法无效（刚敲完 str.、半截标识符
+在文件尾），completion 必须在这种状态下仍工作。
+references 返回符号在当前文档内的全部使用处，
+includeDeclaration 控制是否含声明处，判定同一符号走与
+hover/definition 相同的解析（同名不同作用域不误报，
+字段/方法/字符串/注释不算），未知/非标识符/未打开/
+语法无效返回 []。权限面不扩（import 只走既有
+io.read_dir("/")）、语言面/语义/诊断/CLI 逐字节不变、
+bootstrap 不动。
+
+实现：selfhost/lsp.mou 新增 ls_completion 与
+ls_references。completion 先做源码层判定：光标在字符串/
+注释内（源码扫描，f-string 插值按字符串计）、前缀以
+数字开头、空前缀且前一字符不是可起标识符的位置，一律
+[]；前缀为光标前连续标识符字节。点号上下文：record
+update 的 ..base 按普通标识符；其余「段.」只有段是
+stdlib 模块名（以 sema sm_is_module 的 16 个为准）才
+补成员，字段/方法补全不提供、回 []；局部变量遮蔽模块
+名时（语法有效时查作用域）同样回 []。成员表
+ls_module_members 从 sema.mou sm_check_module_call 分发
+表逐项提取（16 模块 122 成员，脚本核对与分发表逐模块
+完全一致），detail 为「模块.成员」，不编造签名。一般
+候选在语法有效时组装：局部复用 v1.10 ls_env_walk 作用
+域行走（同一套遮蔽/可见性逻辑，不另写），内层优先；
+同文件顶层与 import 顶层（loader 合并声明表，传递
+import 自然覆盖，逐文件读一次）detail 为声明原文压成
+一行（fn 签名头、struct/program 原文、局部类型标注，
+无标注不编造推断类型）；再加模块名（detail "stdlib
+module"）、内置构造器 ok/some/none/unit、内置类型名
+（与 sema sm_resolve_type 的池一致）、关键字（与 lexer
+lx_keyword 一致）。按优先级加入并按 label 去重、按前缀
+过滤。退化策略：lex/parse 失败时退到 token 扫描——
+fn/struct/program 关键字后的顶层声明名 + 模块/内置/
+关键字，模块成员照常（成员表与文档无关）；局部与
+import 候选需要 parse，退化时缺席。references 先用
+ls_resolve 定目标声明，再扫当前文档同名标识符 token，
+逐个用同一套 ls_classify + ls_env_walk + 顶层查找重新
+解析，与目标声明同 (uri,line,character) 才算同一符号；
+声明处本身仅 includeDeclaration=true 时计入，import
+符号的声明在别的文件，includeDeclaration=true 时含
+该跨文件声明 Location 并排首位（口径在此钉死）。未知
+方法测试用例由 completion 改 rename（仍 -32601）。
+
+证据：tests/run_lsp.py 新增 25 项（capabilities 声明；
+标识符补全的局部前缀/作用域内外/遮蔽去重/顶层与
+import 与传递 import/关键字与模块名与内置类型在场；
+模块成员 str. 语法无效状态全表、str.fi 前缀、list.pu、
+局部遮蔽模块名、字段位置空数组；字符串/注释/未打开
+空数组；半截标识符退化补顶层名；references 的 fn 多处
+使用/从使用处查/includeDeclaration 真假、局部遮蔽内
+外不串、import 符号使用处与跨文件声明、struct 多处、
+字段名/未知/未打开/字符串内空数组），LSP 套件 78
+PASS。make test 全绿（684 PASS、0 FAIL），make
+selfhost A==B 292/0 逐字节一致，改动的 selfhost/lsp.mou
+经 moufmt -w 后 --check 干净。
+
+输项如实：无 rename；references 只查当前文档（无
+workspace 索引，别的打开文档与 import 文件里的使用处
+不查）；completion 无字段/方法补全（x. 与非模块段. 回
+[]）、无推断类型（detail 只给写明的标注）、f-string
+插值内按字符串回 []、退化（语法无效）时无局部与
+import 候选、声明名位置与类型位置不做上下文收窄
+（候选全集按前缀过滤）；每次请求重 lex+parse、跨文件
+时重跑 loader，无缓存；单线程与 600s CPU 会话上限
+不变。下一步评估：摩擦项（Result.or、str.rfind、
+read_chunk 非阻塞形）、git 依赖（先场景证明）、rename，
+或 major 增量化。

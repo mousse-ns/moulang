@@ -4,7 +4,11 @@
 Covers initialize/capabilities, diagnostics (syntax, semantic,
 import, UTF-16 columns incl. astral), didChange clearing,
 formatting, documentSymbol, hover/definition (locals,
-shadowing, imports, null cases), unknown methods, malformed JSON,
+shadowing, imports, null cases), completion (locals,
+shadowing, imports, module members incl. syntax-invalid
+documents, degraded token scan), references (fn/struct/
+local shadowing/import/includeDeclaration, empty cases),
+unknown methods, malformed JSON,
 multi-document survival, shutdown/exit codes, and a dogfood pass
 over selfhost/main.mou. Prints PASS/FAIL per check; exit 1 on any
 failure. Run via tests/run_lsp.sh (in make test)."""
@@ -138,8 +142,12 @@ def main():
           and caps.get("hoverProvider") is True
           and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.10.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.11.0",
           str(r))
+    check("completion-references-capabilities",
+          caps.get("completionProvider", {}).get(
+              "triggerCharacters") == ["."]
+          and caps.get("referencesProvider") is True, str(r))
     c.notify("initialized", {})
 
     # good document: zero diagnostics
@@ -515,9 +523,251 @@ def main():
     check("alive-after-hover-nulls",
           h is not None and "fn area" in h, str(h))
 
+    # completion + references (v1.11)
+    comp_path = os.path.join(tmp, "comp.mou")
+    comp = (
+        'import "hovlib.mou"\n'
+        "struct Point { x: Int, y: Int }\n"
+        "fn area(p: Point, scale: Int) -> Int {\n"
+        "  let base: Int = p.x * p.y\n"
+        "  return base * scale\n"
+        "}\n"
+        "fn probe() -> Int {\n"
+        "  let alpha: Int = 1\n"
+        "  let alpine = alpha + 1\n"
+        "  if alpha > 0 {\n"
+        "    let beta = alpha\n"
+        "    return beta + al\n"
+        "  }\n"
+        "  return be\n"
+        "}\n"
+        "fn shadow_probe() -> Int {\n"
+        "  let item: Int = 9\n"
+        "  if item > 0 {\n"
+        '    let item: Str = "x"\n'
+        "    return item.len + it\n"
+        "  }\n"
+        "  return item\n"
+        "}\n"
+        "fn members2() -> Int { return str.fi }\n"
+        "fn members3() -> Int { return list.pu }\n"
+        "fn shadow_mod() -> Int {\n"
+        "  let str: Int = 1\n"
+        "  return str.fi\n"
+        "}\n"
+        "fn field_probe(p: Point) -> Int { return p.x }\n"
+        'fn text_probe() -> Str { return "al" }\n'
+        "// al\n")
+    open(comp_path, "w").write(comp)
+    comp_uri = uri_of(comp_path)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": comp_uri, "languageId": "moulang",
+        "version": 1, "text": comp}})
+    c.diags_for(comp_uri)
+
+    def cpos(text, needle, occ=1, offset=None):
+        if offset is None:
+            offset = len(needle)
+        seen = 0
+        for li, line in enumerate(text.split("\n")):
+            start = 0
+            while True:
+                j = line.find(needle, start)
+                if j < 0:
+                    break
+                seen += 1
+                if seen == occ:
+                    return {"line": li, "character": j + offset}
+                start = j + 1
+        raise AssertionError("needle %r occ %d" % (needle, occ))
+
+    def comp_at(pos, uri=None):
+        r = c.request("textDocument/completion", {
+            "textDocument": {"uri": uri or comp_uri},
+            "position": pos})
+        return r.get("result")
+
+    def labels(items):
+        return [i["label"] for i in items or []]
+
+    items = comp_at(cpos(comp, "return beta + al"))
+    by_label = {i["label"]: i for i in items or []}
+    check("completion-locals-prefix",
+          sorted(labels(items)) == ["alpha", "alpine"]
+          and by_label["alpha"]["kind"] == 6
+          and "let alpha: Int" in by_label["alpha"]["detail"],
+          str(items))
+    items = comp_at(cpos(comp, "return beta + "))
+    labs = labels(items)
+    check("completion-scope-and-sources",
+          all(x in labs for x in
+              ["alpha", "alpine", "beta", "area", "Point",
+               "twice", "Lib", "deep", "str", "Int", "return"])
+          and len(labs) == len(set(labs)), str(labs))
+    items = comp_at(cpos(comp, "return be", 2))  # not "return beta"
+    check("completion-out-of-scope", items == [], str(items))
+    items = comp_at(cpos(comp, "item.len + it"))
+    check("completion-shadow-dedup",
+          labels(items) == ["item"]
+          and "let item: Str" in items[0]["detail"], str(items))
+    items = comp_at(cpos(comp, "str.fi", 1))
+    check("completion-module-members-prefix",
+          labels(items) == ["find"]
+          and items[0]["detail"] == "str.find"
+          and items[0]["kind"] == 3, str(items))
+    items = comp_at(cpos(comp, "list.pu"))
+    check("completion-module-other",
+          labels(items) == ["push"], str(items))
+    items = comp_at(cpos(comp, "str.fi", 2))
+    check("completion-module-shadowed-by-local",
+          items == [], str(items))
+    items = comp_at(cpos(comp, "return p.x"))
+    check("completion-field-empty", items == [], str(items))
+    items = comp_at(cpos(comp, '"al"', 1, 3))
+    check("completion-string-empty", items == [], str(items))
+    items = comp_at(cpos(comp, "// al"))
+    check("completion-comment-empty", items == [], str(items))
+    check("completion-unopened-empty",
+          comp_at({"line": 0, "character": 0}, ghost) == [])
+
+    # just-typed "str." leaves the document syntax-invalid;
+    # member completion must still answer in full
+    mod_path = os.path.join(tmp, "mod.mou")
+    mod_src = "fn members() -> Int {\n  return str.\n}\n"
+    open(mod_path, "w").write(mod_src)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(mod_path), "languageId": "moulang",
+        "version": 1, "text": mod_src}})
+    c.diags_for(uri_of(mod_path))
+    items = comp_at(cpos(mod_src, "str."), uri_of(mod_path))
+    check("completion-module-members-invalid-doc",
+          sorted(labels(items)) == sorted(
+              ["find", "slice", "byte_at", "intern", "copy",
+               "to_int", "split", "trim", "contains", "to_float",
+               "join", "replace", "lower", "upper", "starts_with",
+               "ends_with", "split_whitespace", "pad_left",
+               "pad_right", "repeat", "format", "char_len",
+               "char_slice"]), str(items))
+    # half an identifier at EOF (unclosed fn): degraded token
+    # scan still offers top-level declaration names
+    deg_path = os.path.join(tmp, "deg.mou")
+    deg_src = ("fn helper() -> Int { return 1 }\n"
+               "fn f() -> Int { return hel")
+    open(deg_path, "w").write(deg_src)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(deg_path), "languageId": "moulang",
+        "version": 1, "text": deg_src}})
+    c.diags_for(uri_of(deg_path))
+    items = comp_at({"line": 1,
+                     "character": len(deg_src.split("\n")[1])},
+                    uri_of(deg_path))
+    check("completion-degraded-top-level",
+          "helper" in labels(items), str(items))
+
+    ref_path = os.path.join(tmp, "ref.mou")
+    ref = (
+        'import "hovlib.mou"\n'
+        "struct Point { x: Int, y: Int }\n"
+        "fn area(p: Point) -> Int { return p.x * p.y }\n"
+        "fn use_area() -> Int {\n"
+        "  let pt = Point { x: 3, y: 4 }\n"
+        "  return area(pt) + area(pt) + twice(area(pt))\n"
+        "}\n"
+        "fn shadow_ref() -> Int {\n"
+        "  let value: Int = 1\n"
+        "  if value > 0 {\n"
+        '    let value: Str = "v"\n'
+        "    return value.len\n"
+        "  }\n"
+        "  return value\n"
+        "}\n"
+        "fn field_ref() -> Int {\n"
+        "  let area: Int = 5\n"
+        "  let pt = Point { x: area, y: 1 }\n"
+        "  return pt.x + area\n"
+        "}\n")
+    open(ref_path, "w").write(ref)
+    ref_uri = uri_of(ref_path)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ref_uri, "languageId": "moulang",
+        "version": 1, "text": ref}})
+    c.diags_for(ref_uri)
+
+    def refs_at(pos, include, uri=None):
+        r = c.request("textDocument/references", {
+            "textDocument": {"uri": uri or ref_uri},
+            "position": pos,
+            "context": {"includeDeclaration": include}})
+        return r.get("result")
+
+    def loc_key(loc):
+        return (loc["uri"], loc["range"]["start"]["line"],
+                loc["range"]["start"]["character"],
+                loc["range"]["end"]["character"])
+
+    def loc_texts(locs, text):
+        lines = text.split("\n")
+        return [lines[l["range"]["start"]["line"]]
+                [l["range"]["start"]["character"]:
+                 l["range"]["end"]["character"]]
+                for l in locs or [] if l["uri"] == ref_uri]
+
+    decl_pos = cpos(ref, "fn area", 1, 4)
+    uses = refs_at(decl_pos, False)
+    check("references-fn-uses",
+          len(uses or []) == 3
+          and loc_texts(uses, ref) == ["area"] * 3
+          and all(l["range"]["start"]["line"] == 5
+                  for l in uses), str(uses))
+    with_decl = refs_at(decl_pos, True)
+    check("references-include-declaration",
+          len(with_decl or []) == 4
+          and (ref_uri, 2, 3, 7) in [loc_key(l)
+                                     for l in with_decl],
+          str(with_decl))
+    from_use = refs_at(cpos(ref, "return area", 1, 8), False)
+    check("references-from-use",
+          sorted(map(loc_key, from_use or []))
+          == sorted(map(loc_key, uses or [])), str(from_use))
+    inner = refs_at(cpos(ref, "return value.len", 1, 8), True)
+    check("references-local-shadow-inner",
+          len(inner or []) == 2
+          and sorted(l["range"]["start"]["line"]
+                     for l in inner) == [10, 11]
+          and loc_texts(inner, ref) == ["value", "value"],
+          str(inner))
+    outer = refs_at(cpos(ref, "return value", 2, 8), False)
+    check("references-local-shadow-outer",
+          len(outer or []) == 2
+          and sorted(l["range"]["start"]["line"]
+                     for l in outer) == [9, 13], str(outer))
+    imp = refs_at(cpos(ref, "twice", 1, 2), False)
+    imp_decl = refs_at(cpos(ref, "twice", 1, 2), True)
+    check("references-import-symbol",
+          len(imp or []) == 1
+          and loc_texts(imp, ref) == ["twice"]
+          and len(imp_decl or []) == 2
+          and loc_key(imp_decl[0])
+          == (uri_of(hovlib_path), 2, 3, 8),
+          "%s %s" % (imp, imp_decl))
+    struct_refs = refs_at(cpos(ref, "let pt = Point", 1, 10),
+                          False)
+    check("references-struct",
+          len(struct_refs or []) == 3
+          and loc_texts(struct_refs, ref) == ["Point"] * 3,
+          str(struct_refs))
+    check("references-field-empty",
+          refs_at(cpos(ref, "pt.x", 1, 3), True) == [])
+    check("references-unknown-empty",
+          refs_at(nope_pos, True, uri_of(unk_path)) == [])
+    check("references-unopened-empty",
+          refs_at({"line": 0, "character": 0}, True, ghost) == [])
+    check("references-string-empty",
+          refs_at(pos_of("area", 2), True, hov_uri) == [])
+
     # unknown request -> -32601; unknown notification ignored;
     # server still alive afterwards (multi-doc survival incl. bad)
-    r = c.request("textDocument/completion", {"textDocument": {
+    r = c.request("textDocument/rename", {"textDocument": {
         "uri": uri_of(good_path)}, "position": {"line": 0,
                                                 "character": 0}})
     check("unknown-method-error",

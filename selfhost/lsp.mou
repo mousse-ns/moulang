@@ -4,8 +4,9 @@
 // from the true lexer/parser/sema (imports resolved from disk
 // under the same constraints as the CLI; the main document is
 // the in-memory text), formatting via the fmt core, and
-// documentSymbol for top-level program/struct/fn, and (v1.10)
-// hover + go-to-definition.
+// documentSymbol for top-level program/struct/fn, (v1.10)
+// hover + go-to-definition, and (v1.11) completion +
+// references.
 //
 // Diagnostics are captured as values (cap=1 threaded through
 // lexer/parser/loader/sema, see common.mou Diag), never by
@@ -35,7 +36,7 @@ struct LDoc { uri: Str, path: Str, text: Str, version: Int,
 struct LSt { docs: List<LDoc>, initialized: Int, shutdown: Int }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.10.0" }
+fn ls_version() -> Str { return "1.11.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {
@@ -55,6 +56,11 @@ fn ls_jint(j: Json, key: Str) -> Result<Int, Err> {
   let v = ls_jget(j, key)?
   if json.type_of(v) != "int" { return ok(0) }
   return json.as_int(v)
+}
+fn ls_jbool(j: Json, key: Str) -> Result<Bool, Err> {
+  let v = ls_jget(j, key)?
+  if json.type_of(v) != "bool" { return ok(false) }
+  return json.as_bool(v)
 }
 fn ls_obj1(k1: Str, v1: Json) -> Result<Json, Err> {
   return json.put(json.object(), k1, v1)
@@ -1062,6 +1068,495 @@ fn ls_location_json(hit: LHit) -> Result<Json, Err> {
   return ok(o)
 }
 
+// ---------- completion & references (v1.11) ----------
+// Completion is prefix-filtered server-side and deduplicated
+// by label, innermost binding first: locals visible at the
+// cursor (the same ls_env_walk scope walk as hover, so
+// shadowing and declaration-after-use match the language),
+// same-file top-level fn/struct/program, imported (transitive)
+// top-level fn/struct via the loader's merged declarations,
+// stdlib module names, builtin constructors/types, keywords.
+// Detail is the declaration as written (one line), "stdlib
+// module", "builtin type", or "keyword"; no inferred type is
+// invented. Cursor right after "<module>." (or with a partial
+// member prefix) completes only that module's members; the
+// member table mirrors sema's sm_check_module_call dispatch
+// exactly, detail is "<module>.<member>". A local shadowing
+// the module name suppresses member completion (field/method
+// completion is not offered: after any other "." the result
+// is []). Typing usually leaves the document syntax-invalid
+// ("str." just typed, half an identifier at EOF), so when
+// lex/parse fails completion degrades to a token scan:
+// top-level fn/struct/program names seen in the file plus
+// modules/builtins/keywords, and module members still work;
+// locals and imports need a parse and are absent then.
+// Inside strings/comments (source scan; f-string
+// interpolation counts as string) and after a number the
+// result is [], as for unopened documents -- [] is pinned,
+// never null.
+//
+// References resolves the cursor symbol with the same
+// ls_resolve as hover/definition, then scans the current
+// document's identifier tokens of that name and re-resolves
+// each through the same classify/env/top-level logic, so
+// same-name locals in other scopes, field/method names, and
+// string/comment text never match. includeDeclaration adds
+// the declaration site; for an imported symbol that is the
+// cross-file declaration Location, listed first. Uses in
+// other files are not searched (no workspace index). Unknown
+// symbol, non-identifier, syntax-invalid, and unopened
+// documents return [].
+struct LCand { label: Str, kind: Int, detail: Str }
+
+fn ls_modules() -> List<Str> {
+  return ["json", "map", "str", "list", "err", "option",
+    "result", "int", "float", "time", "re", "csv", "html",
+    "hash", "enc", "glob"]
+}
+// member names exactly as dispatched in sema.mou
+// sm_check_module_call (keep in sync when sema grows a member)
+fn ls_module_members(mod: Str) -> List<Str> {
+  if mod == "json" {
+    return ["int", "str", "float", "bool", "parse", "get",
+      "keys", "len", "as_int", "as_str", "as_float", "as_bool",
+      "stringify", "type_of", "is_null", "from_str", "from_int",
+      "from_float", "from_bool", "null", "object", "array",
+      "put", "stringify_pretty", "items", "get_int", "get_str",
+      "get_float", "get_bool"]
+  }
+  if mod == "map" {
+    return ["empty", "put", "put_in_place", "keys", "values",
+      "keys_by_value", "remove", "bump", "bump_in_place"]
+  }
+  if mod == "str" {
+    return ["find", "slice", "byte_at", "intern", "copy",
+      "to_int", "split", "trim", "contains", "to_float", "join",
+      "replace", "lower", "upper", "starts_with", "ends_with",
+      "split_whitespace", "pad_left", "pad_right", "repeat",
+      "format", "char_len", "char_slice"]
+  }
+  if mod == "list" {
+    return ["push", "sort", "sort_by", "slice", "reverse",
+      "remove", "contains", "index_of", "unique", "sum", "min",
+      "max"]
+  }
+  if mod == "err" { return ["make"] }
+  if mod == "option" {
+    return ["or", "is_some", "is_none", "unwrap"]
+  }
+  if mod == "result" { return ["is_ok", "error"] }
+  if mod == "int" { return ["to_float", "abs", "min", "max"] }
+  if mod == "float" {
+    return ["to_int", "format_fixed", "format_signed", "abs",
+      "floor", "ceil", "sqrt", "min", "max", "round"]
+  }
+  if mod == "time" {
+    return ["format", "parse", "format_offset", "parse_offset"]
+  }
+  if mod == "re" {
+    return ["find_all", "is_match", "replace", "captures",
+      "captures_borrowed", "find_captures"]
+  }
+  if mod == "csv" { return ["parse", "format_row"] }
+  if mod == "html" { return ["unescape", "strip_tags"] }
+  if mod == "hash" {
+    return ["sha256", "sha1", "md5", "hmac_sha256", "hmac_sha1"]
+  }
+  if mod == "enc" {
+    return ["base64_encode", "base64_url_encode", "hex_encode",
+      "url_encode", "base64_decode", "base64_url_decode",
+      "hex_decode", "url_decode"]
+  }
+  if mod == "glob" { return ["match"] }
+  return []
+}
+fn ls_cand_add(cands: List<LCand>, label: Str, kind: Int,
+  detail: Str, prefix: Str) -> List<LCand>
+{
+  if prefix.len > 0 && !cm_starts(label, prefix) {
+    return cands
+  }
+  mut i = 0
+  while i < cands.len {
+    if cands[i].label == label { return cands }
+    i = i + 1
+  }
+  return list.push(cands, LCand { label: label, kind: kind,
+    detail: detail })
+}
+fn ls_cand_add_all(cands: List<LCand>, labels: List<Str>,
+  kind: Int, detail: Str, prefix: Str) -> List<LCand>
+{
+  mut out = cands
+  mut i = 0
+  while i < labels.len {
+    out = ls_cand_add(out, labels[i], kind, detail, prefix)
+    i = i + 1
+  }
+  return out
+}
+fn ls_detail1(s: Str) -> Str {
+  return str.trim(str.replace(str.replace(s, "\n", " "),
+    "\r", " "))
+}
+fn ls_cands_json(cands: List<LCand>) -> Result<Json, Err> {
+  mut arr: List<Json> = []
+  mut i = 0
+  while i < cands.len {
+    mut o = json.put(json.object(), "label",
+      json.from_str(cands[i].label))?
+    o = json.put(o, "kind", json.from_int(cands[i].kind))?
+    o = json.put(o, "detail", json.from_str(cands[i].detail))?
+    arr = list.push(arr, o)
+    i = i + 1
+  }
+  return ok(json.array(arr))
+}
+fn ls_import_cands(caps: Caps, doc: LDoc, cands: List<LCand>,
+  prefix: Str) -> Result<List<LCand>, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  if doc.path.len == 0 { return ok(cands) }
+  let loaded = mn_load_program_cap(caps, doc.path, 1, doc.text,
+    1, 0)
+  if !result.is_ok(loaded) { return ok(cands) }
+  let lp = loaded?
+  let root = lp.nodes[lp.root]
+  mut files: List<Str> = []
+  mut i = 0
+  while i < root.kids.len {
+    let kid = lp.nodes[root.kids[i]]
+    if kid.file != lp.main_display &&
+      (kid.kind == 3 || kid.kind == 4) &&
+      !list.contains(files, kid.file) {
+      files = list.push(files, kid.file)
+    }
+    i = i + 1
+  }
+  mut out = cands
+  mut fi = 0
+  while fi < files.len {
+    let rd = mn_read_source(caps, files[fi], files[fi], 1)
+    if result.is_ok(rd) {
+      let text = rd?
+      let lexed = lx_lex(caps, text, files[fi], 1)
+      if lexed.diags.len == 0 {
+        let lines = str.split(text, "\n")
+        let starts = ls_line_starts(lines)
+        mut ki = 0
+        while ki < root.kids.len {
+          let kid = lp.nodes[root.kids[ki]]
+          if kid.file == files[fi] &&
+            (kid.kind == 3 || kid.kind == 4) {
+            let decl = ls_decl_build(lp.nodes, lexed.toks, text,
+              lines, starts, ls_path_uri(files[fi]),
+              root.kids[ki])
+            mut kind = 3
+            if kid.kind == 4 { kind = 22 }
+            out = ls_cand_add(out, decl.name, kind,
+              ls_detail1(decl.hover), prefix)
+          }
+          ki = ki + 1
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  return ok(out)
+}
+fn ls_ident_byte(c: Int) -> Bool {
+  return cm_is_alnum(c) || c == 95
+}
+// 1 when the byte offset sits inside a string literal or a
+// // comment (f-string interpolation counts as string)
+fn ls_in_string_comment(text: Str, offset: Int) -> Int {
+  mut state = 0
+  mut i = 0
+  while i < offset && i < text.len {
+    let c = str.byte_at(text, i)
+    if state == 1 {
+      if c == 10 { state = 0 }
+    } else {
+      if state == 2 {
+        if c == 92 {
+          i = i + 1
+        } else {
+          if c == 34 || c == 10 { state = 0 }
+        }
+      } else {
+        if c == 34 {
+          state = 2
+        } else {
+          if c == 47 && i + 1 < text.len &&
+            str.byte_at(text, i + 1) == 47 {
+            state = 1
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  if state == 0 { return 0 }
+  return 1
+}
+fn ls_completion(caps: Caps, doc: LDoc, line0: Int, char0: Int)
+  -> Result<Json, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let lines = str.split(doc.text, "\n")
+  if line0 < 0 || line0 >= lines.len {
+    return ok(json.array([]))
+  }
+  let byte_col = ls_byte_col(lines[line0], char0)
+  if byte_col < 0 { return ok(json.array([])) }
+  let starts = ls_line_starts(lines)
+  let offset = starts[line0] + byte_col - 1
+  if ls_in_string_comment(doc.text, offset) == 1 {
+    return ok(json.array([]))
+  }
+  mut pstart = offset
+  while pstart > 0 &&
+    ls_ident_byte(str.byte_at(doc.text, pstart - 1)) {
+    pstart = pstart - 1
+  }
+  let prefix = str.slice(doc.text, pstart, offset)
+  if prefix.len > 0 && cm_is_digit(str.byte_at(prefix, 0)) {
+    return ok(json.array([]))
+  }
+  if prefix.len == 0 && offset > 0 {
+    let prev = str.byte_at(doc.text, offset - 1)
+    if prev != 46 && !str.contains("([{,;:=<>+-*/%!?&| \t\r\n",
+      str.slice(doc.text, offset - 1, offset)) {
+      return ok(json.array([]))
+    }
+  }
+  // "<module>." member context (record-update "..base" is a
+  // plain identifier, any other "." is field/method: no offer)
+  mut mod_name = ""
+  if pstart > 0 && str.byte_at(doc.text, pstart - 1) == 46 &&
+    !(pstart > 1 && str.byte_at(doc.text, pstart - 2) == 46) {
+    mut mstart = pstart - 1
+    while mstart > 0 &&
+      ls_ident_byte(str.byte_at(doc.text, mstart - 1)) {
+      mstart = mstart - 1
+    }
+    let seg = str.slice(doc.text, mstart, pstart - 1)
+    if seg.len == 0 || cm_is_digit(str.byte_at(seg, 0)) ||
+      (mstart > 0 && str.byte_at(doc.text, mstart - 1) == 46) ||
+      !list.contains(ls_modules(), seg) {
+      return ok(json.array([]))
+    }
+    mod_name = seg
+  }
+  mut display = doc.path
+  if display.len == 0 { display = "<untitled>" }
+  let lexed = lx_lex(caps, doc.text, display, 1)
+  let toks = lexed.toks
+  mut nodes: List<Node> = []
+  mut root_idx = 0
+  mut parse_ok = false
+  if lexed.diags.len == 0 && toks.len > 0 {
+    let parsed = ps_file(caps, toks,
+      PS { pos: 0, nodes: [], fors: 0, end: toks.len - 1,
+      cap: 1, diags: [] })
+    if parsed.ps.diags.len == 0 {
+      parse_ok = true
+      nodes = parsed.ps.nodes
+      root_idx = parsed.node
+    }
+  }
+  let cursor_col = byte_col - prefix.len
+  if mod_name.len > 0 {
+    if parse_ok {
+      let eof = toks[toks.len - 1]
+      let env = ls_env_walk(nodes, toks, doc.text, lines, starts,
+        doc.uri, root_idx, line0 + 1, cursor_col, [],
+        LPos { line: eof.line, col: eof.col + 1 })
+      mut i = 0
+      while i < env.decls.len {
+        if env.decls[i].name == mod_name {
+          return ok(json.array([]))
+        }
+        i = i + 1
+      }
+    }
+    mut cands: List<LCand> = []
+    let members = ls_module_members(mod_name)
+    mut mi = 0
+    while mi < members.len {
+      cands = ls_cand_add(cands, members[mi], 3,
+        mod_name + "." + members[mi], prefix)
+      mi = mi + 1
+    }
+    return ls_cands_json(cands)
+  }
+  mut cands: List<LCand> = []
+  if parse_ok {
+    let eof = toks[toks.len - 1]
+    let env = ls_env_walk(nodes, toks, doc.text, lines, starts,
+      doc.uri, root_idx, line0 + 1, cursor_col, [],
+      LPos { line: eof.line, col: eof.col + 1 })
+    mut j = env.decls.len - 1
+    while j >= 0 {
+      cands = ls_cand_add(cands, env.decls[j].name, 6,
+        ls_detail1(env.decls[j].hover), prefix)
+      j = j - 1
+    }
+    let root = nodes[root_idx]
+    mut i = 0
+    while i < root.kids.len {
+      let kid = nodes[root.kids[i]]
+      if kid.kind == 3 || kid.kind == 4 ||
+        (kid.kind == 0 && kid.text != "<file>") {
+        let decl = ls_decl_build(nodes, toks, doc.text, lines,
+          starts, doc.uri, root.kids[i])
+        mut kind = 3
+        if kid.kind == 4 { kind = 22 }
+        if kid.kind == 0 { kind = 9 }
+        cands = ls_cand_add(cands, decl.name, kind,
+          ls_detail1(decl.hover), prefix)
+      }
+      i = i + 1
+    }
+    cands = ls_import_cands(caps, doc, cands, prefix)?
+  } else {
+    // degraded: top-level declaration names from the token
+    // stream (fn/struct/program keyword + following identifier)
+    mut i = 0
+    while i + 1 < toks.len {
+      let k = toks[i].kind
+      if (k == 8 || k == 22 || k == 5) && toks[i + 1].kind == 1 {
+        mut kind = 3
+        if k == 22 { kind = 22 }
+        if k == 5 { kind = 9 }
+        cands = ls_cand_add(cands, toks[i + 1].text, kind,
+          toks[i].text + " " + toks[i + 1].text, prefix)
+      }
+      i = i + 1
+    }
+  }
+  cands = ls_cand_add_all(cands, ls_modules(), 9,
+    "stdlib module", prefix)
+  cands = ls_cand_add_all(cands, ["ok", "some", "none"], 4,
+    "builtin constructor", prefix)
+  cands = ls_cand_add(cands, "unit", 21, "builtin value",
+    prefix)
+  cands = ls_cand_add_all(cands,
+    ["Int", "Float", "Bool", "Str", "Bytes", "Unit", "List",
+    "Map", "Option", "Result", "Err", "Net", "IoRead",
+    "IoWrite", "IoReadDir", "IoWriteDir", "Clock", "Rand",
+    "Proc", "Args", "Caps", "Response", "ProcResult", "Sys",
+    "Json", "Reader", "Writer", "AtomicWriter", "Lock",
+    "NetSession", "Pager"], 7, "builtin type", prefix)
+  cands = ls_cand_add_all(cands,
+    ["fn", "if", "in", "let", "mut", "for", "caps", "else",
+    "true", "while", "false", "break", "budget", "return",
+    "ensure", "struct", "import", "program", "require",
+    "ensures", "effects", "requires", "continue"], 14,
+    "keyword", prefix)
+  return ls_cands_json(cands)
+}
+fn ls_same_decl(a: LDecl, b: LDecl) -> Bool {
+  return a.found == 1 && b.found == 1 && a.uri == b.uri &&
+    a.line == b.line && a.sc == b.sc
+}
+fn ls_loc_json(uri: Str, line: Int, sc: Int, ec: Int)
+  -> Result<Json, Err>
+{
+  mut o = json.put(json.object(), "uri", json.from_str(uri))?
+  o = json.put(o, "range", ls_range(line, sc, line, ec)?)?
+  return ok(o)
+}
+fn ls_references(caps: Caps, doc: LDoc, line0: Int,
+  char0: Int, include_decl: Int) -> Result<Json, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let hit = ls_resolve(caps, doc, line0, char0)?
+  if hit.decl.found == 0 { return ok(json.array([])) }
+  let target = hit.decl
+  let lines = str.split(doc.text, "\n")
+  let starts = ls_line_starts(lines)
+  mut display = doc.path
+  if display.len == 0 { display = "<untitled>" }
+  let lexed = lx_lex(caps, doc.text, display, 1)
+  if lexed.diags.len > 0 { return ok(json.array([])) }
+  let toks = lexed.toks
+  let parsed = ps_file(caps, toks,
+    PS { pos: 0, nodes: [], fors: 0, end: toks.len - 1,
+    cap: 1, diags: [] })
+  if parsed.ps.diags.len > 0 { return ok(json.array([])) }
+  let nodes = parsed.ps.nodes
+  let eof = toks[toks.len - 1]
+  mut arr: List<Json> = []
+  if include_decl == 1 && target.uri != doc.uri {
+    arr = list.push(arr, ls_loc_json(target.uri, target.line,
+      target.sc, target.ec)?)
+  }
+  mut i = 0
+  while i < toks.len {
+    let t = toks[i]
+    if t.kind == 1 && t.text == target.name {
+      let src = str.slice(doc.text,
+        ls_offset(starts, t.line, t.col),
+        ls_offset(starts, t.line, t.col) + t.text.len)
+      if src == t.text {
+        let class = ls_classify(nodes, toks, doc.text, lines,
+          starts, doc.uri, i)
+        mut matched = false
+        if class.kind == 2 {
+          if include_decl == 1 &&
+            ls_same_decl(class.decl, target) {
+            matched = true
+          }
+        } else {
+          if class.kind == 3 {
+            let d = ls_top_same(nodes, toks, doc.text, lines,
+              starts, doc.uri, parsed.node, t.text, 1)
+            if d.found == 1 {
+              matched = ls_same_decl(d, target)
+            } else {
+              if target.uri != doc.uri { matched = true }
+            }
+          }
+          if class.kind == 0 {
+            let env = ls_env_walk(nodes, toks, doc.text, lines,
+              starts, doc.uri, parsed.node, t.line, t.col, [],
+              LPos { line: eof.line, col: eof.col + 1 })
+            mut d = ls_no_decl()
+            mut j = env.decls.len - 1
+            while j >= 0 && d.found == 0 {
+              if env.decls[j].name == t.text {
+                d = env.decls[j]
+              }
+              j = j - 1
+            }
+            if d.found == 0 {
+              d = ls_top_same(nodes, toks, doc.text, lines,
+                starts, doc.uri, parsed.node, t.text, 0)
+            }
+            if d.found == 1 {
+              matched = ls_same_decl(d, target)
+            } else {
+              if target.uri != doc.uri { matched = true }
+            }
+          }
+        }
+        if matched {
+          let lt = ls_line_of(lines, t.line)
+          arr = list.push(arr, ls_loc_json(doc.uri, t.line - 1,
+            ls_utf16_col(lt, t.col),
+            ls_utf16_col(lt, t.col + t.text.len))?)
+        }
+      }
+    }
+    i = i + 1
+  }
+  return ok(json.array(arr))
+}
+
 // ---------- dispatch ----------
 fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
   effects [io.write, io.read, sys]
@@ -1099,6 +1594,12 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
     caps_o = json.put(caps_o, "hoverProvider",
       json.from_bool(true))?
     caps_o = json.put(caps_o, "definitionProvider",
+      json.from_bool(true))?
+    let trig = json.array([json.from_str(".")])
+    let comp = json.put(json.object(), "triggerCharacters",
+      trig)?
+    caps_o = json.put(caps_o, "completionProvider", comp)?
+    caps_o = json.put(caps_o, "referencesProvider",
       json.from_bool(true))?
     mut info = json.put(json.object(), "name",
       json.from_str("moulang-lsp"))?
@@ -1182,6 +1683,31 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
       } else {
         ls_respond(caps, id, ls_location_json(hit)?)?
       }
+    }
+    return ok(LSR { st: st, exit_code: -1 })
+  }
+  if method == "textDocument/completion" ||
+    method == "textDocument/references" {
+    let td = ls_jget(params, "textDocument")?
+    let uri = ls_jstr(td, "uri")?
+    let idx = ls_find_doc(st, uri)
+    if idx < 0 {
+      ls_respond(caps, id, json.array([]))?
+      return ok(LSR { st: st, exit_code: -1 })
+    }
+    let pos = ls_jget(params, "position")?
+    if method == "textDocument/completion" {
+      ls_respond(caps, id, ls_completion(caps, st.docs[idx],
+        ls_jint(pos, "line")?, ls_jint(pos, "character")?)?)?
+    } else {
+      let ctx = ls_jget(params, "context")?
+      mut include_decl = 0
+      if ls_jbool(ctx, "includeDeclaration")? {
+        include_decl = 1
+      }
+      ls_respond(caps, id, ls_references(caps, st.docs[idx],
+        ls_jint(pos, "line")?, ls_jint(pos, "character")?,
+        include_decl)?)?
     }
     return ok(LSR { st: st, exit_code: -1 })
   }

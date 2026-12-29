@@ -31,8 +31,9 @@ record update、program/budget/caps 块不展开；作者断行其余保留
 语言服务器：`./mouc lsp`（stdio，JSON-RPC，Content-Length 分帧；
 无参数，多余参数 usage 退出 2）。极简 LSP：initialize
 （textDocumentSync=1 全量同步、documentFormattingProvider、
-documentSymbolProvider、hoverProvider、definitionProvider，
-serverInfo 带版本）、initialized、
+documentSymbolProvider、hoverProvider、definitionProvider、
+completionProvider（triggerCharacters ["."]）、
+referencesProvider，serverInfo 带版本）、initialized、
 shutdown（回 null，之后请求回 -32600）、exit（shutdown 后
 退出 0，未 shutdown 为 1）、未知请求 -32601、未知通知与
 $/cancelRequest 忽略、initialize 前请求 -32002。
@@ -60,10 +61,31 @@ param/let/mut 写明类型标注、for 变量），definition 返回
 单个 Location（声明名字 range，跨文件带该文件 URI）；
 字段/方法/effect 名、字符串/注释内、未知符号、非标识符、
 未打开文档、语法无效文档都返回 null。
+textDocument/completion（v1.11）：标识符位置返回候选数组
+（label/kind/detail），来源为光标处作用域内局部（参数/
+let/mut/for，遮蔽与声明后可见与语言一致）、同文件顶层
+fn/struct/program、import（含传递）顶层 fn/struct、
+stdlib 模块名、内置构造器（ok/some/none/unit）与类型名、
+关键字；服务端按当前词前缀过滤、同名去重（内层遮蔽
+外层只留内层），detail 为声明原文一行/模块名/内置/
+关键字，不给推断类型。光标紧跟「模块名.」或带部分前缀
+时只返回该模块成员（成员表与 sema 分发一致，detail 为
+「模块.成员」）；局部遮蔽模块名、字段/方法位置（非模块
+段的「.」后）回空数组。文档语法无效（打字中）退化为
+token 扫描：顶层声明名 + 模块/内置/关键字，模块成员
+照常，局部与 import 候选缺席。字符串/注释内（f-string
+插值按字符串）、数字后、未打开文档回空数组 []。
+textDocument/references（v1.11）：返回符号在当前文档内
+的全部使用处 Location 数组，判定同一符号走与 hover/
+definition 相同的解析（同名不同作用域不误报，字段/
+方法/字符串/注释不算）；context.includeDeclaration 为
+true 时含声明处，import 符号含跨文件声明 Location（排
+首位）；跨文件使用处不查（无 workspace 索引）。未知
+符号/非标识符/未打开/语法无效回空数组 []。
 file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
 -32700 并继续服务；缺失/非法/超大（>16MiB）Content-Length
-为不可恢复分帧错误，回 -32700 后以 1 退出。无 completion/
-references、无增量同步，单线程顺序处理；
+为不可恢复分帧错误，回 -32700 后以 1 退出。无 rename、
+无增量同步，单线程顺序处理；
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。

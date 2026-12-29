@@ -5,6 +5,35 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.11.0 — 2026-12-29（LSP completion + references）
+
+每日进化第九期，执行 v1.10 留的 LSP 输项。`mouc lsp` 新增
+textDocument/completion 与 textDocument/references，
+capabilities 声明 completionProvider（triggerCharacters
+["."]）与 referencesProvider。completion 候选来自光标处
+作用域内局部（复用 hover 的作用域行走，遮蔽与可见性与
+语言一致）、同文件与 import（含传递）顶层 fn/struct/
+program、stdlib 模块名、内置构造器/类型、关键字，服务端
+按前缀过滤、同名去重，detail 给声明原文（不编造推断
+类型）；「模块名.」后只补该模块成员，成员表与 sema
+sm_check_module_call 分发表逐项一致（16 模块 122 成员）。
+打字中文档语法无效时退化为 token 扫描（顶层声明名 +
+模块/内置/关键字，模块成员照常），字符串/注释内、数字
+后、字段位置、未打开文档回空数组。references 用与
+hover/definition 相同的解析逐个复核当前文档同名
+标识符，遮蔽不串、字段/方法/字符串/注释不算；
+includeDeclaration=true 时含声明处，import 符号含跨文件
+声明 Location。权限面不扩、语言面/语义/诊断/CLI 零
+变化、bootstrap 不动。
+
+证据：tests/run_lsp.py 新增 25 项（补全来源/遮蔽/模块
+成员含语法无效状态/退化、references 遮蔽与 import 与
+includeDeclaration、空数组情形），LSP 套件 78 PASS；
+make test 全绿（684 PASS），make selfhost A==B 292/0。
+输项：无 rename；references 只当前文档；completion 无
+字段/方法补全与推断类型，语法无效时无局部/import
+候选。
+
 ## v1.10.0 — 2026-12-28（LSP hover + go-to-definition）
 
 每日进化第八期，执行 v1.6 留的 LSP 输项。`mouc lsp` 新增
