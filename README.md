@@ -51,20 +51,20 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ./mouc build examples/hello.mou -o build/hello
 ./mouc build --backend=asm examples/hello.mou -o build/hello  # 只调 as/ld
 ./mouc fmt --check selfhost/*.mou   # 格式化检查（-w 原地写回，- 读 stdin）
-./mouc lsp                          # 语言服务器（stdio，LSP：诊断/格式化/符号/hover/定义/补全/引用）
+./mouc lsp                          # 语言服务器（stdio，LSP：诊断/格式化/符号/hover/定义/补全/引用/重命名）
 ./mouc vendor [--check]             # 依赖 vendoring + 哈希锁（mou.json -> vendor/）
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.11.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.12.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.11.0-linux-x86_64.tar.gz`）：
+`moulang-1.12.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.11.0-linux-x86_64/
+moulang-1.12.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,12 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.12.0（2026-12-30）：LSP rename——prepareRename 返回
+{range, placeholder}，rename 返回 WorkspaceEdit 覆盖当前
+文档全部出现处（与 references 共用出现处扫描，遮蔽不串，
+caps 参数可改）；import 符号/字段/字符串内回 null，非法/
+关键字 newName 回 -32602。验收 LSP 套件 99 PASS、make
+test 全绿（705 PASS）、make selfhost A==B 292/0。
 v1.11.0（2026-12-29）：LSP completion + references——
 补全候选来自作用域内局部（遮蔽正确）、同文件与 import
 顶层声明、模块名/内置/关键字，前缀过滤同名去重；

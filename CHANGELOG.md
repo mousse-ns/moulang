@@ -5,6 +5,34 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.12.0 — 2026-12-30（LSP rename）
+
+每日进化第十期，执行 v1.11 留的 LSP 输项。`mouc lsp` 新增
+textDocument/prepareRename 与 textDocument/rename，
+capabilities 声明 renameProvider {prepareProvider: true}。
+prepareRename 在可重命名符号（同文件 fn/struct/program、
+局部 param/let/mut/for，含从使用处触发）上返回
+{range, placeholder}；rename 返回 WorkspaceEdit，edits
+覆盖当前文档内全部出现处（声明+使用），判定同一符号与
+references 共用 ls_occurrences 扫描（遮蔽不串，含
+f-string 插值、record update ..base，caps 参数这类上下文
+关键字名亦可改且不误改 program 的 caps 段；references
+同类名字此前回空数组的缺口顺带修好）。声明在 import
+文件中的符号不可 rename（跨文件不做），与字段/方法名、
+字符串/注释内、关键字、未知、未打开、语法无效一样回
+null。newName 须为合法标识符且非关键字、struct 新名须
+大写开头，非法回 -32602 不产生 edit。权限面不扩、
+语言面/语义/诊断/CLI 零变化、bootstrap 不动。
+
+证据：tests/run_lsp.py 新增 21 项（capability、prepare
+三形、fn/struct/局部/param/for/program/caps 出现处精确、
+遮蔽不串、应用 edits 后零诊断、null 情形、非法/关键字/
+struct 小写新名 -32602），LSP 套件 99 PASS；make test
+全绿（705 PASS），make selfhost A==B
+292/0。输项：rename 只当前文档、无 workspace
+索引；import 符号不可 rename；无语义冲突检测（改到
+同作用域已有名 edit 照常返回，可能重复声明或捕获）。
+
 ## v1.11.0 — 2026-12-29（LSP completion + references）
 
 每日进化第九期，执行 v1.10 留的 LSP 输项。`mouc lsp` 新增

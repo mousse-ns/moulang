@@ -33,7 +33,8 @@ record update、program/budget/caps 块不展开；作者断行其余保留
 （textDocumentSync=1 全量同步、documentFormattingProvider、
 documentSymbolProvider、hoverProvider、definitionProvider、
 completionProvider（triggerCharacters ["."]）、
-referencesProvider，serverInfo 带版本）、initialized、
+referencesProvider、renameProvider（prepareProvider=true），
+serverInfo 带版本）、initialized、
 shutdown（回 null，之后请求回 -32600）、exit（shutdown 后
 退出 0，未 shutdown 为 1）、未知请求 -32601、未知通知与
 $/cancelRequest 忽略、initialize 前请求 -32002。
@@ -82,10 +83,29 @@ definition 相同的解析（同名不同作用域不误报，字段/
 true 时含声明处，import 符号含跨文件声明 Location（排
 首位）；跨文件使用处不查（无 workspace 索引）。未知
 符号/非标识符/未打开/语法无效回空数组 []。
+textDocument/prepareRename 与 textDocument/rename
+（v1.12）：prepareRename 在可重命名符号（同文件声明的
+fn/struct/program、局部 param/let/mut/for，含从使用处
+触发）上返回 {range, placeholder}（光标 token 的 range
+与当前名）；rename 返回 WorkspaceEdit
+{changes: {<uri>: [TextEdit...]}}，edits 覆盖当前文档内
+该符号全部出现处（声明+全部使用，判定同一符号走与
+references 相同的解析，遮蔽不串，含 f-string 插值与
+record update 的 ..base），每个 edit 精确覆盖标识符。
+声明在 import 文件中的符号不可 rename（只改当前文档会
+与声明脱节，跨文件 rename 不做），与字段/方法名、字符串/
+注释内、关键字、未知符号、未打开、语法无效一样，
+prepareRename 与 rename 都回 null。newName 须为合法
+标识符（首字符字母/下划线、后续字母数字下划线，ASCII
+口径与 lexer 一致）且非关键字，struct 的新名还须大写
+开头；非法回 JSON-RPC error -32602 不产生 edit（先判
+可重命名性，不可重命名位置回 null 优先）。不做语义冲突
+检测：改到同作用域已有声明同名时 edit 照常返回，可能
+产生重复声明或遮蔽捕获。
 file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
 -32700 并继续服务；缺失/非法/超大（>16MiB）Content-Length
-为不可恢复分帧错误，回 -32700 后以 1 退出。无 rename、
-无增量同步，单线程顺序处理；
+为不可恢复分帧错误，回 -32700 后以 1 退出。无跨文件 rename、
+无 workspace 索引、无增量同步，单线程顺序处理；
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。

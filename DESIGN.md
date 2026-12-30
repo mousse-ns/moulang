@@ -1413,3 +1413,77 @@ import 候选、声明名位置与类型位置不做上下文收窄
 不变。下一步评估：摩擦项（Result.or、str.rfind、
 read_chunk 非阻塞形）、git 依赖（先场景证明）、rename，
 或 major 增量化。
+
+## v1.12.0（2026-12-30 每日进化）：LSP rename
+
+决议：执行 v1.11 节留的输项（无 rename）。场景：编辑器/
+agent 在 .mou 文件里把光标放在符号上改名，全部使用处
+一起改。验收标准先行钉死：initialize capabilities 新增
+renameProvider {prepareProvider: true}；prepareRename 在
+可重命名符号（同文件声明的 fn/struct/program、局部
+let/mut/param/for 变量，含从使用处触发）上返回
+{range, placeholder}（光标 token 的 range 与当前名，此
+形式钉死）；不可重命名位置返回 null——字段/方法名、
+字符串/注释内、关键字、未知符号、未打开文档、语法无效
+文档、以及声明在 import 文件中的符号（只改当前文档会
+与声明脱节，跨文件 rename 不做）；rename 校验 newName
+为合法标识符（与 lexer 规则一致：首字符字母/下划线、
+后续字母数字下划线，ASCII 口径）且非关键字，非法回
+JSON-RPC error -32602 不产生 edit；合法时返回
+WorkspaceEdit {changes: {<uri>: [TextEdit...]}}，edits
+覆盖当前文档内该符号全部出现处（声明+全部使用，判定
+同一符号走与 references 相同解析，遮蔽不串），每个
+edit 精确覆盖标识符；不可重命名位置 rename 回 null
+（与 prepareRename 一致）；应用 edits 后文档仍能 parse
+（测试实际应用验证）。权限面不扩（import 只走既有
+io.read_dir("/")）、语言面/语义/诊断/CLI 逐字节不变、
+bootstrap 不动。
+
+实现：selfhost/lsp.mou 把 references 的出现处扫描抽成
+ls_occurrences（当前文档内同名 token 逐个用同一套
+ls_classify + ls_env_walk + 顶层查找重新解析），
+references 与 rename 共用，判定同一符号字面同路。
+prepareRename/rename 先用 ls_resolve 定目标声明，声明
+uri 不是当前文档（import 符号）即 null。候选 token 从
+纯标识符扩到可作声明名的上下文关键字（caps/budget/
+effects/require/ensure，与 ls_resolve 的 token 口径
+一致）：classify 本就把它们的关键字用法（program 的
+budget/caps 段、effects 列表、require/ensure 语句）判
+null，所以 main 的 caps 参数可正常 rename（program 的
+caps 段不误改），references 顺带修好同类名字此前回
+空数组的缺口。LDecl 新增 nkind（声明节点 kind），
+rename 据此校验 struct 新名须大写开头（parser 硬
+要求，改小写必然 parse 失败），与标识符/关键字校验
+一起回 -32602 并说明原因；校验顺序钉死为先判可重
+命名性（不可重命名回 null 优先于 newName 非法）。
+f-string 插值与 record update 的 ..base 都是真标识符
+token，出现处自然覆盖。未知方法测试用例由 rename 改
+textDocument/documentHighlight（仍 -32601）。
+
+证据：tests/run_lsp.py 新增 21 项（renameProvider
+capability；prepareRename 的 fn 声明/使用处/局部
+{range, placeholder} 精确；rename fn 全部出现处 edits
+精确且不含同名局部、应用 edits 后打开零诊断；局部
+遮蔽内外不串；struct 全部出现处；struct 小写新名、
+非法 newName、关键字（含上下文关键字 caps）newName
+均 -32602；字段/字符串/注释/关键字/未知、未打开、
+import 符号、语法无效文档 prepare/rename 均 null；
+caps 参数 rename 不误改 program caps 段且 references
+同名可查；program/param（含契约头使用处）/for 变量
+rename；无冲突检测行为钉死），LSP 套件 99 PASS。
+make test 全绿（705 PASS、0 FAIL），make
+selfhost A==B 292/0 逐字节一致，改动的
+selfhost/lsp.mou 经 mouc fmt -w 后 --check 干净
+（selfhost/*.mou 全仓 --check 亦干净）。
+
+输项如实：rename 只当前文档（无 workspace 索引，别的
+打开文档与 import 文件里的使用处不改）；import 符号
+不可 rename（prepare/rename 回 null，跨文件 rename
+不做）；无语义冲突检测——newName 与同作用域已有声明
+同名时 edit 照常返回，可能产生重复声明（E_SEMA_008）
+或遮蔽捕获，测试钉死此行为，客户端/用户自负；字段/
+方法名不可 rename；每次请求重 lex+parse、跨文件判定
+时重跑 loader，无缓存；单线程与 600s CPU 会话上限
+不变。下一步评估：摩擦项（Result.or、str.rfind、
+read_chunk 非阻塞形）、git 依赖（先场景证明），或
+major 增量化。

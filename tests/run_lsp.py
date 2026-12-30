@@ -8,6 +8,9 @@ shadowing, imports, null cases), completion (locals,
 shadowing, imports, module members incl. syntax-invalid
 documents, degraded token scan), references (fn/struct/
 local shadowing/import/includeDeclaration, empty cases),
+rename (prepareRename, fn/struct/local/param/for/program/
+caps occurrences, shadowing, import/field/string null,
+invalid/keyword newName errors, applied edits parse),
 unknown methods, malformed JSON,
 multi-document survival, shutdown/exit codes, and a dogfood pass
 over selfhost/main.mou. Prints PASS/FAIL per check; exit 1 on any
@@ -142,12 +145,15 @@ def main():
           and caps.get("hoverProvider") is True
           and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.11.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.12.0",
           str(r))
     check("completion-references-capabilities",
           caps.get("completionProvider", {}).get(
               "triggerCharacters") == ["."]
           and caps.get("referencesProvider") is True, str(r))
+    check("rename-capability",
+          caps.get("renameProvider")
+          == {"prepareProvider": True}, str(r))
     c.notify("initialized", {})
 
     # good document: zero diagnostics
@@ -765,11 +771,168 @@ def main():
     check("references-string-empty",
           refs_at(pos_of("area", 2), True, hov_uri) == [])
 
+    # rename (v1.12): prepareRename {range, placeholder},
+    # WorkspaceEdit over the current document only, shadowing
+    # never crossed, import symbols and non-symbol positions
+    # null, invalid/keyword newName -32602
+    def prep_at(pos, uri=None):
+        r = c.request("textDocument/prepareRename", {
+            "textDocument": {"uri": uri or ref_uri},
+            "position": pos})
+        return r.get("result")
+
+    def rename_at(pos, new_name, uri=None):
+        return c.request("textDocument/rename", {
+            "textDocument": {"uri": uri or ref_uri},
+            "position": pos, "newName": new_name})
+
+    def edits_of(resp, uri):
+        changes = (resp.get("result") or {}).get("changes", {})
+        if list(changes.keys()) != [uri]:
+            return None
+        return [(e["range"]["start"]["line"],
+                 e["range"]["start"]["character"],
+                 e["range"]["end"]["character"], e["newText"])
+                for e in changes[uri]]
+
+    def occs_on(text, name, line_numbers):
+        import re as remod
+        lines = text.split("\n")
+        out = []
+        for li in line_numbers:
+            for m in remod.finditer(r"\b%s\b" % name, lines[li]):
+                out.append((li, m.start(), m.end()))
+        return out
+
+    check("prepare-rename-fn-decl",
+          prep_at(decl_pos) == {"range": rng(2, 3, 7),
+                                "placeholder": "area"},
+          str(prep_at(decl_pos)))
+    check("prepare-rename-from-use",
+          prep_at(cpos(ref, "return area", 1, 8))
+          == {"range": rng(5, 9, 13), "placeholder": "area"},
+          str(prep_at(cpos(ref, "return area", 1, 8))))
+    check("prepare-rename-local",
+          prep_at(cpos(ref, "let value: Str", 1, 6))
+          == {"range": rng(10, 8, 13), "placeholder": "value"},
+          str(prep_at(cpos(ref, "let value: Str", 1, 6))))
+    r = rename_at(cpos(ref, "return area", 1, 8), "surface")
+    want = [(li, sc, ec, "surface")
+            for li, sc, ec in occs_on(ref, "area", [2, 5])]
+    check("rename-fn-all-occurrences",
+          edits_of(r, ref_uri) == want and len(want) == 4,
+          "%s want %s" % (r, want))
+    # applying the edits yields a document that still parses
+    # and checks clean (the local `area` in field_ref and the
+    # import are untouched)
+    applied = ref
+    for li, sc, ec, new_text in sorted(
+            edits_of(r, ref_uri) or [], reverse=True):
+        lines = applied.split("\n")
+        assert lines[li][sc:ec] == "area", lines[li]
+        lines[li] = lines[li][:sc] + new_text + lines[li][ec:]
+        applied = "\n".join(lines)
+    applied_path = os.path.join(tmp, "ren_applied.mou")
+    open(applied_path, "w").write(applied)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(applied_path), "languageId": "moulang",
+        "version": 1, "text": applied}})
+    d = c.diags_for(uri_of(applied_path))
+    check("rename-applied-parses-clean",
+          d["diagnostics"] == []
+          and "fn surface(p: Point)" in applied
+          and "let area: Int = 5" in applied, str(d))
+    r_outer = rename_at(cpos(ref, "return value", 2, 8), "amount")
+    r_inner = rename_at(cpos(ref, "return value.len", 1, 8),
+                        "text")
+    check("rename-local-shadow-not-crossed",
+          edits_of(r_outer, ref_uri)
+          == [(li, sc, ec, "amount")
+              for li, sc, ec in occs_on(ref, "value", [8, 9, 13])]
+          and edits_of(r_inner, ref_uri)
+          == [(li, sc, ec, "text")
+              for li, sc, ec in occs_on(ref, "value", [10, 11])],
+          "%s %s" % (r_outer, r_inner))
+    r = rename_at(cpos(ref, "let pt = Point", 1, 10), "Coord")
+    check("rename-struct-all-occurrences",
+          edits_of(r, ref_uri)
+          == [(li, sc, ec, "Coord") for li, sc, ec
+              in occs_on(ref, "Point", [1, 2, 4, 17])],
+          str(r))
+    check("rename-struct-lowercase-error",
+          rename_at(cpos(ref, "let pt = Point", 1, 10),
+                    "coord").get("error", {}).get("code")
+          == -32602)
+    check("rename-invalid-newname-error",
+          all(rename_at(decl_pos, bad).get("error", {})
+              .get("code") == -32602
+              for bad in ["9x", "has space", "with-dash", ""]))
+    check("rename-keyword-newname-error",
+          all(rename_at(decl_pos, kw).get("error", {})
+              .get("code") == -32602
+              for kw in ["fn", "let", "caps", "requires"]))
+    check("rename-null-positions",
+          prep_at(cpos(ref, "pt.x", 1, 3)) is None
+          and rename_at(cpos(ref, "pt.x", 1, 3),
+                        "y").get("result") is None
+          and prep_at(pos_of("area", 2), hov_uri) is None
+          and prep_at(pos_of("shadow", 3), hov_uri) is None
+          and prep_at({"line": 0, "character": 1},
+                      uri_of(unk_path)) is None
+          and prep_at(nope_pos, uri_of(unk_path)) is None)
+    check("rename-unopened-null",
+          prep_at({"line": 0, "character": 0}, ghost) is None
+          and rename_at({"line": 0, "character": 0}, "x",
+                        ghost).get("result") is None)
+    check("rename-import-symbol-null",
+          prep_at(cpos(ref, "twice", 1, 2)) is None
+          and rename_at(cpos(ref, "twice", 1, 2),
+                        "double_it").get("result") is None)
+    check("rename-invalid-doc-null",
+          prep_at({"line": 0, "character": 3},
+                  uri_of(bad_path)) is None
+          and rename_at({"line": 0, "character": 3}, "g",
+                        uri_of(bad_path)).get("result") is None)
+    r = rename_at(pos_of("caps: Caps", 1, 1), "ctx", hov_uri)
+    check("rename-caps-param",
+          edits_of(r, hov_uri)
+          == [(li, sc, ec, "ctx")
+              for li, sc, ec in occs_on(hov, "caps", [31, 35])],
+          str(r))
+    refs_caps = refs_at(pos_of("caps: Caps", 1, 1), True,
+                        hov_uri)
+    check("references-contextual-name",
+          sorted(l["range"]["start"]["line"]
+                 for l in refs_caps or []) == [31, 35],
+          str(refs_caps))
+    r = rename_at(pos_of("demo", 1), "sample", hov_uri)
+    check("rename-program",
+          edits_of(r, hov_uri) == [(1, 8, 12, "sample")], str(r))
+    r = rename_at(pos_of("scale", 1), "factor", hov_uri)
+    check("rename-param-with-contracts",
+          edits_of(r, hov_uri)
+          == [(li, sc, ec, "factor")
+              for li, sc, ec in occs_on(hov, "scale", [6, 8])],
+          str(r))
+    r = rename_at(pos_of("item", 1), "elem", hov_uri)
+    check("rename-for-var",
+          edits_of(r, hov_uri)
+          == [(li, sc, ec, "elem")
+              for li, sc, ec in occs_on(hov, "item", [9, 10])],
+          str(r))
+    # recorded loss (DESIGN v1.12): no semantic conflict
+    # detection -- renaming onto an existing same-scope name
+    # returns the edits anyway
+    r = rename_at(decl_pos, "use_area")
+    check("rename-no-conflict-detection",
+          edits_of(r, ref_uri) is not None
+          and len(edits_of(r, ref_uri)) == 4, str(r))
+
     # unknown request -> -32601; unknown notification ignored;
     # server still alive afterwards (multi-doc survival incl. bad)
-    r = c.request("textDocument/rename", {"textDocument": {
-        "uri": uri_of(good_path)}, "position": {"line": 0,
-                                                "character": 0}})
+    r = c.request("textDocument/documentHighlight",
+                  {"textDocument": {"uri": uri_of(good_path)},
+                   "position": {"line": 0, "character": 0}})
     check("unknown-method-error",
           r.get("error", {}).get("code") == -32601, str(r))
     c.notify("workspace/didChangeConfiguration", {"settings": {}})

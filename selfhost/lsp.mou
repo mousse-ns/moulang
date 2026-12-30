@@ -5,8 +5,9 @@
 // under the same constraints as the CLI; the main document is
 // the in-memory text), formatting via the fmt core, and
 // documentSymbol for top-level program/struct/fn, (v1.10)
-// hover + go-to-definition, and (v1.11) completion +
-// references.
+// hover + go-to-definition, (v1.11) completion +
+// references, and (v1.12) rename (prepareRename + rename,
+// current document only).
 //
 // Diagnostics are captured as values (cap=1 threaded through
 // lexer/parser/loader/sema, see common.mou Diag), never by
@@ -36,7 +37,7 @@ struct LDoc { uri: Str, path: Str, text: Str, version: Int,
 struct LSt { docs: List<LDoc>, initialized: Int, shutdown: Int }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.11.0" }
+fn ls_version() -> Str { return "1.12.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {
@@ -509,7 +510,7 @@ fn ls_formatting(caps: Caps, doc: LDoc) -> Result<Json, Err>
 // markdown code block; unknown symbol, non-identifier, syntax-
 // invalid document, and unopened document all return null.
 struct LDecl { found: Int, name: Str, hover: Str, uri: Str,
-  line: Int, sc: Int, ec: Int }
+  line: Int, sc: Int, ec: Int, nkind: Int }
 struct LEnv { decls: List<LDecl> }
 struct LClass { kind: Int, decl: LDecl }
 struct LPos { line: Int, col: Int }
@@ -517,7 +518,7 @@ struct LHit { decl: LDecl, tline: Int, tsc: Int, tec: Int }
 
 fn ls_no_decl() -> LDecl {
   return LDecl { found: 0, name: "", hover: "", uri: "",
-    line: 0, sc: 0, ec: 0 }
+    line: 0, sc: 0, ec: 0, nkind: 0 }
 }
 fn ls_before(l1: Int, c1: Int, l2: Int, c2: Int) -> Bool {
   if l1 != l2 { return l1 < l2 }
@@ -622,11 +623,11 @@ fn ls_type_text(nodes: List<Node>, idx: Int) -> Str {
   return out + ">"
 }
 fn ls_make_decl(name: Str, hover: Str, uri: Str, lines: List<Str>,
-  nline: Int, ncol: Int) -> LDecl {
+  nkind: Int, nline: Int, ncol: Int) -> LDecl {
   let lt = ls_line_of(lines, nline)
   return LDecl { found: 1, name: name, hover: hover, uri: uri,
     line: nline - 1, sc: ls_utf16_col(lt, ncol),
-    ec: ls_utf16_col(lt, ncol + name.len) }
+    ec: ls_utf16_col(lt, ncol + name.len), nkind: nkind }
 }
 // declaration record for a fn/struct/program/param/let node;
 // text/lines/starts/toks describe the file the node came from
@@ -640,7 +641,7 @@ fn ls_decl_build(nodes: List<Node>, toks: List<Tok>, text: Str,
     if n.kids.len > 0 {
       hover = hover + ": " + ls_type_text(nodes, n.kids[0])
     }
-    return ls_make_decl(n.text, hover, uri, lines, n.line, n.col)
+    return ls_make_decl(n.text, hover, uri, lines, n.kind, n.line, n.col)
   }
   if n.kind == 9 {
     let kw = str.slice(text, ls_offset(starts, n.line, n.col),
@@ -654,7 +655,7 @@ fn ls_decl_build(nodes: List<Node>, toks: List<Tok>, text: Str,
       }
       i = i + 1
     }
-    return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+    return ls_make_decl(n.text, hover, uri, lines, n.kind, np.line, np.col)
   }
   if n.kind == 3 {
     let np = ls_name_pos(text, starts, n.line, n.col, 2)
@@ -666,7 +667,7 @@ fn ls_decl_build(nodes: List<Node>, toks: List<Tok>, text: Str,
         ls_offset(starts, body.line, body.col)))
       if slice.len > 0 { hover = slice }
     }
-    return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+    return ls_make_decl(n.text, hover, uri, lines, n.kind, np.line, np.col)
   }
   mut kwlen = 6
   if n.kind == 0 { kwlen = 7 }
@@ -699,7 +700,7 @@ fn ls_decl_build(nodes: List<Node>, toks: List<Tok>, text: Str,
       if slice.len > 0 { hover = slice }
     }
   }
-  return ls_make_decl(n.text, hover, uri, lines, np.line, np.col)
+  return ls_make_decl(n.text, hover, uri, lines, n.kind, np.line, np.col)
 }
 // classify the cursor token: 0 identifier use, 1 null,
 // 2 declaration site (decl set), 3 type/struct-literal name
@@ -1469,36 +1470,43 @@ fn ls_loc_json(uri: Str, line: Int, sc: Int, ec: Int)
   o = json.put(o, "range", ls_range(line, sc, line, ec)?)?
   return ok(o)
 }
-fn ls_references(caps: Caps, doc: LDoc, line0: Int,
-  char0: Int, include_decl: Int) -> Result<Json, Err>
+struct LRange { line: Int, sc: Int, ec: Int }
+
+// every occurrence of target in the current document, in
+// document order, re-resolved token by token through the
+// same classify/env/top-level logic as hover (see the
+// references note above); the declaration site is included
+// only when include_decl is 1 and it lives in this document.
+// Candidate tokens include the contextual keywords that may
+// name a declaration (caps/budget/effects/require/ensure, as
+// in ls_resolve); classify nulls their keyword uses (program
+// sections, effects list, require/ensure statements), so a
+// param named caps renames/references like any other name.
+fn ls_occurrences(caps: Caps, doc: LDoc, target: LDecl,
+  include_decl: Int) -> Result<List<LRange>, Err>
   effects [io.write, io.read, sys]
   requires true
 {
-  let hit = ls_resolve(caps, doc, line0, char0)?
-  if hit.decl.found == 0 { return ok(json.array([])) }
-  let target = hit.decl
+  mut out: List<LRange> = []
   let lines = str.split(doc.text, "\n")
   let starts = ls_line_starts(lines)
   mut display = doc.path
   if display.len == 0 { display = "<untitled>" }
   let lexed = lx_lex(caps, doc.text, display, 1)
-  if lexed.diags.len > 0 { return ok(json.array([])) }
+  if lexed.diags.len > 0 { return ok(out) }
   let toks = lexed.toks
   let parsed = ps_file(caps, toks,
     PS { pos: 0, nodes: [], fors: 0, end: toks.len - 1,
     cap: 1, diags: [] })
-  if parsed.ps.diags.len > 0 { return ok(json.array([])) }
+  if parsed.ps.diags.len > 0 { return ok(out) }
   let nodes = parsed.ps.nodes
   let eof = toks[toks.len - 1]
-  mut arr: List<Json> = []
-  if include_decl == 1 && target.uri != doc.uri {
-    arr = list.push(arr, ls_loc_json(target.uri, target.line,
-      target.sc, target.ec)?)
-  }
   mut i = 0
   while i < toks.len {
     let t = toks[i]
-    if t.kind == 1 && t.text == target.name {
+    if (t.kind == 1 || t.kind == 6 || t.kind == 7 ||
+      t.kind == 12 || t.kind == 13 || t.kind == 16) &&
+      t.text == target.name {
       let src = str.slice(doc.text,
         ls_offset(starts, t.line, t.col),
         ls_offset(starts, t.line, t.col) + t.text.len)
@@ -1546,15 +1554,135 @@ fn ls_references(caps: Caps, doc: LDoc, line0: Int,
         }
         if matched {
           let lt = ls_line_of(lines, t.line)
-          arr = list.push(arr, ls_loc_json(doc.uri, t.line - 1,
-            ls_utf16_col(lt, t.col),
-            ls_utf16_col(lt, t.col + t.text.len))?)
+          out = list.push(out, LRange { line: t.line - 1,
+            sc: ls_utf16_col(lt, t.col),
+            ec: ls_utf16_col(lt, t.col + t.text.len) })
         }
       }
     }
     i = i + 1
   }
+  return ok(out)
+}
+fn ls_references(caps: Caps, doc: LDoc, line0: Int,
+  char0: Int, include_decl: Int) -> Result<Json, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let hit = ls_resolve(caps, doc, line0, char0)?
+  if hit.decl.found == 0 { return ok(json.array([])) }
+  let target = hit.decl
+  mut arr: List<Json> = []
+  if include_decl == 1 && target.uri != doc.uri {
+    arr = list.push(arr, ls_loc_json(target.uri, target.line,
+      target.sc, target.ec)?)
+  }
+  let occs = ls_occurrences(caps, doc, target, include_decl)?
+  mut i = 0
+  while i < occs.len {
+    arr = list.push(arr, ls_loc_json(doc.uri, occs[i].line,
+      occs[i].sc, occs[i].ec)?)
+    i = i + 1
+  }
   return ok(json.array(arr))
+}
+
+// ---------- rename (v1.12) ----------
+// prepareRename resolves the cursor symbol with ls_resolve
+// and answers {range, placeholder} (the cursor token's range
+// and the current name) when the declaration lives in the
+// current document: same-file fn/struct/program and locals
+// (param/let/mut/for), from the declaration or any use.
+// rename answers a WorkspaceEdit {changes: {<uri>: [edits]}}
+// covering every occurrence in the current document
+// (declaration + uses, via ls_occurrences, so shadowing
+// never crosses scopes). A symbol declared in an imported
+// file is not renameable here -- editing only this document
+// would detach it from its declaration, and cross-file
+// rename is not offered -- so both requests answer null for
+// it, as for field/method names, strings/comments, keywords,
+// unknown symbols, syntax-invalid and unopened documents.
+// newName must be a Moulang identifier by the lexer's rule
+// (letter or '_' first, then letters/digits/'_', ASCII) and
+// not a keyword (lx_keyword); a struct's new name must also
+// start uppercase, as the parser requires. An invalid
+// newName is a JSON-RPC error (-32602), never an edit; the
+// renameability check runs first, so a non-renameable
+// position answers null even with an invalid newName. No
+// semantic conflict detection: renaming onto a name already
+// declared in the same scope returns the edits anyway and
+// may yield a duplicate declaration or capture (recorded
+// loss in DESIGN.md v1.12).
+struct LRename { status: Int, result: Json, message: Str }
+
+fn ls_valid_new_name(name: Str) -> Bool {
+  if name.len == 0 { return false }
+  let c0 = str.byte_at(name, 0)
+  if !cm_is_alpha(c0) && c0 != 95 { return false }
+  mut i = 1
+  while i < name.len {
+    let c = str.byte_at(name, i)
+    if !cm_is_alnum(c) && c != 95 { return false }
+    i = i + 1
+  }
+  return lx_keyword(name) == 1
+}
+fn ls_prepare_rename(caps: Caps, doc: LDoc, line0: Int,
+  char0: Int) -> Result<Json, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let hit = ls_resolve(caps, doc, line0, char0)?
+  if hit.decl.found == 0 || hit.decl.uri != doc.uri {
+    return ok(json.null())
+  }
+  mut o = json.put(json.object(), "range",
+    ls_range(hit.tline, hit.tsc, hit.tline, hit.tec)?)?
+  o = json.put(o, "placeholder", json.from_str(hit.decl.name))?
+  return ok(o)
+}
+// status: 0 null, 1 WorkspaceEdit in result, 2 error message
+fn ls_rename(caps: Caps, doc: LDoc, line0: Int, char0: Int,
+  new_name: Str) -> Result<LRename, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let hit = ls_resolve(caps, doc, line0, char0)?
+  if hit.decl.found == 0 || hit.decl.uri != doc.uri {
+    return ok(LRename { status: 0, result: json.null(),
+      message: "" })
+  }
+  if !ls_valid_new_name(new_name) {
+    return ok(LRename { status: 2, result: json.null(),
+      message: "invalid newName '" + new_name +
+      "': must be a Moulang identifier (letter or '_' first, " +
+      "then letters/digits/'_') and not a keyword" })
+  }
+  if hit.decl.nkind == 4 &&
+    !cm_is_upper(str.byte_at(new_name, 0)) {
+    return ok(LRename { status: 2, result: json.null(),
+      message: "invalid newName '" + new_name +
+      "': struct names must start with an uppercase letter" })
+  }
+  let occs = ls_occurrences(caps, doc, hit.decl, 1)?
+  if occs.len == 0 {
+    return ok(LRename { status: 0, result: json.null(),
+      message: "" })
+  }
+  mut edits: List<Json> = []
+  mut i = 0
+  while i < occs.len {
+    mut e = json.put(json.object(), "range",
+      ls_range(occs[i].line, occs[i].sc, occs[i].line,
+      occs[i].ec)?)?
+    e = json.put(e, "newText", json.from_str(new_name))?
+    edits = list.push(edits, e)
+    i = i + 1
+  }
+  let changes = json.put(json.object(), doc.uri,
+    json.array(edits))?
+  let result = json.put(json.object(), "changes", changes)?
+  return ok(LRename { status: 1, result: result, message: "" })
 }
 
 // ---------- dispatch ----------
@@ -1601,6 +1729,9 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
     caps_o = json.put(caps_o, "completionProvider", comp)?
     caps_o = json.put(caps_o, "referencesProvider",
       json.from_bool(true))?
+    let ren = json.put(json.object(), "prepareProvider",
+      json.from_bool(true))?
+    caps_o = json.put(caps_o, "renameProvider", ren)?
     mut info = json.put(json.object(), "name",
       json.from_str("moulang-lsp"))?
     info = json.put(info, "version", json.from_str(ls_version()))?
@@ -1708,6 +1839,31 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
       ls_respond(caps, id, ls_references(caps, st.docs[idx],
         ls_jint(pos, "line")?, ls_jint(pos, "character")?,
         include_decl)?)?
+    }
+    return ok(LSR { st: st, exit_code: -1 })
+  }
+  if method == "textDocument/prepareRename" ||
+    method == "textDocument/rename" {
+    let td = ls_jget(params, "textDocument")?
+    let uri = ls_jstr(td, "uri")?
+    let idx = ls_find_doc(st, uri)
+    if idx < 0 {
+      ls_respond(caps, id, json.null())?
+      return ok(LSR { st: st, exit_code: -1 })
+    }
+    let pos = ls_jget(params, "position")?
+    if method == "textDocument/prepareRename" {
+      ls_respond(caps, id, ls_prepare_rename(caps, st.docs[idx],
+        ls_jint(pos, "line")?, ls_jint(pos, "character")?)?)?
+    } else {
+      let r = ls_rename(caps, st.docs[idx],
+        ls_jint(pos, "line")?, ls_jint(pos, "character")?,
+        ls_jstr(params, "newName")?)?
+      if r.status == 2 {
+        ls_respond_err(caps, id, -32602, r.message)?
+      } else {
+        ls_respond(caps, id, r.result)?
+      }
     }
     return ok(LSR { st: st, exit_code: -1 })
   }
