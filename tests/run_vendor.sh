@@ -84,5 +84,100 @@ rm "$TMP/libx/link.mou" mou.json
   || { grep -q E_VENDOR_001 err.txt && ok err-manifest || bad err-manifest; }
 "$MOUC" vendor --bogus >/dev/null 2>&1; [ $? -eq 2 ] && ok usage || bad usage
 
+# git dependencies (v1.13.0): pinned full commit, file:// here so
+# the suite stays offline; https takes the same code path
+if command -v git >/dev/null 2>&1; then
+  mkdir -p "$TMP/libg/sub" "$TMP/libg/lib" "$TMP/gproj"
+  cat > "$TMP/libg/greet.mou" <<'EOF'
+fn greet() -> Str { return "v1" }
+EOF
+  cat > "$TMP/libg/sub/deep.mou" <<'EOF'
+fn deep() -> Str { return "deep" }
+EOF
+  cat > "$TMP/libg/lib/only.mou" <<'EOF'
+fn only() -> Str { return "only" }
+EOF
+  echo "not a source" > "$TMP/libg/README.md"
+  (cd "$TMP/libg" && git init -q && git add . && \
+    git -c user.email=t@t -c user.name=t commit -qm one)
+  REV1=$(cd "$TMP/libg" && git rev-parse HEAD)
+  echo 'fn greet() -> Str { return "v2" }' > "$TMP/libg/greet.mou"
+  (cd "$TMP/libg" && git add . && \
+    git -c user.email=t@t -c user.name=t commit -qm two)
+  REV2=$(cd "$TMP/libg" && git rev-parse HEAD)
+  cd "$TMP/gproj" || exit 1
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s"}}}' \
+    "$TMP" "$REV1" > mou.json
+  if "$MOUC" vendor >out.txt 2>err.txt; then ok git-sync; else bad git-sync; cat err.txt; fi
+  grep -q '"v1"' vendor/libg/greet.mou && ok git-pinned-rev || bad git-pinned-rev
+  [ -f vendor/libg/sub/deep.mou ] && [ ! -e vendor/libg/README.md ] \
+    && ok git-copies || bad git-copies
+  [ ! -e vendor/.git-tmp-libg ] && ok git-tmp-cleaned || bad git-tmp-cleaned
+  grep -q "git+file://$TMP/libg#$REV1" mou.lock.json \
+    && ok git-lock-source || bad git-lock-source
+  "$MOUC" vendor --check >/dev/null 2>&1 && ok git-check || bad git-check
+  # re-pin to the newer commit: content follows the pin
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s"}}}' \
+    "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor --check >/dev/null 2>&1 && bad git-check-repin || ok git-check-repin
+  "$MOUC" vendor >/dev/null 2>&1
+  grep -q '"v2"' vendor/libg/greet.mou && ok git-repin || bad git-repin
+  # subdir picks a directory inside the repository
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s", "subdir": "lib"}}}' \
+    "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>&1
+  [ -f vendor/libg/only.mou ] && [ ! -e vendor/libg/greet.mou ] \
+    && ok git-subdir || bad git-subdir
+  "$MOUC" vendor --check >/dev/null 2>&1 && ok git-subdir-check || bad git-subdir-check
+  # check needs neither the repository nor git
+  mv "$TMP/libg" "$TMP/libg-gone"
+  "$MOUC" vendor --check >/dev/null 2>&1 && ok git-check-no-source || bad git-check-no-source
+  mv "$TMP/libg-gone" "$TMP/libg"
+  # manifest refusals: never reach git
+  printf '{"dependencies": {"libg": {"git": "ext::sh -c id", "rev": "%s"}}}' "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-ext \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-ext || bad git-err-ext; }
+  printf '{"dependencies": {"libg": {"git": "https://user:secret@example.com/libg.git", "rev": "%s"}}}' "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-userinfo \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-userinfo || bad git-err-userinfo; }
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "main"}}}' "$TMP" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-branch \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-branch || bad git-err-branch; }
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg"}}}' "$TMP" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-norev \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-norev || bad git-err-norev; }
+  printf '{"dependencies": {"libg": {"path": "../libg", "git": "file://%s/libg", "rev": "%s"}}}' "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-both \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-both || bad git-err-both; }
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s", "subdir": "../libg"}}}' "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-subdir \
+    || { grep -q E_VENDOR_001 err.txt && ok git-err-subdir || bad git-err-subdir; }
+  # fetch failures are E_VENDOR_002, temp clone cleaned next run
+  printf '{"dependencies": {"libg": {"git": "file://%s/nope", "rev": "%s"}}}' "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-norepo \
+    || { grep -q E_VENDOR_002 err.txt && ok git-err-norepo || bad git-err-norepo; }
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "1111111111111111111111111111111111111111"}}}' "$TMP" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-badrev \
+    || { grep -q E_VENDOR_002 err.txt && ok git-err-badrev || bad git-err-badrev; }
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s"}}}' "$TMP" "$REV2" > mou.json
+  "$MOUC" vendor >/dev/null 2>&1 && [ ! -e vendor/.git-tmp-libg ] \
+    && ok git-recover || bad git-recover
+  # a planted symlink at the temp path is refused, target intact
+  mkdir -p "$TMP/outside" && echo keep > "$TMP/outside/keep.txt"
+  ln -s "$TMP/outside" vendor/.git-tmp-libg
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-tmp-symlink \
+    || { grep -q E_VENDOR_002 err.txt && [ -f "$TMP/outside/keep.txt" ] \
+         && ok git-err-tmp-symlink || bad git-err-tmp-symlink; }
+  rm vendor/.git-tmp-libg
+  # symlinked .mou inside the repository is refused like a path dep
+  ln -s greet.mou "$TMP/libg/link.mou"
+  (cd "$TMP/libg" && git add . && \
+    git -c user.email=t@t -c user.name=t commit -qm three)
+  REV3=$(cd "$TMP/libg" && git rev-parse HEAD)
+  printf '{"dependencies": {"libg": {"git": "file://%s/libg", "rev": "%s"}}}' "$TMP" "$REV3" > mou.json
+  "$MOUC" vendor >/dev/null 2>err.txt && bad git-err-symlink \
+    || { grep -q E_VENDOR_002 err.txt && ok git-err-symlink || bad git-err-symlink; }
+fi
+
 echo "vendor: $pass PASS, $fail FAIL"
 [ "$fail" -eq 0 ]

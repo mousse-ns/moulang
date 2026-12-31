@@ -56,15 +56,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.12.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.13.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.12.0-linux-x86_64.tar.gz`）：
+`moulang-1.13.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.12.0-linux-x86_64/
+moulang-1.13.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,14 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.13.0（2026-12-31）：git 依赖——mou.json 可声明
+{"git": url, "rev": 完整 commit}（可选 subdir），vendor
+克隆到临时目录、detached checkout 核对 HEAD、按路径依赖
+同规则拷贝、删克隆，锁记 git+url#rev。URL 只许 https/file
+且拒 userinfo，分支/标签拒绝，git 中和配置运行（无用户
+config/hooks、只许 https/file 传输）。验收 vendor 套件
+41 PASS、make test 全绿（727 PASS）、make selfhost
+A==B 292/0。
 v1.12.0（2026-12-30）：LSP rename——prepareRename 返回
 {range, placeholder}，rename 返回 WorkspaceEdit 覆盖当前
 文档全部出现处（与 references 共用出现处扫描，遮蔽不串，

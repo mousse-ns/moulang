@@ -1487,3 +1487,63 @@ selfhost/lsp.mou 经 mouc fmt -w 后 --check 干净
 不变。下一步评估：摩擦项（Result.or、str.rfind、
 read_chunk 非阻塞形）、git 依赖（先场景证明），或
 major 增量化。
+
+## v1.13.0（2026-12-31 每日进化）：git 依赖
+
+决议：执行包管理下一步——v1.7 路径依赖之后补 git 依赖，
+场景先行证明：本地 git 库作依赖、mou.json 写
+{"git": "file://...", "rev": "<commit>"}，v1.12 的 vendor
+以 E_VENDOR_001「has no path」拒绝，即跨仓库复用库只能
+手工克隆再指 path，pin 与来源不进锁。验收标准先行钉死：
+manifest 两种来源恰选其一（path / git），可选 subdir 选
+源内子目录；git URL 只许 https:// 与 file:///，拒 userinfo
+（凭证不进 manifest 与锁）、拒 ssh/ext::/git:// 等传输，
+全部在 git 运行前 E_VENDOR_001；rev 必须是完整 40 位
+commit 哈希，分支/标签拒绝（会移动，pin 不成立）；同步
+克隆到 vendor/.git-tmp-<name>、detached checkout、核对
+HEAD 等于 pin、按路径依赖同规则拷贝进 vendor/<name>/
+（非 .mou 与 .git/ 内文件不拷、符号链接 .mou 拒绝）、
+删临时克隆；锁 source 记 git+<url>#<rev>，有 subdir 另记
+字段，--check 比对 source 与 subdir 且不需要源码在场、
+不需要 git；git 以中和配置运行（GIT_CONFIG_GLOBAL/SYSTEM
+=/dev/null 无 insteadOf 重写与凭证助手、core.hooksPath
+=/dev/null、protocol 只许 https/file、GIT_TERMINAL_PROMPT
+=0），manifest 不能重定向抓取或借 git 执行代码；失败
+留下的临时克隆下次运行先清理，被换成符号链接则拒绝
+删除（E_VENDOR_002），永不跟随链接删项目外文件。
+语言面/语义/诊断/CLI 逐字节不变、bootstrap 不动；mouc
+程序新增 git: proc.allow("git") 能力，只有 vendor 命令
+运行它——这是编译器自身权限面的一次显式扩张，记在此处。
+
+实现：selfhost/vendor.mou 的 VDDeps 扩为 kinds/sources/
+urls/revs/subdirs 平行表，manifest 解析做全部校验；
+vd_git_fetch 克隆+checkout+rev-parse 核对，vd_remove_tree
+带 realpath 守卫删临时克隆（walk 不跟随链接，克隆内链接
+只 unlink 不下降）；vd_collect 跳过 .git/ 组件（克隆与
+本身是 checkout 的 path 依赖同口径）；vd_sync 按 kind 分发
+来源、拷贝后删临时克隆，vd_check 比对 canonical source
+与 subdir。路径依赖锁格式不变（无 subdir 时字节同旧）。
+
+证据：tests/run_vendor.sh 新增 22 项（file:// 离线仓两
+commit：pin 旧 commit 得旧内容、check 察觉 re-pin 未同步、
+re-pin 后内容跟随、subdir 只拷子目录、锁 source 精确、
+删仓后 --check 仍过；ext::/userinfo/分支名/无 rev/
+path+git 同现/subdir ../ 均 E_VENDOR_001；仓库不存在/
+不存在的 rev 为 E_VENDOR_002 且下次运行恢复、临时路径
+植入符号链接被拒且链接目标完好、仓内符号链接 .mou 被
+拒），vendor 套件 41 PASS。make test 全绿（727 PASS、
+0 FAIL），make selfhost A==B 292/0 逐字节一致，改动的
+selfhost 文件经 mouc fmt -w 后 --check 干净。当天真用
+本地 version_scan.mou 扫 7 文件版本号一致性（更新其
+硬编码版本对后重跑，残留 1.12.0 均为历史条目），脚本留
+~/workspace/moulang-apps/ 未进仓库，无新摩擦。
+
+输项如实：全量克隆（无 shallow/partial clone，换取任意
+可达 rev 都能 checkout；大仓慢）；只 https/file，私有仓
+的 https 凭证助手被中和配置一并关掉、userinfo 又被拒，
+私有 git 依赖暂不可用；无版本解析/注册中心/传递依赖，
+升级靠手改 rev 后看锁 diff；克隆失败或拷贝中途致命退出
+会留临时克隆到下次运行清理；git 不在 PATH 时 git 依赖
+报 E_VENDOR_002（path 依赖与 --check 不受影响）。下一步
+评估：摩擦项（Result.or、str.rfind、read_chunk 非阻塞
+形），或 major 增量化。

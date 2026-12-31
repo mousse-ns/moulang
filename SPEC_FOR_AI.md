@@ -109,25 +109,40 @@ file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。
-包管理（v1.7.0）：`./mouc vendor [--check]`，vendoring +
-内容哈希锁定，无注册中心、无网络抓取、无版本解析。项目根
-`mou.json` 声明路径依赖：
-`{"dependencies": {"libx": {"path": "../libx"}}}`（名字须
-`[a-z][a-z0-9_-]*`，path 相对项目根、可指树外）。`mouc vendor`
-把每个依赖的全部 `.mou` 文件按相对布局拷进 `vendor/<name>/`
-（原子写；非 .mou 文件不拷；符号链接的 .mou 拒绝，E_VENDOR_002），
-并写 `mou.lock.json`（`{"version":1,"packages":{name:
-{"source":path,"files":{rel:sha256}}}}`，键排序、pretty 2 空格、
-确定性字节）。重跑即同步：变更文件重写、`vendor/<name>/` 内
-不在新集合的文件删除、manifest 里删掉的依赖按旧锁清掉其
-vendor 目录。拷入后用既有 import 规则引用：
+包管理（v1.7.0 路径依赖、v1.13.0 git 依赖）：`./mouc vendor
+[--check]`，vendoring + 内容哈希锁定，无注册中心、无版本解析。
+项目根 `mou.json` 声明依赖（名字须 `[a-z][a-z0-9_-]*`），两种
+来源恰选其一：路径依赖 `{"path": "../libx"}`（相对项目根、可指
+树外）；git 依赖 `{"git": "https://host/libx.git", "rev":
+"<40 位 commit>"}`。可选 `"subdir": "lib"` 选源内子目录（两种
+来源都可）。git 规则钉死：URL 只许 `https://` 与 `file:///`
+（拒 userinfo——凭证不进 manifest 与锁；拒 ssh/ext::/git:// 等
+传输，git 运行前即 E_VENDOR_001）；`rev` 必须是完整 40 位
+commit 哈希，分支/标签会移动、一律拒绝。同步时克隆到
+`vendor/.git-tmp-<name>`、detached checkout 到 rev 并核对 HEAD
+等于 pin、按路径依赖同规则拷贝、删临时克隆；git 以中和配置
+运行（无用户/系统 config——无 insteadOf 重写与凭证助手、hooks
+禁用、只许 https/file 传输、不交互提示），manifest 不能重定向
+抓取或借 git 执行代码。失败可能留下临时克隆，下次运行先清理
+（若被换成符号链接则拒绝删除、E_VENDOR_002，永不跟随链接删
+项目外文件）。`mouc vendor` 把每个依赖的全部 `.mou` 文件按相对
+布局拷进 `vendor/<name>/`（原子写；非 .mou 文件与 `.git/` 内
+文件不拷；符号链接的 .mou 拒绝，E_VENDOR_002），并写
+`mou.lock.json`（`{"version":1,"packages":{name:{"source":…,
+"files":{rel:sha256}}}}`，git 依赖 source 记 `git+<url>#<rev>`、
+有 subdir 时另记 `"subdir"` 字段；键排序、pretty 2 空格、确定性
+字节）。重跑即同步：变更文件重写、`vendor/<name>/` 内不在新
+集合的文件删除、manifest 里删掉的依赖按旧锁清掉其 vendor
+目录。拷入后用既有 import 规则引用：
 `import "vendor/libx/greet.mou"`（import 仍限主文件目录树内，
 vendor 树随仓库提交后自包含）。`--check` 只验 vendor 树与锁
 一致（缺失/被改/多余文件逐条 E_VENDOR_003 诊断、退出 1）且
-manifest 与锁一致，不需要依赖源码在场；源码漂移靠重跑
-`mouc vendor` 后看锁 diff。权限面不变：源经 io.read_dir("/")
-读、写经 io.write_dir(".") 逐调用 containment 复查，永不写
-出项目树。vendor 只进 selfhost，bootstrap 存档无此命令。
+manifest 与锁一致，不需要依赖源码在场、也不需要 git；源码
+漂移靠重跑 `mouc vendor` 后看锁 diff。权限面：源经
+io.read_dir("/") 读、写经 io.write_dir(".") 逐调用 containment
+复查，永不写出项目树；mouc 新增 `git: proc.allow("git")` 能力，
+只有 vendor 命令运行它。vendor 只进 selfhost，bootstrap 存档
+无此命令。
 两后端语言覆盖完全相同、行为一致（见「运行时行为」节的已知差异）；
 生成汇编是确定性的：同一源码两次生成逐字节一致（无时间戳/路径/地址）。
 **平台（v1.0 定版）：仅 Linux x86-64**，C 后端与 asm 后端均是。
@@ -740,8 +755,8 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 | E_IMPORT_002 | 循环 import（message 带链） |
 | E_IMPORT_003 | import 路径非法或逃出主文件目录树（含符号链接逃逸） |
 | E_IMPORT_004 | 导入文件里写了 program/budget/caps |
-| E_VENDOR_001 | mou.json 缺失/非法（无 dependencies 对象、名字或 path 不合法） |
-| E_VENDOR_002 | 依赖源不可用（路径非目录、无 .mou 文件、.mou 为符号链接） |
+| E_VENDOR_001 | mou.json 缺失/非法（无 dependencies 对象、名字不合法、path/git 恰选其一违例、git URL 非 https/file 或带 userinfo、rev 非完整 40 位 commit、subdir 不合法） |
+| E_VENDOR_002 | 依赖源不可用（路径非目录、无 .mou 文件、.mou 为符号链接、git 克隆/checkout 失败或 HEAD 与 pin 不符、临时克隆路径为符号链接） |
 | E_VENDOR_003 | vendor --check 不一致（锁缺失/非法、manifest 与锁不符、vendored 文件缺失/被改/多余） |
 | E_SEMA_001 | 未定义名字（带 candidates） |
 | E_SEMA_002 | 类型不匹配（含运算/比较/返回/实参） |

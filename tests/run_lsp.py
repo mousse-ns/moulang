@@ -145,7 +145,7 @@ def main():
           and caps.get("hoverProvider") is True
           and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.12.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.13.0",
           str(r))
     check("completion-references-capabilities",
           caps.get("completionProvider", {}).get(

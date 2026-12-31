@@ -5,6 +5,38 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.13.0 — 2026-12-31（git 依赖）
+
+每日进化第十一期，执行包管理下一步（v1.7 路径依赖之后）。
+`mou.json` 新增 git 依赖：`{"git": "https://host/libx.git",
+"rev": "<40 位 commit>"}`，可选 `"subdir"` 选源内子目录
+（路径依赖亦可）。规则钉死：URL 只许 https:// 与 file:///
+（拒 userinfo，凭证不进 manifest 与锁；ssh/ext::/git:// 等
+传输在 git 运行前以 E_VENDOR_001 拒绝）；rev 必须是完整
+commit 哈希，分支/标签拒绝。同步克隆到
+`vendor/.git-tmp-<name>`、detached checkout 并核对 HEAD 等于
+pin、按路径依赖同规则拷贝（非 .mou 与 `.git/` 内文件不拷、
+符号链接 .mou 拒绝）、删临时克隆；锁 source 记
+`git+<url>#<rev>`，有 subdir 另记字段。git 以中和配置运行
+（无用户/系统 config、hooks 禁用、只许 https/file 传输、
+不交互提示），manifest 不能重定向抓取或借 git 执行代码；
+mouc 新增 `git: proc.allow("git")` 能力、只有 vendor 命令
+运行它。失败留下的临时克隆下次运行先清理，被换成符号链接
+则拒绝删除（E_VENDOR_002）。`--check` 不需要源码在场、也
+不需要 git。语言面/语义/诊断/CLI 零变化、bootstrap 不动。
+
+证据：tests/run_vendor.sh 新增 22 项（file:// 离线仓：
+pin 旧 commit 内容、re-pin 跟随、subdir、锁 source、check
+无需源码、ext::/userinfo/分支名/无 rev/path+git 同现/
+subdir 逃逸均 E_VENDOR_001、仓库不存在/坏 rev
+E_VENDOR_002、失败后恢复、临时路径符号链接拒绝且目标
+完好、仓内符号链接 .mou 拒绝），vendor 套件 41 PASS；
+make test 全绿（727 PASS），make selfhost A==B 292/0。
+输项：全量克隆（无 shallow/partial，rev 不在默认分支也
+可达靠全量历史）；只 https/file，私有仓靠 https 凭证助手
+不可用（userinfo 被拒）；无版本解析/注册中心，升级靠手改
+rev 后看锁 diff；失败留临时克隆到下次运行。
+
 ## v1.12.0 — 2026-12-30（LSP rename）
 
 每日进化第十期，执行 v1.11 留的 LSP 输项。`mouc lsp` 新增

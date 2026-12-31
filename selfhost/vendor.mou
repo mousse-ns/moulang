@@ -1,7 +1,21 @@
 // mouc vendor: vendoring + content-hash lock (no registry).
 //
-// A project declares path dependencies in mou.json:
+// A project declares dependencies in mou.json, either a path:
 //   {"dependencies": {"libx": {"path": "../libx"}}}
+// or a git repository pinned to a full commit (v1.13.0):
+//   {"dependencies": {"libx": {"git": "https://host/libx.git",
+//                              "rev": "<40-hex commit>"}}}
+// An optional "subdir" picks a directory inside either source.
+// Git deps are cloned into vendor/.git-tmp-<name>, checked out
+// detached at the pinned rev, copied like a path dep, and the
+// clone is removed; the lock records "git+<url>#<rev>" as the
+// source. Only https:// and file:/// URLs are accepted (no
+// userinfo, no ext::/ssh transports), rev must be a full commit
+// hash (branches/tags move, so they are refused), and git runs
+// with user/system config neutralized and hooks disabled, so a
+// manifest cannot redirect the fetch or run code. A failed run
+// may leave the temp clone behind; the next run removes it
+// (refusing if it was replaced by a symlink).
 // `mouc vendor` copies every .mou file of each dependency into
 // vendor/<name>/ (relative layout preserved) and writes
 // mou.lock.json pinning the sha256 of every copied file, so the
@@ -25,7 +39,9 @@
 // .mou files in a dependency are refused, not followed: what is
 // hashed into the lock must be exactly what was copied.
 
-struct VDDeps { names: List<Str>, paths: List<Str> }
+struct VDDeps { names: List<Str>, paths: List<Str>,
+  kinds: List<Int>, sources: List<Str>, urls: List<Str>,
+  revs: List<Str>, subdirs: List<Str> }
 struct VDFiles { rels: List<Str>, hashes: List<Str> }
 
 fn vd_usage(caps: Caps) effects [io.write, sys] requires true {
@@ -52,6 +68,79 @@ fn vd_name_ok(name: Str) -> Bool {
     let okc = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
       c == 95 || c == 45
     if !okc { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// A git URL vendor will fetch: https:// or file:/// only, no
+// userinfo (credentials never enter the manifest or the lock),
+// no whitespace/control/backslash/fragment. Anything else
+// (ext::, ssh, git://, a bare path) is refused before git runs.
+fn vd_git_url_ok(url: Str) -> Bool {
+  if url.len == 0 || url.len > 1024 { return false }
+  mut i = 0
+  while i < url.len {
+    let c = str.byte_at(url, i)
+    if c <= 32 || c == 127 || c == 92 || c == 35 || c == 34 ||
+      c == 39 || c == 96 {
+      return false
+    }
+    i = i + 1
+  }
+  if cm_starts(url, "file:///") { return url.len > 8 }
+  if !cm_starts(url, "https://") { return false }
+  let rest = str.slice(url, 8, url.len)
+  mut slash = str.find(rest, "/", 0)
+  if slash < 0 { slash = rest.len }
+  let authority = str.slice(rest, 0, slash)
+  if authority.len == 0 { return false }
+  if str.find(authority, "@", 0) >= 0 { return false }
+  mut j = 0
+  while j < authority.len {
+    let c = str.byte_at(authority, j)
+    let okc = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+      (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 58 ||
+      c == 91 || c == 93
+    if !okc { return false }
+    j = j + 1
+  }
+  return true
+}
+
+// A pinned revision: exactly 40 hex digits (a full commit).
+fn vd_rev_ok(rev: Str) -> Bool {
+  if rev.len != 40 { return false }
+  mut i = 0
+  while i < rev.len {
+    let c = str.byte_at(rev, i)
+    let okc = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) ||
+      (c >= 65 && c <= 70)
+    if !okc { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// An optional source subdirectory: relative, plain components.
+fn vd_subdir_ok(sub: Str) -> Bool {
+  if sub.len == 0 || sub.len > 255 { return false }
+  if str.byte_at(sub, 0) == 47 || cm_ends(sub, "/") {
+    return false
+  }
+  let parts = str.split(sub, "/")
+  mut i = 0
+  while i < parts.len {
+    let p = parts[i]
+    if p.len == 0 || p == "." || p == ".." { return false }
+    mut j = 0
+    while j < p.len {
+      let c = str.byte_at(p, j)
+      let okc = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+        (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+      if !okc { return false }
+      j = j + 1
+    }
     i = i + 1
   }
   return true
@@ -95,6 +184,11 @@ fn vd_manifest(caps: Caps) -> Result<VDDeps, Err>
   let deps = deps_r?
   let names = json.keys(deps)
   mut paths: List<Str> = []
+  mut kinds: List<Int> = []
+  mut sources: List<Str> = []
+  mut urls: List<Str> = []
+  mut revs: List<Str> = []
+  mut subdirs: List<Str> = []
   mut i = 0
   while i < names.len {
     let name = names[i]
@@ -107,16 +201,74 @@ fn vd_manifest(caps: Caps) -> Result<VDDeps, Err>
     }
     let entry = json.get(deps, name)?
     let path_r = json.get_str(entry, "path")
-    if !result.is_ok(path_r) || path_r?.len == 0 {
+    let git_r = json.get_str(entry, "git")
+    let has_path = result.is_ok(path_r) && path_r?.len > 0
+    let has_git = result.is_ok(git_r) && git_r?.len > 0
+    if has_path == has_git {
       vd_fatal(caps, "E_VENDOR_001",
-        "each dependency an object with a non-empty \"path\"",
-        "write {\"path\": \"../dir\"} for dependency '" + name + "'",
-        "dependency '" + name + "' has no \"path\"")
+        "each dependency exactly one of \"path\" or \"git\"",
+        "write {\"path\": \"../dir\"} or {\"git\": " +
+        "\"https://host/repo.git\", \"rev\": \"<40-hex commit>\"} " +
+        "for dependency '" + name + "'",
+        "dependency '" + name +
+        "' must have exactly one of \"path\"/\"git\"")
     }
-    paths = list.push(paths, path_r?)
+    mut subdir = ""
+    if result.is_ok(json.get(entry, "subdir")) {
+      let sub_r = json.get_str(entry, "subdir")
+      if !result.is_ok(sub_r) || !vd_subdir_ok(sub_r?) {
+        vd_fatal(caps, "E_VENDOR_001",
+          "\"subdir\" a relative directory inside the source",
+          "write {\"subdir\": \"lib\"} with plain components, " +
+          "no leading / and no ..",
+          "dependency '" + name + "' has an invalid \"subdir\"")
+      }
+      subdir = sub_r?
+    }
+    if has_path {
+      if result.is_ok(json.get(entry, "rev")) {
+        vd_fatal(caps, "E_VENDOR_001",
+          "\"rev\" only on git dependencies",
+          "remove \"rev\" from path dependency '" + name + "'",
+          "path dependency '" + name + "' must not carry \"rev\"")
+      }
+      paths = list.push(paths, path_r?)
+      kinds = list.push(kinds, 0)
+      sources = list.push(sources, path_r?)
+      urls = list.push(urls, "")
+      revs = list.push(revs, "")
+    } else {
+      let url = git_r?
+      if !vd_git_url_ok(url) {
+        vd_fatal(caps, "E_VENDOR_001",
+          "git URLs of the form https://host/repo.git or " +
+          "file:///abs/repo, without userinfo",
+          "use an https:// or file:/// URL for dependency '" +
+          name + "'; ssh/ext::/git:// transports are refused",
+          "dependency '" + name + "' has a refused git URL")
+      }
+      let rev_r = json.get_str(entry, "rev")
+      if !result.is_ok(rev_r) || !vd_rev_ok(rev_r?) {
+        vd_fatal(caps, "E_VENDOR_001",
+          "git dependencies pinned to a full 40-hex commit",
+          "set \"rev\" to the full commit hash to vendor; " +
+          "branches and tags move and are refused",
+          "git dependency '" + name +
+          "' has no valid \"rev\" pin")
+      }
+      let rev = str.lower(rev_r?)
+      paths = list.push(paths, "")
+      kinds = list.push(kinds, 1)
+      sources = list.push(sources, "git+" + url + "#" + rev)
+      urls = list.push(urls, url)
+      revs = list.push(revs, rev)
+    }
+    subdirs = list.push(subdirs, subdir)
     i = i + 1
   }
-  return ok(VDDeps { names: names, paths: paths })
+  return ok(VDDeps { names: names, paths: paths, kinds: kinds,
+    sources: sources, urls: urls, revs: revs,
+    subdirs: subdirs })
 }
 
 // Absolute, normalized spelling of a manifest path (relative to
@@ -160,12 +312,16 @@ fn vd_collect(caps: Caps, name: Str, src_abs: Str)
   mut i = 0
   while i < entries.len {
     let e = entries[i]
-    if cm_ends(e, ".mou") {
+    let sub0 = str.slice(e, prefix.len, e.len)
+    // a .git directory inside a source (a clone, or a path dep
+    // that is itself a checkout) is never vendored
+    let in_git = cm_starts(sub0, ".git/") ||
+      str.find(sub0, "/.git/", 0) >= 0
+    if cm_ends(e, ".mou") && !in_git {
       let kind = caps.in_root.stat(e)
       // stat follows links; a symlinked source is caught by its
       // realpath escaping the source tree spelling
       let rp = caps.in_root.realpath(e)
-      let sub0 = str.slice(e, prefix.len, e.len)
       let src_rp = caps.in_root.realpath(rel)
       let linked = !result.is_ok(rp) || !result.is_ok(src_rp) ||
         rp? != src_rp? + "/" + sub0
@@ -278,8 +434,144 @@ fn vd_old_lock_names(caps: Caps) -> Result<List<Str>, Err>
   return ok(json.keys(pkgs?))
 }
 
-fn vd_sync(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
+// Remove a tree under the project (the temp clone). Refuses if
+// the base itself is a symlink: removal must never follow a
+// planted link out of the project. Entries come from walk,
+// which never follows symlinks, so links inside are unlinked,
+// not descended into.
+fn vd_remove_tree(caps: Caps, base: Str) -> Result<Unit, Err>
   effects [io.read, io.write, sys] requires true
+{
+  let cwd = caps.sys.cwd()?
+  let rel = mn_rel_of_abs(cwd + "/" + base)
+  let st = caps.in_root.stat(rel)
+  if !result.is_ok(st) { return ok(unit) }
+  let parent = cm_dir_of(base)
+  let parent_rp = caps.in_root.realpath(
+    mn_rel_of_abs(cwd + "/" + parent))
+  let rp = caps.in_root.realpath(rel)
+  let leaf = str.slice(base, parent.len + 1, base.len)
+  if !result.is_ok(parent_rp) || !result.is_ok(rp) ||
+    rp? != parent_rp? + "/" + leaf {
+    vd_fatal(caps, "E_VENDOR_002",
+      "the vendor temp directory to be a real directory",
+      "remove the symlink at " + base + " by hand, then " +
+      "re-run mouc vendor",
+      "refusing to remove through symlinked " + base)
+  }
+  if st? != 2 {
+    let r = caps.out_dir.remove(base)
+    if !result.is_ok(r) { return r }
+    return ok(unit)
+  }
+  let walked = caps.in_root.walk(rel, 32, 100000)
+  if !result.is_ok(walked) { return ok(unit) }
+  let entries = walked?
+  let prefix = rel + "/"
+  mut dirs: List<Str> = []
+  mut i = 0
+  while i < entries.len {
+    let e = entries[i]
+    let sub = str.slice(e, prefix.len, e.len)
+    let kind = caps.in_root.stat(e)
+    if result.is_ok(kind) && kind? == 2 &&
+      result.is_ok(caps.in_root.realpath(e)) &&
+      caps.in_root.realpath(e)? ==
+      rp? + "/" + sub {
+      dirs = list.push(dirs, sub)
+    } else {
+      let r = caps.out_dir.remove(base + "/" + sub)
+      if !result.is_ok(r) { return r }
+    }
+    i = i + 1
+  }
+  mut d = dirs.len - 1
+  while d >= 0 {
+    let r = caps.out_dir.remove(base + "/" + dirs[d])
+    if !result.is_ok(r) { return r }
+    d = d - 1
+  }
+  let r = caps.out_dir.remove(base)
+  if !result.is_ok(r) { return r }
+  return ok(unit)
+}
+
+// Run git with a neutralized configuration: no user/system
+// config (no insteadOf rewrites, no credential helpers), no
+// hooks, only https/file transports, never prompt.
+fn vd_git(caps: Caps, name: Str, what: Str, argv: List<Str>)
+  -> Result<ProcResult, Err>
+  effects [io.write, sys, proc] requires true
+{
+  mut full: List<Str> = ["-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.allow=never",
+    "-c", "protocol.https.allow=always",
+    "-c", "protocol.file.allow=always",
+    "-c", "core.fsmonitor=false"]
+  mut i = 0
+  while i < argv.len {
+    full = list.push(full, argv[i])
+    i = i + 1
+  }
+  let env = ["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1",
+    "GIT_CONFIG_GLOBAL=/dev/null",
+    "GIT_CONFIG_SYSTEM=/dev/null"]
+  let run = caps.git.run_with(full, "", env, "")
+  if !result.is_ok(run) {
+    vd_fatal(caps, "E_VENDOR_002",
+      "git available to fetch dependency '" + name + "'",
+      "install git, or vendor '" + name +
+      "' from a path dependency instead",
+      "cannot run git for dependency '" + name + "'")
+  }
+  let pr = run?
+  if pr.exit_code != 0 {
+    mut detail = str.trim(pr.stderr)
+    if detail.len > 300 {
+      detail = str.slice(detail, 0, 300)
+    }
+    vd_fatal(caps, "E_VENDOR_002",
+      "git " + what + " to succeed for dependency '" + name +
+      "'",
+      "check the git URL and rev pin of '" + name +
+      "' in mou.json; the temp clone is removed on the " +
+      "next run",
+      "git " + what + " failed for dependency '" + name +
+      "': " + detail)
+  }
+  return ok(pr)
+}
+
+// Clone a git dependency into vendor/.git-tmp-<name> and check
+// out the pinned rev detached; returns the temp directory
+// (project-relative). The caller copies from it and removes it.
+fn vd_git_fetch(caps: Caps, name: Str, url: Str, rev: Str)
+  -> Result<Str, Err>
+  effects [io.read, io.write, sys, proc] requires true
+{
+  let tmp = "vendor/.git-tmp-" + name
+  vd_mkdir_p(caps, "vendor")?
+  vd_remove_tree(caps, tmp)?
+  vd_git(caps, name, "clone",
+    ["clone", "--no-checkout", "--no-tags", "--quiet", "--",
+    url, tmp])?
+  vd_git(caps, name, "checkout",
+    ["-C", tmp, "checkout", "--detach", "--quiet", rev])?
+  let head = vd_git(caps, name, "rev-parse",
+    ["-C", tmp, "rev-parse", "HEAD"])?
+  if str.trim(head.stdout) != rev {
+    vd_fatal(caps, "E_VENDOR_002",
+      "the checked-out HEAD to equal the pinned rev",
+      "re-pin dependency '" + name +
+      "' to a commit that exists in the repository",
+      "git dependency '" + name + "' HEAD " +
+      str.trim(head.stdout) + " != pinned rev " + rev)
+  }
+  return ok(tmp)
+}
+
+fn vd_sync(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
+  effects [io.read, io.write, sys, proc] requires true
 {
   let old_names = vd_old_lock_names(caps)?
   mut packages = json.object()
@@ -287,7 +579,19 @@ fn vd_sync(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
   mut i = 0
   while i < deps.names.len {
     let name = deps.names[i]
-    let src_abs = vd_source_abs(caps, deps.paths[i])?
+    mut tmp = ""
+    mut src_abs = ""
+    if deps.kinds[i] == 1 {
+      tmp = vd_git_fetch(caps, name, deps.urls[i],
+        deps.revs[i])?
+      let cwd = caps.sys.cwd()?
+      src_abs = cwd + "/" + tmp
+    } else {
+      src_abs = vd_source_abs(caps, deps.paths[i])?
+    }
+    if deps.subdirs[i].len > 0 {
+      src_abs = src_abs + "/" + deps.subdirs[i]
+    }
     let files = vd_collect(caps, name, src_abs)?
     let base = "vendor/" + name
     vd_mkdir_p(caps, base)?
@@ -307,9 +611,14 @@ fn vd_sync(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
       k = k + 1
     }
     vd_prune(caps, name, keep)?
+    if tmp.len > 0 { vd_remove_tree(caps, tmp)? }
     mut entry = json.object()
     entry = json.put(entry, "source",
-      json.from_str(deps.paths[i]))?
+      json.from_str(deps.sources[i]))?
+    if deps.subdirs[i].len > 0 {
+      entry = json.put(entry, "subdir",
+        json.from_str(deps.subdirs[i]))?
+    }
     entry = json.put(entry, "files", file_obj)?
     packages = json.put(packages, name, entry)?
     total = total + files.rels.len
@@ -392,13 +701,25 @@ fn vd_check(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
     let src = json.get_str(entry, "source")
     mut di = 0
     mut want_src = ""
+    mut want_sub = ""
     while di < deps.names.len {
-      if deps.names[di] == name { want_src = deps.paths[di] }
+      if deps.names[di] == name {
+        want_src = deps.sources[di]
+        want_sub = deps.subdirs[di]
+      }
       di = di + 1
     }
     if want_src.len > 0 &&
       (!result.is_ok(src) || src? != want_src) {
       vd_mismatch(caps, "dependency '" + name + "' source " +
+        "differs between mou.json and the lock")
+      bad = bad + 1
+    }
+    let sub_r = json.get_str(entry, "subdir")
+    mut lock_sub = ""
+    if result.is_ok(sub_r) { lock_sub = sub_r? }
+    if want_src.len > 0 && lock_sub != want_sub {
+      vd_mismatch(caps, "dependency '" + name + "' subdir " +
         "differs between mou.json and the lock")
       bad = bad + 1
     }
@@ -466,7 +787,7 @@ fn vd_check(caps: Caps, deps: VDDeps) -> Result<Unit, Err>
 }
 
 fn vd_main(caps: Caps, argv: List<Str>) -> Result<Unit, Err>
-  effects [io.read, io.write, sys] requires true
+  effects [io.read, io.write, sys, proc] requires true
 {
   mut check = 0
   mut i = 1

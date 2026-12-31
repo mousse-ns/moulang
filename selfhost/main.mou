@@ -13,7 +13,9 @@ import "vendor.mou"
 // compiler, byte for byte. Capabilities are the minimum a compiler
 // needs: read sources anywhere the invoker points it (io.read_dir
 // "/"), write generated code under ./build, stdout/stderr, argv,
-// sys (exit/env/cwd/exe_dir/prog), and proc for cc/as/ld only.
+// sys (exit/env/cwd/exe_dir/prog), and proc for cc/as/ld, plus
+// git for `mouc vendor` git dependencies (v1.13.0; only the
+// vendor command runs it, with neutralized config).
 
 program mouc {
   budget { cpu_ms: 600000, mem_mb: 262144, net_bytes: 0 }
@@ -26,7 +28,8 @@ program mouc {
     sys: sys.system(),
     cc: proc.allow("cc"),
     as: proc.allow("as"),
-    ld: proc.allow("ld")
+    ld: proc.allow("ld"),
+    git: proc.allow("git")
   }
 }
 
