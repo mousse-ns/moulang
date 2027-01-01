@@ -5,6 +5,34 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.14.0 — 2027-01-01（LSP 跨文件 references + rename）
+
+每日进化第十二期，执行 v1.12 留的 LSP 输项。`mouc lsp`
+在 initialize 给出工作区根（rootUri，或
+workspaceFolders[0].uri，无则 rootPath）时，顶层
+fn/struct/program 的 references 列出声明文件与所有
+import 它（含传递）的文件中的使用处，rename 一次改掉
+声明与全部文件的使用处（WorkspaceEdit 按 uri 分组），
+prepareRename 对 import 声明的符号不再回 null。判定以
+「声明文件 + 名字」为身份：局部遮蔽、同名自声明、未
+import 声明文件的同名使用都不误报；打开的未保存文档
+优先于磁盘版。扫描有界（至多 512 文件、单文件 1 MiB、
+合计 16 MiB、深度 16），跳过 vendor/、隐藏目录与符号
+链接，语法坏文件跳过；无根时退回 v1.12 当前文档行为，
+局部符号始终只当前文档。权限面不扩（只走已有
+io.read_dir("/")），语言面/语义/诊断/CLI 零变化、
+bootstrap 不动。
+
+证据：tests/run_lsp.py 新增 22 项（多 importer 与传递
+import、遮蔽、未保存/未落盘文档、声明移位、无根退回、
+workspaceFolders/rootPath、vendor/隐藏/符号链接/坏文件
+不计入、应用 edits 后零诊断），LSP 套件 121 PASS；
+make test 全绿（749 PASS），make selfhost A==B 292/0。
+输项：超界与 vendor/隐藏/符号链接拼写的使用处可能漏；
+只认第一个 workspace folder、根变化不跟随；不 import
+声明文件的使用处不计；无语义冲突检测；每次请求重
+扫描无缓存。
+
 ## v1.13.0 — 2026-12-31（git 依赖）
 
 每日进化第十一期，执行包管理下一步（v1.7 路径依赖之后）。

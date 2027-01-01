@@ -9,8 +9,12 @@ shadowing, imports, module members incl. syntax-invalid
 documents, degraded token scan), references (fn/struct/
 local shadowing/import/includeDeclaration, empty cases),
 rename (prepareRename, fn/struct/local/param/for/program/
-caps occurrences, shadowing, import/field/string null,
+caps occurrences, shadowing, field/string null,
 invalid/keyword newName errors, applied edits parse),
+workspace cross-file references/rename (v1.14: rootUri/
+workspaceFolders/rootPath, import graph incl. transitive,
+shadowing, unsaved open documents, vendor/hidden/symlink
+skips, broken files, no-root fallback to current document),
 unknown methods, malformed JSON,
 multi-document survival, shutdown/exit codes, and a dogfood pass
 over selfhost/main.mou. Prints PASS/FAIL per check; exit 1 on any
@@ -145,7 +149,7 @@ def main():
           and caps.get("hoverProvider") is True
           and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.13.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.14.0",
           str(r))
     check("completion-references-capabilities",
           caps.get("completionProvider", {}).get(
@@ -749,10 +753,13 @@ def main():
                      for l in outer) == [9, 13], str(outer))
     imp = refs_at(cpos(ref, "twice", 1, 2), False)
     imp_decl = refs_at(cpos(ref, "twice", 1, 2), True)
+    # v1.14: workspace references -- the use in hover.mou
+    # (which also imports hovlib.mou) counts too
     check("references-import-symbol",
-          len(imp or []) == 1
-          and loc_texts(imp, ref) == ["twice"]
-          and len(imp_decl or []) == 2
+          len(imp or []) == 2
+          and sorted(l["uri"] for l in imp)
+          == sorted([ref_uri, hov_uri])
+          and len(imp_decl or []) == 3
           and loc_key(imp_decl[0])
           == (uri_of(hovlib_path), 2, 3, 8),
           "%s %s" % (imp, imp_decl))
@@ -884,10 +891,22 @@ def main():
           prep_at({"line": 0, "character": 0}, ghost) is None
           and rename_at({"line": 0, "character": 0}, "x",
                         ghost).get("result") is None)
-    check("rename-import-symbol-null",
-          prep_at(cpos(ref, "twice", 1, 2)) is None
-          and rename_at(cpos(ref, "twice", 1, 2),
-                        "double_it").get("result") is None)
+    # v1.14: import-declared symbols rename across the
+    # workspace: declaration in hovlib.mou plus uses in
+    # hover.mou, ref.mou and ren_applied.mou (opened above)
+    r = rename_at(cpos(ref, "twice", 1, 2), "double_it")
+    changes = (r.get("result") or {}).get("changes", {})
+    check("rename-import-symbol-cross-file",
+          prep_at(cpos(ref, "twice", 1, 2))
+          == {"range": rng(5, 31, 36), "placeholder": "twice"}
+          and sorted(changes.keys()) == sorted(
+              [uri_of(hovlib_path), hov_uri, ref_uri,
+               uri_of(applied_path)])
+          and all(len(v) == 1 and v[0]["newText"] == "double_it"
+                  for v in changes.values())
+          and changes[uri_of(hovlib_path)][0]["range"]
+          == rng(2, 3, 8),
+          str(r))
     check("rename-invalid-doc-null",
           prep_at({"line": 0, "character": 3},
                   uri_of(bad_path)) is None
@@ -990,6 +1009,341 @@ def main():
           % (len(d["diagnostics"]), nsyms))
     check("dogfood-main-mou", d["diagnostics"] == [] and nsyms >= 10,
           str(d)[:300])
+
+    # workspace cross-file references + rename (v1.14): a
+    # dedicated root with lib + main + other + transitive
+    # chain/trans importers, a shadowing local, an unrelated
+    # same-name declaration, an unknown-name user, a syntax-
+    # broken importer, and vendor/hidden/symlink trees that
+    # must not be scanned
+    ws = os.path.join(tmp, "ws")
+    os.makedirs(os.path.join(ws, "vendor"))
+    os.makedirs(os.path.join(ws, ".hidden"))
+    lib_src = ("struct Widget { v: Int }\n"
+               "fn widget_size(w: Widget) -> Int "
+               "{ return w.v }\n"
+               "fn helper() -> Int "
+               "{ return widget_size(Widget { v: 2 }) }\n")
+    ws_main_src = (
+        'import "lib.mou"\n'
+        "fn run() -> Int {\n"
+        "  let w = Widget { v: 3 }\n"
+        "  return widget_size(w) + widget_size(w)\n"
+        "}\n"
+        "fn shadow() -> Int {\n"
+        "  let widget_size: Int = 5\n"
+        "  return widget_size\n"
+        "}\n"
+        'fn text() -> Str { return "widget_size Widget" }\n'
+        "// widget_size Widget\n")
+    ws_other_src = ('import "lib.mou"\n'
+                    "fn other() -> Int { return "
+                    "widget_size(Widget { v: 1 }) }\n")
+    chain_src = ('import "lib.mou"\n'
+                 "fn chain() -> Int { return "
+                 "widget_size(Widget { v: 9 }) }\n")
+    trans_src = ('import "chain.mou"\n'
+                 "fn trans() -> Int { return "
+                 "widget_size(Widget { v: 4 }) }\n")
+    ws_files = {"lib.mou": lib_src, "main.mou": ws_main_src,
+                "other.mou": ws_other_src,
+                "chain.mou": chain_src, "trans.mou": trans_src,
+                "unrelated.mou":
+                    "fn widget_size(x: Int) -> Int "
+                    "{ return x }\n"
+                    "fn u() -> Int { return widget_size(1) }\n",
+                "unknown.mou":
+                    "fn u() -> Int { return "
+                    "widget_size(Widget { v: 1 }) }\n",
+                "broken.mou":
+                    'import "lib.mou"\n'
+                    "fn broken( -> Int { return "
+                    "widget_size(Widget { v: 1 }) }\n",
+                os.path.join("vendor", "vend.mou"):
+                    'import "../lib.mou"\n'
+                    "fn vend() -> Int { return "
+                    "widget_size(Widget { v: 1 }) }\n",
+                os.path.join(".hidden", "hid.mou"):
+                    'import "../lib.mou"\n'
+                    "fn hid() -> Int { return "
+                    "widget_size(Widget { v: 1 }) }\n"}
+    for rel, src in ws_files.items():
+        open(os.path.join(ws, rel), "w").write(src)
+    os.symlink(ws, os.path.join(ws, "loop"))
+    os.symlink(os.path.join(ws, "lib.mou"),
+               os.path.join(ws, "linkfile.mou"))
+    ws_uri = {rel: uri_of(os.path.join(ws, rel))
+              for rel in ["lib.mou", "main.mou", "other.mou",
+                          "chain.mou", "trans.mou",
+                          "unknown.mou", "newfile.mou"]}
+
+    def ws_refs(client, uri, pos, include):
+        r = client.request("textDocument/references", {
+            "textDocument": {"uri": uri}, "position": pos,
+            "context": {"includeDeclaration": include}})
+        return r.get("result")
+
+    def ws_prep(client, uri, pos):
+        r = client.request("textDocument/prepareRename", {
+            "textDocument": {"uri": uri}, "position": pos})
+        return r.get("result")
+
+    def ws_rename(client, uri, pos, new_name):
+        return client.request("textDocument/rename", {
+            "textDocument": {"uri": uri}, "position": pos,
+            "newName": new_name})
+
+    def by_uri(locs):
+        out = {}
+        for loc in locs or []:
+            out[loc["uri"]] = out.get(loc["uri"], 0) + 1
+        return out
+
+    def change_counts(resp):
+        changes = (resp.get("result") or {}).get("changes", {})
+        return {u: len(v) for u, v in changes.items()}
+
+    cw = Client()
+    cw.request("initialize", {"processId": None,
+                              "rootUri": uri_of(ws),
+                              "capabilities": {}})
+    cw.notify("initialized", {})
+    for rel, src in [("main.mou", ws_main_src),
+                     ("other.mou", ws_other_src)]:
+        cw.notify("textDocument/didOpen", {"textDocument": {
+            "uri": ws_uri[rel], "languageId": "moulang",
+            "version": 1, "text": src}})
+        cw.diags_for(ws_uri[rel])
+    size_pos = cpos(ws_main_src, "widget_size(w)", 1, 2)
+    uses = ws_refs(cw, ws_uri["main.mou"], size_pos, False)
+    check("ws-references-fn-all-importers",
+          by_uri(uses) == {ws_uri["lib.mou"]: 1,
+                           ws_uri["main.mou"]: 2,
+                           ws_uri["other.mou"]: 1,
+                           ws_uri["chain.mou"]: 1,
+                           ws_uri["trans.mou"]: 1},
+          str(uses))
+    with_decl = ws_refs(cw, ws_uri["main.mou"], size_pos, True)
+    check("ws-references-include-declaration-first",
+          len(with_decl or []) == 7
+          and loc_key(with_decl[0])
+          == (ws_uri["lib.mou"], 1, 3, 14),
+          str(with_decl))
+    widget_pos = cpos(ws_main_src, "Widget { v: 3 }", 1, 2)
+    wuses = ws_refs(cw, ws_uri["main.mou"], widget_pos, False)
+    check("ws-references-struct-all-importers",
+          by_uri(wuses) == {ws_uri["lib.mou"]: 2,
+                            ws_uri["main.mou"]: 1,
+                            ws_uri["other.mou"]: 1,
+                            ws_uri["chain.mou"]: 1,
+                            ws_uri["trans.mou"]: 1},
+          str(wuses))
+    other_pos = cpos(ws_other_src, "widget_size", 1, 2)
+    check("ws-prepare-rename-from-importer",
+          ws_prep(cw, ws_uri["other.mou"], other_pos)
+          == {"range": rng(1, 27, 38),
+              "placeholder": "widget_size"}
+          and ws_prep(cw, ws_uri["main.mou"], widget_pos)
+          == {"range": rng(2, 10, 16),
+              "placeholder": "Widget"},
+          str(ws_prep(cw, ws_uri["other.mou"], other_pos)))
+    r = ws_rename(cw, ws_uri["other.mou"], other_pos,
+                  "widget_extent")
+    check("ws-rename-fn-all-files",
+          change_counts(r) == {ws_uri["lib.mou"]: 2,
+                               ws_uri["main.mou"]: 2,
+                               ws_uri["other.mou"]: 1,
+                               ws_uri["chain.mou"]: 1,
+                               ws_uri["trans.mou"]: 1}
+          and all(e["newText"] == "widget_extent"
+                  for v in r["result"]["changes"].values()
+                  for e in v),
+          str(r))
+    # applying the edits to every file keeps the project
+    # checking clean, the shadowing local untouched, and the
+    # symbol consistent (declaration + all uses renamed)
+    import re as _re
+    applied_dir = os.path.join(tmp, "applied")
+    os.makedirs(applied_dir)
+    applied_texts = {}
+    for rel in ["lib.mou", "main.mou", "other.mou",
+                "chain.mou", "trans.mou"]:
+        text = ws_files[rel]
+        edits = r["result"]["changes"].get(ws_uri[rel], [])
+        for e in sorted(edits, key=lambda e: (
+                e["range"]["start"]["line"],
+                e["range"]["start"]["character"]),
+                reverse=True):
+            li = e["range"]["start"]["line"]
+            sc = e["range"]["start"]["character"]
+            ec = e["range"]["end"]["character"]
+            lines = text.split("\n")
+            assert lines[li][sc:ec] == "widget_size", lines[li]
+            lines[li] = lines[li][:sc] + e["newText"] \
+                + lines[li][ec:]
+            text = "\n".join(lines)
+        applied_texts[rel] = text
+        open(os.path.join(applied_dir, rel), "w").write(text)
+    cw.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(os.path.join(applied_dir, "main.mou")),
+        "languageId": "moulang", "version": 1,
+        "text": applied_texts["main.mou"]}})
+    d = cw.diags_for(uri_of(os.path.join(applied_dir,
+                                         "main.mou")))
+    check("ws-rename-applied-parses-clean",
+          d["diagnostics"] == []
+          and "fn widget_extent(w: Widget)"
+          in applied_texts["lib.mou"]
+          # shadow local (decl+use), string and comment keep
+          # the old name; every real use is renamed
+          and len(_re.findall(r"\bwidget_size\b",
+                              applied_texts["main.mou"])) == 4
+          and all("widget_size" not in applied_texts[rel]
+                  for rel in ["lib.mou", "other.mou",
+                              "chain.mou", "trans.mou"]),
+          str(d))
+    r = ws_rename(cw, ws_uri["main.mou"], widget_pos, "Gadget")
+    check("ws-rename-struct-all-files",
+          change_counts(r) == {ws_uri["lib.mou"]: 3,
+                               ws_uri["main.mou"]: 1,
+                               ws_uri["other.mou"]: 1,
+                               ws_uri["chain.mou"]: 1,
+                               ws_uri["trans.mou"]: 1},
+          str(r))
+    check("ws-rename-invalid-newname-error",
+          ws_rename(cw, ws_uri["other.mou"], other_pos,
+                    "fn").get("error", {}).get("code") == -32602
+          and ws_rename(cw, ws_uri["main.mou"], widget_pos,
+                        "gadget").get("error", {}).get("code")
+          == -32602)
+    # locals stay current-document even with a workspace root
+    local_pos = cpos(ws_main_src, "return widget_size", 2, 9)
+    lrefs = ws_refs(cw, ws_uri["main.mou"], local_pos, True)
+    r = ws_rename(cw, ws_uri["main.mou"], local_pos, "size")
+    check("ws-local-stays-current-document",
+          len(lrefs or []) == 2
+          and all(l["uri"] == ws_uri["main.mou"]
+                  for l in lrefs)
+          and change_counts(r) == {ws_uri["main.mou"]: 2},
+          "%s %s" % (lrefs, r))
+    field_pos = cpos(ws_other_src, "Widget { v: 1 }", 1, 9)
+    check("ws-field-null",
+          ws_prep(cw, ws_uri["other.mou"], field_pos) is None
+          and ws_refs(cw, ws_uri["other.mou"], field_pos,
+                      True) == [])
+    cw.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["unknown.mou"], "languageId": "moulang",
+        "version": 1, "text": ws_files["unknown.mou"]}})
+    cw.diags_for(ws_uri["unknown.mou"])
+    unk_pos = cpos(ws_files["unknown.mou"], "widget_size", 1, 2)
+    check("ws-unknown-symbol-null",
+          ws_prep(cw, ws_uri["unknown.mou"], unk_pos) is None
+          and ws_refs(cw, ws_uri["unknown.mou"], unk_pos,
+                      True) == [])
+    # unsaved open version wins over disk: an extra use added
+    # in the editor (not written) is counted
+    unsaved_main = ws_main_src + (
+        "fn extra() -> Int { return "
+        "widget_size(Widget { v: 7 }) }\n")
+    cw.notify("textDocument/didChange", {
+        "textDocument": {"uri": ws_uri["main.mou"],
+                         "version": 2},
+        "contentChanges": [{"text": unsaved_main}]})
+    cw.diags_for(ws_uri["main.mou"])
+    uses = ws_refs(cw, ws_uri["main.mou"], size_pos, False)
+    check("ws-unsaved-document-wins",
+          by_uri(uses).get(ws_uri["main.mou"]) == 3
+          and len(uses or []) == 7, str(uses))
+    # an open document not yet on disk joins the workspace
+    new_src = ('import "lib.mou"\n'
+               "fn fresh() -> Int { return "
+               "widget_size(Widget { v: 5 }) }\n")
+    cw.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["newfile.mou"], "languageId": "moulang",
+        "version": 1, "text": new_src}})
+    cw.diags_for(ws_uri["newfile.mou"])
+    uses = ws_refs(cw, ws_uri["main.mou"], size_pos, False)
+    check("ws-open-undisked-document-counted",
+          by_uri(uses).get(ws_uri["newfile.mou"]) == 1
+          and len(uses or []) == 8, str(uses))
+    # unsaved declaration file: a shifted declaration is
+    # found at its open-text position, not the disk one
+    cw.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["lib.mou"], "languageId": "moulang",
+        "version": 1, "text": "// shifted\n" + lib_src}})
+    cw.diags_for(ws_uri["lib.mou"])
+    with_decl = ws_refs(cw, ws_uri["other.mou"], other_pos,
+                        True)
+    r = ws_rename(cw, ws_uri["other.mou"], other_pos,
+                  "widget_extent")
+    lib_edits = (r.get("result") or {}).get(
+        "changes", {}).get(ws_uri["lib.mou"], [])
+    check("ws-unsaved-declaration-position",
+          len(with_decl or []) == 9
+          and loc_key(with_decl[0])
+          == (ws_uri["lib.mou"], 2, 3, 14)
+          and [e["range"]["start"]["line"]
+               for e in lib_edits] == [2, 3],
+          "%s %s" % (with_decl, r))
+    check("ws-client-clean-exit", cw.close() == 0)
+
+    # no workspace root: v1.12 behavior (current document
+    # only, import-declared symbols not renameable)
+    cn = Client()
+    cn.request("initialize", {"processId": None,
+                              "rootUri": None,
+                              "capabilities": {}})
+    cn.notify("initialized", {})
+    cn.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["main.mou"], "languageId": "moulang",
+        "version": 1, "text": ws_main_src}})
+    cn.diags_for(ws_uri["main.mou"])
+    uses = ws_refs(cn, ws_uri["main.mou"], size_pos, True)
+    check("no-root-references-current-only",
+          len(uses or []) == 3
+          and loc_key(uses[0]) == (ws_uri["lib.mou"], 1, 3, 14)
+          and all(l["uri"] == ws_uri["main.mou"]
+                  for l in uses[1:]), str(uses))
+    check("no-root-rename-import-null",
+          ws_prep(cn, ws_uri["main.mou"], size_pos) is None
+          and ws_rename(cn, ws_uri["main.mou"], size_pos,
+                        "widget_extent").get("result") is None)
+    check("no-root-client-clean-exit", cn.close() == 0)
+
+    # workspaceFolders[0].uri as the root
+    cf = Client()
+    cf.request("initialize", {
+        "processId": None, "rootUri": None,
+        "workspaceFolders": [{"uri": uri_of(ws),
+                              "name": "ws"}],
+        "capabilities": {}})
+    cf.notify("initialized", {})
+    cf.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["other.mou"], "languageId": "moulang",
+        "version": 1, "text": ws_other_src}})
+    cf.diags_for(ws_uri["other.mou"])
+    uses = ws_refs(cf, ws_uri["other.mou"], other_pos, False)
+    check("workspace-folders-root",
+          len(uses or []) == 6, str(uses))
+    check("workspace-folders-client-clean-exit",
+          cf.close() == 0)
+
+    # rootPath as the root
+    cp = Client()
+    cp.request("initialize", {"processId": None,
+                              "rootPath": ws,
+                              "capabilities": {}})
+    cp.notify("initialized", {})
+    cp.notify("textDocument/didOpen", {"textDocument": {
+        "uri": ws_uri["other.mou"], "languageId": "moulang",
+        "version": 1, "text": ws_other_src}})
+    cp.diags_for(ws_uri["other.mou"])
+    check("root-path-root",
+          ws_prep(cp, ws_uri["other.mou"], other_pos)
+          is not None
+          and len(ws_refs(cp, ws_uri["other.mou"], other_pos,
+                          False) or []) == 6)
+    check("root-path-client-clean-exit", cp.close() == 0)
 
     # shutdown -> null result; request after shutdown -> error;
     # exit after shutdown -> code 0

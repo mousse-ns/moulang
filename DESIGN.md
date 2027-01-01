@@ -1547,3 +1547,101 @@ selfhost 文件经 mouc fmt -w 后 --check 干净。当天真用
 报 E_VENDOR_002（path 依赖与 --check 不受影响）。下一步
 评估：摩擦项（Result.or、str.rfind、read_chunk 非阻塞
 形），或 major 增量化。
+
+## v1.14.0（2027-01-01 每日进化）：LSP 跨文件 references + rename
+
+决议：执行 v1.12 节留的输项（rename 只当前文档、无
+workspace 索引、import 符号不可 rename）。场景：agent/编辑器
+在多文件项目里（main.mou import "lib.mou"，或 lib 被多个
+文件 import）对顶层 fn/struct/program 做 references 应列出
+工作区内全部使用处，rename 应一次改掉声明与所有文件里的
+使用处，改名不漏。验收标准先行钉死：工作区根取
+initialize 的 rootUri（或 workspaceFolders[0].uri，无则
+rootPath；根不存在/不是目录按无根处理），无根时退回
+v1.12 行为（只当前文档、import 符号不可 rename）不报错；
+扫描根下递归 .mou 文件并逐个 lex+parse（cap 模式同现有），
+有界且界限记明（见下），跳过 vendor/ 与隐藏目录、不跟随
+符号链接目录，语法坏的文件跳过不崩；顶层符号以「声明
+文件 + 名字」为身份，references 返回声明文件与所有
+import 它（含传递 import）的文件中的使用处，
+includeDeclaration 控制声明处（声明不在当前文档时排
+首位，同 v1.11 口径），遮蔽规则与单文件解析一致（同名
+局部遮蔽顶层不算，自己声明同名顶层符号的文件、未
+import 声明文件却用同名未知符号的文件都不算）；打开的
+未保存文档版本优先于磁盘版（含尚未落盘的打开文档、
+声明文件未保存时声明位置按打开文本重定，名字已不在
+声明文件打开文本中则回 []/null 不拿旧位置硬改）；rename
+对顶层符号（含从使用处触发、含声明在 import 文件中）
+返回 WorkspaceEdit，changes 按 uri 分组覆盖全部文件，
+newName 校验同 v1.12（合法标识符、非关键字、struct 大写
+开头，非法 -32602 无 edit，先判可重命名性），
+prepareRename 对跨文件顶层符号返回 range+placeholder
+不再 null；局部符号（let/mut/param/for）行为不变、只当前
+文档；字段/方法/字符串/注释/未知/语法无效仍 null/[]。
+权限面不扩：扫描只走 mouc 已有 io.read_dir("/") 读路径
+（list_dir/stat/stat_size/realpath/read 逐调用 containment
+复查不变），不新增能力；语言面/语义/诊断/CLI 逐字节
+不变，bootstrap 不动。
+
+实现：selfhost/lsp.mou 的 LSt 新增 root（initialize 时按
+上序解析并验目录）；出现处扫描从 ls_occurrences 泛化为
+ls_occurrences_in（单文件版，参数带声明文件路径与该文件
+未解析使用处实际解析到的 provider 文件），references 与
+rename 共用。工作区扫描 ls_scan_dir 用 list_dir 递归
+（不用 walk：要剪枝 vendor/隐藏、要部分结果、要逐文件
+上限）：上限为扫描文件至多 512 个、单文件至多 1 MiB、
+扫描磁盘文本合计至多 16 MiB、目录深度至多 16、 检查的目录条目
+至多 20000；vendor/ 与点开头条目跳过，符号链接
+目录与文件以 realpath 与期望路径比对识别并跳过（根
+本身可为符号链接）；打开文档与声明文件即使在根外或超
+界也始终纳入。每个文件 lex+parse 一次（cap=1），import
+边由顶层 import 节点按 loader 形式校验后相对导入文件
+目录规范化。使用处判定：先 classify + 作用域行走（局部
+遮蔽先行），再同文件顶层，最后 provider——
+ls_ws_provider 沿 import 图做 loader 序 DFS（直接 import
+按序、各自的 import 紧随，访问集防环），且 import 目标
+必须落在用符号文件的目录树内（同 loader 的 main 树
+约束口径）；provider 不是声明文件的使用处不计。目标
+声明位置从扫描到的声明文件（打开文本优先）按名字+节点
+kind 重定。结果按文件路径排序、文件内文档序，rename 的
+changes 同序分组。无根/局部走 ls_current_occs，判定与
+v1.12 逐字同路（未解析使用处假设解析到 import 目标的
+旧口径只在该路径保留）。
+
+证据：tests/run_lsp.py 新增 22 项（专用工作区
+lib+main+other+chain/trans 传递 import 三文件以上场景：
+fn/struct references 全部 importer 精确分组、
+includeDeclaration 声明首位、prepareRename 从 importer
+触发、rename fn/struct 全部文件 edits 精确分组、应用
+edits 到全部文件后打开零诊断且遮蔽局部/字符串/注释
+旧名保留、非法/关键字/struct 小写新名 -32602、局部只
+当前文档、字段/未知 null、未保存文档多一处使用计入、
+未落盘打开文档计入、声明文件未保存移位后声明位置与
+rename edits 跟随打开文本、无根退回当前文档且 import
+符号 rename null、workspaceFolders 与 rootPath 两种根；
+vendor/、.hidden/、符号链接目录 loop、符号链接文件、
+同名自声明文件、未知同名文件、语法坏 importer 均在
+场景内且不计入），并更新 v1.11/v1.12 两项旧期望
+（import 符号 references 计入另一 importer、rename
+跨四文件）。LSP 套件 121 PASS。make test 全绿
+（749 PASS、0 FAIL），make selfhost A==B 292/0 逐字节
+一致，改动的 selfhost/lsp.mou 经 mouc fmt --check 干净。
+另实测以本仓库为根（144 个 .mou）references 约 1.2 秒
+返回（每次请求重扫描、无缓存）。
+
+输项如实：扫描有界，超界文件（>512 个、单文件 >1 MiB、
+合计 >16 MiB、深度 >16）静默不纳入，references/rename
+可能漏改（打开文档与声明文件除外）；vendor/ 与隐藏
+目录内的使用处不查（声明文件在其中时其内部出现处
+查、其它 vendor 文件不查）；符号链接拼写不统一（经
+链接 import 声明文件的使用处、链接文件本身不计）；
+只认第一个 workspace folder，initialize 后根变化
+（didChangeWorkspaceFolders）不跟随；不 import 声明
+文件的使用处不计，即使扁平合并后在同一程序里能解析
+（如 lib 用 main 里定义的符号）；import 中间文件语法
+坏或超界时传递边断开；无语义冲突检测不变（改到同
+作用域已有名照常返回 edits）；每次 references/rename/
+prepareRename（跨文件时）重扫描重 parse 整个工作区，
+无缓存；hover/definition/completion 口径不变（import
+声明仍按磁盘文本）。下一步评估：摩擦项（Result.or、
+str.rfind、read_chunk 非阻塞形），或 major 增量化。

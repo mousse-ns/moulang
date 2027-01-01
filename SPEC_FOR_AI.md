@@ -76,26 +76,38 @@ stdlib 模块名、内置构造器（ok/some/none/unit）与类型名、
 token 扫描：顶层声明名 + 模块/内置/关键字，模块成员
 照常，局部与 import 候选缺席。字符串/注释内（f-string
 插值按字符串）、数字后、未打开文档回空数组 []。
-textDocument/references（v1.11）：返回符号在当前文档内
+textDocument/references（v1.11，v1.14 跨文件）：返回符号
 的全部使用处 Location 数组，判定同一符号走与 hover/
 definition 相同的解析（同名不同作用域不误报，字段/
 方法/字符串/注释不算）；context.includeDeclaration 为
-true 时含声明处，import 符号含跨文件声明 Location（排
-首位）；跨文件使用处不查（无 workspace 索引）。未知
-符号/非标识符/未打开/语法无效回空数组 []。
+true 时含声明处，声明不在当前文档时跨文件声明
+Location 排首位。顶层 fn/struct/program 在 initialize
+给出工作区根（rootUri，或 workspaceFolders[0].uri，无则
+rootPath；根不是目录按无根）时查整个工作区：递归扫描
+根下 .mou（至多 512 文件、单文件 1 MiB、合计 16 MiB、
+深度 16、检查条目 20000；跳过 vendor/ 与隐藏条目、不
+跟随符号链接、语法坏文件跳过；打开文档与声明文件
+始终纳入且打开文本优先于磁盘），以「声明文件 + 名字」
+为身份，使用处须经 import（含传递，限用符号文件目录
+树内同 loader 约束）解析到该声明才计入，局部遮蔽与
+同名自声明不误报；无根时只查当前文档。局部符号始终
+只查当前文档。未知符号/非标识符/未打开/语法无效回
+空数组 []。
 textDocument/prepareRename 与 textDocument/rename
-（v1.12）：prepareRename 在可重命名符号（同文件声明的
-fn/struct/program、局部 param/let/mut/for，含从使用处
-触发）上返回 {range, placeholder}（光标 token 的 range
-与当前名）；rename 返回 WorkspaceEdit
-{changes: {<uri>: [TextEdit...]}}，edits 覆盖当前文档内
-该符号全部出现处（声明+全部使用，判定同一符号走与
-references 相同的解析，遮蔽不串，含 f-string 插值与
-record update 的 ..base），每个 edit 精确覆盖标识符。
-声明在 import 文件中的符号不可 rename（只改当前文档会
-与声明脱节，跨文件 rename 不做），与字段/方法名、字符串/
-注释内、关键字、未知符号、未打开、语法无效一样，
-prepareRename 与 rename 都回 null。newName 须为合法
+（v1.12，v1.14 跨文件）：prepareRename 在可重命名符号
+（顶层 fn/struct/program、局部 param/let/mut/for，含从
+使用处触发）上返回 {range, placeholder}（光标 token 的
+range 与当前名）；rename 返回 WorkspaceEdit
+{changes: {<uri>: [TextEdit...]}}，edits 覆盖该符号全部
+出现处（声明+全部使用，判定同一符号走与 references
+相同的解析，遮蔽不串，含 f-string 插值与 record update
+的 ..base），每个 edit 精确覆盖标识符。有工作区根时
+顶层符号跨全部文件改（声明在 import 文件中亦可，扫描
+界限与身份判定同 references）；无根时顶层符号只改当前
+文档、声明在 import 文件中的符号不可 rename；局部符号
+始终只改当前文档。字段/方法名、字符串/注释内、关键字、
+未知符号、未打开、语法无效，prepareRename 与 rename
+都回 null。newName 须为合法
 标识符（首字符字母/下划线、后续字母数字下划线，ASCII
 口径与 lexer 一致）且非关键字，struct 的新名还须大写
 开头；非法回 JSON-RPC error -32602 不产生 edit（先判
@@ -104,8 +116,9 @@ prepareRename 与 rename 都回 null。newName 须为合法
 产生重复声明或遮蔽捕获。
 file URI 百分号解码（含中文路径）。健壮性：畸形 JSON 回
 -32700 并继续服务；缺失/非法/超大（>16MiB）Content-Length
-为不可恢复分帧错误，回 -32700 后以 1 退出。无跨文件 rename、
-无 workspace 索引、无增量同步，单线程顺序处理；
+为不可恢复分帧错误，回 -32700 后以 1 退出。工作区扫描每次请求重做、无缓存，
+只认第一个 workspace folder 且根变化不跟随；无增量
+同步，单线程顺序处理；
 会话受 mouc 程序 cpu_ms 预算（600s 进程 CPU，空闲不计）
 上限约束。lsp 只进 selfhost，bootstrap 存档无此命令；
 通用 usage 文案因此不动。

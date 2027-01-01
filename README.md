@@ -56,15 +56,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.13.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.14.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.13.0-linux-x86_64.tar.gz`）：
+`moulang-1.14.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.13.0-linux-x86_64/
+moulang-1.14.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,14 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.14.0（2027-01-01）：LSP 跨文件 references + rename——
+initialize 给工作区根（rootUri/workspaceFolders/rootPath）
+时顶层 fn/struct/program 的 references 列全部 importer
+使用处、rename 一次改声明与全部文件（未保存打开文档
+优先，遮蔽/同名自声明不误报，扫描有界跳过 vendor/隐藏/
+符号链接）；无根退回当前文档，局部始终只当前文档。
+验收 LSP 套件 121 PASS、make test 全绿（749 PASS）、
+make selfhost A==B 292/0。
 v1.13.0（2026-12-31）：git 依赖——mou.json 可声明
 {"git": url, "rev": 完整 commit}（可选 subdir），vendor
 克隆到临时目录、detached checkout 核对 HEAD、按路径依赖

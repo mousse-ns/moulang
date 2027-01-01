@@ -6,8 +6,9 @@
 // the in-memory text), formatting via the fmt core, and
 // documentSymbol for top-level program/struct/fn, (v1.10)
 // hover + go-to-definition, (v1.11) completion +
-// references, and (v1.12) rename (prepareRename + rename,
-// current document only).
+// references, (v1.12) rename (prepareRename + rename), and
+// (v1.14) workspace-wide references/rename for top-level
+// symbols when initialize gives a root.
 //
 // Diagnostics are captured as values (cap=1 threaded through
 // lexer/parser/loader/sema, see common.mou Diag), never by
@@ -34,10 +35,11 @@
 
 struct LDoc { uri: Str, path: Str, text: Str, version: Int,
   published: List<Str> }
-struct LSt { docs: List<LDoc>, initialized: Int, shutdown: Int }
+struct LSt { docs: List<LDoc>, initialized: Int,
+  shutdown: Int, root: Str }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.13.0" }
+fn ls_version() -> Str { return "1.14.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {
@@ -390,7 +392,7 @@ fn ls_put_doc(st: LSt, doc: LDoc) -> LSt {
   }
   if !replaced { docs = list.push(docs, doc) }
   return LSt { docs: docs, initialized: st.initialized,
-    shutdown: st.shutdown }
+    shutdown: st.shutdown, root: st.root }
 }
 fn ls_drop_doc(st: LSt, uri: Str) -> LSt {
   mut docs: List<LDoc> = []
@@ -400,7 +402,7 @@ fn ls_drop_doc(st: LSt, uri: Str) -> LSt {
     i = i + 1
   }
   return LSt { docs: docs, initialized: st.initialized,
-    shutdown: st.shutdown }
+    shutdown: st.shutdown, root: st.root }
 }
 fn ls_with_published(doc: LDoc, published: List<Str>) -> LDoc {
   return LDoc { uri: doc.uri, path: doc.path, text: doc.text,
@@ -1472,34 +1474,318 @@ fn ls_loc_json(uri: Str, line: Int, sc: Int, ec: Int)
 }
 struct LRange { line: Int, sc: Int, ec: Int }
 
-// every occurrence of target in the current document, in
-// document order, re-resolved token by token through the
-// same classify/env/top-level logic as hover (see the
-// references note above); the declaration site is included
-// only when include_decl is 1 and it lives in this document.
-// Candidate tokens include the contextual keywords that may
-// name a declaration (caps/budget/effects/require/ensure, as
-// in ls_resolve); classify nulls their keyword uses (program
-// sections, effects list, require/ensure statements), so a
-// param named caps renames/references like any other name.
-fn ls_occurrences(caps: Caps, doc: LDoc, target: LDecl,
-  include_decl: Int) -> Result<List<LRange>, Err>
+// ---------- workspace references & rename (v1.14) ----------
+// Top-level fn/struct/program symbols are identified by
+// (declaration file, name). When initialize gave a workspace
+// root (rootUri, else workspaceFolders[0].uri, else rootPath;
+// a root that is not a directory counts as no root), the root
+// is scanned recursively for .mou files and every file is
+// lexed+parsed in capture mode; a use counts when it resolves
+// to the target declaration under the same rules as hover:
+// a shadowing local wins, then a same-file top-level
+// declaration, then the first imported declaration in loader
+// order (direct imports in order, each followed by its own
+// imports, confined to the using file's directory tree as the
+// loader confines them). So files that declare their own
+// same-name symbol, use the name without importing the
+// declaration file, or shadow it locally never match, and
+// transitive importers do. Open documents override disk text
+// (unsaved edits count, including an open document not yet
+// on disk and a shifted declaration in an open declaration
+// file, whose position is re-derived from the open text; if
+// the name is no longer declared there, the symbol answers
+// []/null rather than editing against stale positions).
+// Bounds, recorded in DESIGN.md v1.14: at most 512 scanned
+// files, each at most 1 MiB, at most 16 MiB of scanned disk
+// text, directory depth at most 16, at most 20000 directory
+// entries examined; vendor/ and hidden (dot) entries are
+// skipped, symlinked directories and files are not followed
+// (the root itself may be a symlink), syntax-invalid files
+// are skipped without killing the server. Open documents
+// and the declaration file are always included even when
+// outside the root or past a bound. With no root, behavior
+// is exactly v1.12: current document only, import-declared
+// symbols not renameable. Locals (param/let/mut/for) are
+// always current-document only. Scanning reads through the
+// existing io.read_dir("/") cap; no new capability.
+struct LWFile { path: Str, uri: Str, text: Str,
+  toks: List<Tok>, nodes: List<Node>, root: Int, ok: Int,
+  imports: List<Str> }
+struct LScan { paths: List<Str>, seen: Int }
+struct LDfs { prov: Str, visited: List<Str> }
+struct LOpen { found: Int, uri: Str, text: Str }
+struct LWSym { files: List<LWFile>, target: LDecl,
+  decl_path: Str, found: Int }
+
+fn ls_norm_path(path: Str) -> Str {
+  if path.len == 0 { return "" }
+  return cm_normalize(path)
+}
+fn ls_join_path(dir: Str, name: Str) -> Str {
+  if dir == "/" { return "/" + name }
+  return dir + "/" + name
+}
+fn ls_is_top(decl: LDecl) -> Bool {
+  return decl.nkind == 0 || decl.nkind == 3 || decl.nkind == 4
+}
+fn ls_file_index(files: List<LWFile>, path: Str) -> Int {
+  mut i = 0
+  while i < files.len {
+    if files[i].path == path { return i }
+    i = i + 1
+  }
+  return -1
+}
+fn ls_parse_file(caps: Caps, path: Str, uri: Str, text: Str)
+  -> LWFile
+  effects [io.write, sys]
+  requires true
+{
+  mut display = path
+  if display.len == 0 { display = "<untitled>" }
+  let lexed = lx_lex(caps, text, display, 1)
+  if lexed.diags.len > 0 {
+    return LWFile { path: path, uri: uri, text: text,
+      toks: lexed.toks, nodes: [], root: -1, ok: 0,
+      imports: [] }
+  }
+  let parsed = ps_file(caps, lexed.toks,
+    PS { pos: 0, nodes: [], fors: 0,
+    end: lexed.toks.len - 1, cap: 1, diags: [] })
+  if parsed.ps.diags.len > 0 {
+    return LWFile { path: path, uri: uri, text: text,
+      toks: lexed.toks, nodes: [], root: -1, ok: 0,
+      imports: [] }
+  }
+  let nodes = parsed.ps.nodes
+  let root = nodes[parsed.node]
+  mut imports: List<Str> = []
+  if path.len > 0 {
+    mut i = 0
+    while i < root.kids.len {
+      let kid = nodes[root.kids[i]]
+      if kid.kind == 30 {
+        let rel = kid.text
+        if rel.len >= 5 && cm_ends(rel, ".mou") &&
+          str.byte_at(rel, 0) != 47 &&
+          str.find(rel, "\\", 0) < 0 {
+          let joined = cm_normalize(cm_dir_of(path) + "/" + rel)
+          if !list.contains(imports, joined) {
+            imports = list.push(imports, joined)
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  return LWFile { path: path, uri: uri, text: text,
+    toks: lexed.toks, nodes: nodes, root: parsed.node, ok: 1,
+    imports: imports }
+}
+fn ls_open_text(st: LSt, path: Str) -> LOpen {
+  mut i = 0
+  while i < st.docs.len {
+    if ls_norm_path(st.docs[i].path) == path && path.len > 0 {
+      return LOpen { found: 1, uri: st.docs[i].uri,
+        text: st.docs[i].text }
+    }
+    i = i + 1
+  }
+  return LOpen { found: 0, uri: "", text: "" }
+}
+fn ls_scan_dir(caps: Caps, dir: Str, dir_canon: Str,
+  depth: Int, acc: LScan) -> Result<LScan, Err>
   effects [io.write, io.read, sys]
   requires true
 {
+  if depth > 16 || acc.paths.len >= 512 || acc.seen >= 20000 {
+    return ok(acc)
+  }
+  let listed = caps.in_root.list_dir(mn_rel_of_abs(dir))
+  if !result.is_ok(listed) { return ok(acc) }
+  let names = listed?
+  mut cur = acc
+  mut i = 0
+  while i < names.len && cur.paths.len < 512 &&
+    cur.seen < 20000 {
+    let name = names[i]
+    cur = LScan { paths: cur.paths, seen: cur.seen + 1 }
+    if str.byte_at(name, 0) != 46 {
+      let path = ls_join_path(dir, name)
+      let kind = caps.in_root.stat(mn_rel_of_abs(path))
+      if result.is_ok(kind) {
+        if kind? == 2 && name != "vendor" {
+          let rp = caps.in_root.realpath(mn_rel_of_abs(path))
+          if result.is_ok(rp) &&
+            rp? == ls_join_path(dir_canon, name) {
+            cur = ls_scan_dir(caps, path, rp?, depth + 1,
+              cur)?
+          }
+        } else {
+          if kind? == 1 && cm_ends(name, ".mou") {
+            let rp = caps.in_root.realpath(mn_rel_of_abs(path))
+            let size = caps.in_root.stat_size(
+              mn_rel_of_abs(path))
+            if result.is_ok(rp) &&
+              rp? == ls_join_path(dir_canon, name) &&
+              result.is_ok(size) && size? <= 1048576 {
+              cur = LScan { paths: list.push(cur.paths, path),
+                seen: cur.seen }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  return ok(cur)
+}
+fn ls_ws_files(caps: Caps, st: LSt, doc: LDoc,
+  decl_path: Str) -> Result<List<LWFile>, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  mut paths: List<Str> = []
+  if st.root.len > 0 {
+    let rp = caps.in_root.realpath(mn_rel_of_abs(st.root))
+    mut canon = st.root
+    if result.is_ok(rp) { canon = rp? }
+    let scan = ls_scan_dir(caps, st.root, canon, 0,
+      LScan { paths: [], seen: 0 })?
+    paths = scan.paths
+  }
+  mut i = 0
+  while i < st.docs.len {
+    let p = ls_norm_path(st.docs[i].path)
+    if p.len > 0 && !list.contains(paths, p) {
+      paths = list.push(paths, p)
+    }
+    i = i + 1
+  }
+  if decl_path.len > 0 && !list.contains(paths, decl_path) {
+    paths = list.push(paths, decl_path)
+  }
+  let doc_path = ls_norm_path(doc.path)
+  mut files: List<LWFile> = []
+  mut total = 0
+  mut pi = 0
+  while pi < paths.len {
+    let p = paths[pi]
+    mut text = ""
+    mut uri = ls_path_uri(p)
+    mut have = false
+    if p == doc_path && doc_path.len > 0 {
+      text = doc.text
+      uri = doc.uri
+      have = true
+    } else {
+      let open = ls_open_text(st, p)
+      if open.found == 1 {
+        text = open.text
+        uri = open.uri
+        have = true
+      } else {
+        if total <= 16777216 || p == decl_path {
+          let rd = caps.in_root.read(mn_rel_of_abs(p))
+          if result.is_ok(rd) {
+            text = rd?
+            uri = ls_path_uri(p)
+            have = true
+            total = total + text.len
+          }
+        }
+      }
+    }
+    if have {
+      files = list.push(files, ls_parse_file(caps, p, uri,
+        text))
+    }
+    pi = pi + 1
+  }
+  mut keys: List<Str> = []
+  mut fi = 0
+  while fi < files.len {
+    keys = list.push(keys, files[fi].path)
+    fi = fi + 1
+  }
+  return ok(list.sort_by(files, keys))
+}
+fn ls_declares(file: LWFile, name: Str, struct_only: Int)
+  -> Bool
+{
+  if file.ok == 0 || file.root < 0 { return false }
+  let root = file.nodes[file.root]
+  mut i = 0
+  while i < root.kids.len {
+    let kid = file.nodes[root.kids[i]]
+    if kid.text == name &&
+      (kid.kind == 4 || (kid.kind == 3 && struct_only == 0)) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+fn ls_ws_dfs(files: List<LWFile>, idx: Int, bound: Str,
+  name: Str, struct_only: Int, visited: List<Str>) -> LDfs
+{
+  mut vis = visited
+  mut prov = ""
+  let imports = files[idx].imports
+  mut i = 0
+  while i < imports.len && prov.len == 0 {
+    let p = imports[i]
+    if cm_within(bound, p) && !list.contains(vis, p) {
+      vis = list.push(vis, p)
+      let j = ls_file_index(files, p)
+      if j >= 0 {
+        if ls_declares(files[j], name, struct_only) {
+          prov = p
+        } else {
+          let r = ls_ws_dfs(files, j, bound, name,
+            struct_only, vis)
+          vis = r.visited
+          prov = r.prov
+        }
+      }
+    }
+    i = i + 1
+  }
+  return LDfs { prov: prov, visited: vis }
+}
+// file whose imported declaration of name a use in files[idx]
+// resolves to, "" when no import provides it
+fn ls_ws_provider(files: List<LWFile>, idx: Int, name: Str,
+  struct_only: Int) -> Str
+{
+  if files[idx].path.len == 0 { return "" }
+  let bound = cm_dir_of(files[idx].path)
+  let r = ls_ws_dfs(files, idx, bound, name, struct_only,
+    [files[idx].path])
+  return r.prov
+}
+// every occurrence of target in one file, in document order,
+// re-resolved token by token through the same classify/env/
+// top-level logic as hover (see the workspace note above);
+// prov_ident/prov_type name the file an otherwise-unresolved
+// identifier/type use in this file resolves to. The
+// declaration site is included only when include_decl is 1
+// and this file is the declaration file. Candidate tokens
+// include the contextual keywords that may name a
+// declaration (caps/budget/effects/require/ensure, as in
+// ls_resolve); classify nulls their keyword uses (program
+// sections, effects list, require/ensure statements), so a
+// param named caps renames/references like any other name.
+fn ls_occurrences_in(file: LWFile, target: LDecl,
+  decl_path: Str, prov_ident: Str, prov_type: Str,
+  include_decl: Int) -> List<LRange>
+{
   mut out: List<LRange> = []
-  let lines = str.split(doc.text, "\n")
+  if file.ok == 0 { return out }
+  let lines = str.split(file.text, "\n")
   let starts = ls_line_starts(lines)
-  mut display = doc.path
-  if display.len == 0 { display = "<untitled>" }
-  let lexed = lx_lex(caps, doc.text, display, 1)
-  if lexed.diags.len > 0 { return ok(out) }
-  let toks = lexed.toks
-  let parsed = ps_file(caps, toks,
-    PS { pos: 0, nodes: [], fors: 0, end: toks.len - 1,
-    cap: 1, diags: [] })
-  if parsed.ps.diags.len > 0 { return ok(out) }
-  let nodes = parsed.ps.nodes
+  let toks = file.toks
+  let nodes = file.nodes
   let eof = toks[toks.len - 1]
   mut i = 0
   while i < toks.len {
@@ -1507,32 +1793,36 @@ fn ls_occurrences(caps: Caps, doc: LDoc, target: LDecl,
     if (t.kind == 1 || t.kind == 6 || t.kind == 7 ||
       t.kind == 12 || t.kind == 13 || t.kind == 16) &&
       t.text == target.name {
-      let src = str.slice(doc.text,
+      let src = str.slice(file.text,
         ls_offset(starts, t.line, t.col),
         ls_offset(starts, t.line, t.col) + t.text.len)
       if src == t.text {
-        let class = ls_classify(nodes, toks, doc.text, lines,
-          starts, doc.uri, i)
+        let class = ls_classify(nodes, toks, file.text, lines,
+          starts, file.uri, i)
         mut matched = false
         if class.kind == 2 {
-          if include_decl == 1 &&
-            ls_same_decl(class.decl, target) {
+          if include_decl == 1 && file.path == decl_path &&
+            class.decl.line == target.line &&
+            class.decl.sc == target.sc {
             matched = true
           }
         } else {
           if class.kind == 3 {
-            let d = ls_top_same(nodes, toks, doc.text, lines,
-              starts, doc.uri, parsed.node, t.text, 1)
+            let d = ls_top_same(nodes, toks, file.text, lines,
+              starts, file.uri, file.root, t.text, 1)
             if d.found == 1 {
-              matched = ls_same_decl(d, target)
+              matched = file.path == decl_path &&
+                d.line == target.line && d.sc == target.sc
             } else {
-              if target.uri != doc.uri { matched = true }
+              matched = prov_type.len > 0 &&
+                prov_type == decl_path
             }
           }
           if class.kind == 0 {
-            let env = ls_env_walk(nodes, toks, doc.text, lines,
-              starts, doc.uri, parsed.node, t.line, t.col, [],
-              LPos { line: eof.line, col: eof.col + 1 })
+            let env = ls_env_walk(nodes, toks, file.text,
+              lines, starts, file.uri, file.root, t.line,
+              t.col, [], LPos { line: eof.line,
+              col: eof.col + 1 })
             mut d = ls_no_decl()
             mut j = env.decls.len - 1
             while j >= 0 && d.found == 0 {
@@ -1541,14 +1831,19 @@ fn ls_occurrences(caps: Caps, doc: LDoc, target: LDecl,
               }
               j = j - 1
             }
-            if d.found == 0 {
-              d = ls_top_same(nodes, toks, doc.text, lines,
-                starts, doc.uri, parsed.node, t.text, 0)
-            }
             if d.found == 1 {
               matched = ls_same_decl(d, target)
             } else {
-              if target.uri != doc.uri { matched = true }
+              let top = ls_top_same(nodes, toks, file.text,
+                lines, starts, file.uri, file.root, t.text, 0)
+              if top.found == 1 {
+                matched = file.path == decl_path &&
+                  top.line == target.line &&
+                  top.sc == target.sc
+              } else {
+                matched = prov_ident.len > 0 &&
+                  prov_ident == decl_path
+              }
             }
           }
         }
@@ -1562,9 +1857,70 @@ fn ls_occurrences(caps: Caps, doc: LDoc, target: LDecl,
     }
     i = i + 1
   }
-  return ok(out)
+  return out
 }
-fn ls_references(caps: Caps, doc: LDoc, line0: Int,
+// v1.12 current-document occurrences: an unresolved use is
+// assumed to resolve to the imported target, as before
+fn ls_current_occs(caps: Caps, doc: LDoc, target: LDecl,
+  include_decl: Int) -> Result<List<LRange>, Err>
+  effects [io.write, sys]
+  requires true
+{
+  let decl_path = ls_norm_path(ls_uri_path(target.uri)?)
+  mut prov = ""
+  if target.uri != doc.uri { prov = decl_path }
+  let file = ls_parse_file(caps, ls_norm_path(doc.path),
+    doc.uri, doc.text)
+  return ok(ls_occurrences_in(file, target, decl_path, prov,
+    prov, include_decl))
+}
+// scan the workspace and re-derive the target declaration
+// from the declaration file as scanned (open text wins)
+fn ls_ws_symbol(caps: Caps, st: LSt, doc: LDoc, hit: LHit)
+  -> Result<LWSym, Err>
+  effects [io.write, io.read, sys]
+  requires true
+{
+  let decl_path = ls_norm_path(ls_uri_path(hit.decl.uri)?)
+  let files = ls_ws_files(caps, st, doc, decl_path)?
+  let miss = LWSym { files: files, target: hit.decl,
+    decl_path: decl_path, found: 0 }
+  let idx = ls_file_index(files, decl_path)
+  if idx < 0 { return ok(miss) }
+  let file = files[idx]
+  if file.ok == 0 { return ok(miss) }
+  if decl_path == ls_norm_path(doc.path) {
+    return ok(LWSym { files: files, target: hit.decl,
+      decl_path: decl_path, found: 1 })
+  }
+  let lines = str.split(file.text, "\n")
+  let starts = ls_line_starts(lines)
+  let root = file.nodes[file.root]
+  mut target = ls_no_decl()
+  mut i = 0
+  while i < root.kids.len && target.found == 0 {
+    let kid = file.nodes[root.kids[i]]
+    if kid.text == hit.decl.name && kid.kind == hit.decl.nkind {
+      target = ls_decl_build(file.nodes, file.toks, file.text,
+        lines, starts, file.uri, root.kids[i])
+    }
+    i = i + 1
+  }
+  if target.found == 0 { return ok(miss) }
+  return ok(LWSym { files: files, target: target,
+    decl_path: decl_path, found: 1 })
+}
+fn ls_ws_occs(sym: LWSym, idx: Int, include_decl: Int)
+  -> List<LRange>
+{
+  let prov_ident = ls_ws_provider(sym.files, idx,
+    sym.target.name, 0)
+  let prov_type = ls_ws_provider(sym.files, idx,
+    sym.target.name, 1)
+  return ls_occurrences_in(sym.files[idx], sym.target,
+    sym.decl_path, prov_ident, prov_type, include_decl)
+}
+fn ls_references(caps: Caps, st: LSt, doc: LDoc, line0: Int,
   char0: Int, include_decl: Int) -> Result<Json, Err>
   effects [io.write, io.read, sys]
   requires true
@@ -1572,36 +1928,65 @@ fn ls_references(caps: Caps, doc: LDoc, line0: Int,
   let hit = ls_resolve(caps, doc, line0, char0)?
   if hit.decl.found == 0 { return ok(json.array([])) }
   let target = hit.decl
-  mut arr: List<Json> = []
-  if include_decl == 1 && target.uri != doc.uri {
-    arr = list.push(arr, ls_loc_json(target.uri, target.line,
-      target.sc, target.ec)?)
+  let decl_path = ls_norm_path(ls_uri_path(target.uri)?)
+  if !ls_is_top(target) || st.root.len == 0 ||
+    decl_path.len == 0 {
+    mut arr: List<Json> = []
+    if include_decl == 1 && target.uri != doc.uri {
+      arr = list.push(arr, ls_loc_json(target.uri,
+        target.line, target.sc, target.ec)?)
+    }
+    let occs = ls_current_occs(caps, doc, target,
+      include_decl)?
+    mut i = 0
+    while i < occs.len {
+      arr = list.push(arr, ls_loc_json(doc.uri, occs[i].line,
+        occs[i].sc, occs[i].ec)?)
+      i = i + 1
+    }
+    return ok(json.array(arr))
   }
-  let occs = ls_occurrences(caps, doc, target, include_decl)?
-  mut i = 0
-  while i < occs.len {
-    arr = list.push(arr, ls_loc_json(doc.uri, occs[i].line,
-      occs[i].sc, occs[i].ec)?)
-    i = i + 1
+  let sym = ls_ws_symbol(caps, st, doc, hit)?
+  if sym.found == 0 { return ok(json.array([])) }
+  mut arr: List<Json> = []
+  let decl_front = include_decl == 1 &&
+    decl_path != ls_norm_path(doc.path)
+  if decl_front {
+    arr = list.push(arr, ls_loc_json(sym.target.uri,
+      sym.target.line, sym.target.sc, sym.target.ec)?)
+  }
+  mut fi = 0
+  while fi < sym.files.len {
+    let file = sym.files[fi]
+    let occs = ls_ws_occs(sym, fi, include_decl)
+    mut i = 0
+    while i < occs.len {
+      let is_decl = file.path == decl_path &&
+        occs[i].line == sym.target.line &&
+        occs[i].sc == sym.target.sc
+      if !decl_front || !is_decl {
+        arr = list.push(arr, ls_loc_json(file.uri,
+          occs[i].line, occs[i].sc, occs[i].ec)?)
+      }
+      i = i + 1
+    }
+    fi = fi + 1
   }
   return ok(json.array(arr))
 }
 
-// ---------- rename (v1.12) ----------
+// ---------- rename (v1.12, workspace v1.14) ----------
 // prepareRename resolves the cursor symbol with ls_resolve
 // and answers {range, placeholder} (the cursor token's range
-// and the current name) when the declaration lives in the
-// current document: same-file fn/struct/program and locals
-// (param/let/mut/for), from the declaration or any use.
-// rename answers a WorkspaceEdit {changes: {<uri>: [edits]}}
-// covering every occurrence in the current document
-// (declaration + uses, via ls_occurrences, so shadowing
-// never crosses scopes). A symbol declared in an imported
-// file is not renameable here -- editing only this document
-// would detach it from its declaration, and cross-file
-// rename is not offered -- so both requests answer null for
-// it, as for field/method names, strings/comments, keywords,
-// unknown symbols, syntax-invalid and unopened documents.
+// and the current name) for locals and, with a workspace
+// root, top-level fn/struct/program wherever declared; with
+// no root a top-level symbol must be declared in the current
+// document, as in v1.12. rename answers a WorkspaceEdit
+// {changes: {<uri>: [edits]}} covering the declaration and
+// every use: across the workspace for top-level symbols with
+// a root, the current document otherwise. Field/method
+// names, strings/comments, keywords, unknown symbols,
+// syntax-invalid and unopened documents answer null.
 // newName must be a Moulang identifier by the lexer's rule
 // (letter or '_' first, then letters/digits/'_', ASCII) and
 // not a keyword (lx_keyword); a struct's new name must also
@@ -1627,30 +2012,69 @@ fn ls_valid_new_name(name: Str) -> Bool {
   }
   return lx_keyword(name) == 1
 }
-fn ls_prepare_rename(caps: Caps, doc: LDoc, line0: Int,
-  char0: Int) -> Result<Json, Err>
+fn ls_prepare_rename(caps: Caps, st: LSt, doc: LDoc,
+  line0: Int, char0: Int) -> Result<Json, Err>
   effects [io.write, io.read, sys]
   requires true
 {
   let hit = ls_resolve(caps, doc, line0, char0)?
-  if hit.decl.found == 0 || hit.decl.uri != doc.uri {
-    return ok(json.null())
+  if hit.decl.found == 0 { return ok(json.null()) }
+  let decl_path = ls_norm_path(ls_uri_path(hit.decl.uri)?)
+  if ls_is_top(hit.decl) && st.root.len > 0 &&
+    decl_path.len > 0 {
+    if decl_path != ls_norm_path(doc.path) {
+      let sym = ls_ws_symbol(caps, st, doc, hit)?
+      if sym.found == 0 { return ok(json.null()) }
+    }
+  } else {
+    if hit.decl.uri != doc.uri { return ok(json.null()) }
   }
   mut o = json.put(json.object(), "range",
     ls_range(hit.tline, hit.tsc, hit.tline, hit.tec)?)?
   o = json.put(o, "placeholder", json.from_str(hit.decl.name))?
   return ok(o)
 }
+fn ls_edits_json(occs: List<LRange>, new_name: Str)
+  -> Result<Json, Err>
+{
+  mut edits: List<Json> = []
+  mut i = 0
+  while i < occs.len {
+    mut e = json.put(json.object(), "range",
+      ls_range(occs[i].line, occs[i].sc, occs[i].line,
+      occs[i].ec)?)?
+    e = json.put(e, "newText", json.from_str(new_name))?
+    edits = list.push(edits, e)
+    i = i + 1
+  }
+  return ok(json.array(edits))
+}
 // status: 0 null, 1 WorkspaceEdit in result, 2 error message
-fn ls_rename(caps: Caps, doc: LDoc, line0: Int, char0: Int,
-  new_name: Str) -> Result<LRename, Err>
+fn ls_rename(caps: Caps, st: LSt, doc: LDoc, line0: Int,
+  char0: Int, new_name: Str) -> Result<LRename, Err>
   effects [io.write, io.read, sys]
   requires true
 {
   let hit = ls_resolve(caps, doc, line0, char0)?
-  if hit.decl.found == 0 || hit.decl.uri != doc.uri {
+  if hit.decl.found == 0 {
     return ok(LRename { status: 0, result: json.null(),
       message: "" })
+  }
+  let decl_path = ls_norm_path(ls_uri_path(hit.decl.uri)?)
+  let workspace = ls_is_top(hit.decl) && st.root.len > 0 &&
+    decl_path.len > 0
+  if !workspace && hit.decl.uri != doc.uri {
+    return ok(LRename { status: 0, result: json.null(),
+      message: "" })
+  }
+  mut sym = LWSym { files: [], target: hit.decl,
+    decl_path: decl_path, found: 0 }
+  if workspace {
+    sym = ls_ws_symbol(caps, st, doc, hit)?
+    if sym.found == 0 {
+      return ok(LRename { status: 0, result: json.null(),
+        message: "" })
+    }
   }
   if !ls_valid_new_name(new_name) {
     return ok(LRename { status: 2, result: json.null(),
@@ -1664,25 +2088,80 @@ fn ls_rename(caps: Caps, doc: LDoc, line0: Int, char0: Int,
       message: "invalid newName '" + new_name +
       "': struct names must start with an uppercase letter" })
   }
-  let occs = ls_occurrences(caps, doc, hit.decl, 1)?
+  if workspace {
+    mut changes = json.object()
+    mut total = 0
+    mut fi = 0
+    while fi < sym.files.len {
+      let occs = ls_ws_occs(sym, fi, 1)
+      if occs.len > 0 {
+        changes = json.put(changes, sym.files[fi].uri,
+          ls_edits_json(occs, new_name)?)?
+        total = total + occs.len
+      }
+      fi = fi + 1
+    }
+    if total == 0 {
+      return ok(LRename { status: 0, result: json.null(),
+        message: "" })
+    }
+    let result = json.put(json.object(), "changes",
+      changes)?
+    return ok(LRename { status: 1, result: result,
+      message: "" })
+  }
+  let occs = ls_current_occs(caps, doc, hit.decl, 1)?
   if occs.len == 0 {
     return ok(LRename { status: 0, result: json.null(),
       message: "" })
   }
-  mut edits: List<Json> = []
-  mut i = 0
-  while i < occs.len {
-    mut e = json.put(json.object(), "range",
-      ls_range(occs[i].line, occs[i].sc, occs[i].line,
-      occs[i].ec)?)?
-    e = json.put(e, "newText", json.from_str(new_name))?
-    edits = list.push(edits, e)
-    i = i + 1
-  }
   let changes = json.put(json.object(), doc.uri,
-    json.array(edits))?
+    ls_edits_json(occs, new_name)?)?
   let result = json.put(json.object(), "changes", changes)?
   return ok(LRename { status: 1, result: result, message: "" })
+}
+
+// workspace root from initialize params: rootUri, else
+// workspaceFolders[0].uri, else rootPath; "" when none is
+// given or the path is not an existing directory
+fn ls_root_from_params(caps: Caps, params: Json)
+  -> Result<Str, Err>
+  effects [io.read, sys]
+  requires true
+{
+  mut root = ""
+  let root_uri = ls_jstr(params, "rootUri")?
+  if root_uri.len > 0 {
+    root = ls_norm_path(ls_uri_path(root_uri)?)
+  }
+  if root.len == 0 {
+    let folders = ls_jget(params, "workspaceFolders")?
+    if json.type_of(folders) == "array" {
+      let items = json.items(folders)
+      if items.len > 0 {
+        let uri = ls_jstr(items[0], "uri")?
+        if uri.len > 0 {
+          root = ls_norm_path(ls_uri_path(uri)?)
+        }
+      }
+    }
+  }
+  if root.len == 0 {
+    let root_path = ls_jstr(params, "rootPath")?
+    if root_path.len > 0 {
+      if str.byte_at(root_path, 0) == 47 {
+        root = ls_norm_path(root_path)
+      } else {
+        let cwd = caps.sys.cwd()?
+        root = ls_norm_path(cwd + "/" + root_path)
+      }
+    }
+  }
+  if root.len > 0 {
+    let kind = mn_stat(caps, root)
+    if !result.is_ok(kind) || kind? != 2 { root = "" }
+  }
+  return ok(root)
 }
 
 // ---------- dispatch ----------
@@ -1738,8 +2217,9 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
     mut result = json.put(json.object(), "capabilities", caps_o)?
     result = json.put(result, "serverInfo", info)?
     ls_respond(caps, id, result)?
+    let root = ls_root_from_params(caps, params)?
     return ok(LSR { st: LSt { docs: st.docs, initialized: 1,
-      shutdown: st.shutdown }, exit_code: -1 })
+      shutdown: st.shutdown, root: root }, exit_code: -1 })
   }
   if method == "initialized" || method == "$/cancelRequest" {
     return ok(LSR { st: st, exit_code: -1 })
@@ -1747,7 +2227,8 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
   if method == "shutdown" {
     if has_id { ls_respond(caps, id, json.null())? }
     return ok(LSR { st: LSt { docs: st.docs,
-      initialized: st.initialized, shutdown: 1 }, exit_code: -1 })
+      initialized: st.initialized, shutdown: 1,
+      root: st.root }, exit_code: -1 })
   }
   if method == "textDocument/didOpen" {
     let td = ls_jget(params, "textDocument")?
@@ -1836,7 +2317,7 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
       if ls_jbool(ctx, "includeDeclaration")? {
         include_decl = 1
       }
-      ls_respond(caps, id, ls_references(caps, st.docs[idx],
+      ls_respond(caps, id, ls_references(caps, st, st.docs[idx],
         ls_jint(pos, "line")?, ls_jint(pos, "character")?,
         include_decl)?)?
     }
@@ -1853,10 +2334,10 @@ fn ls_dispatch(caps: Caps, st: LSt, msg: Json) -> Result<LSR, Err>
     }
     let pos = ls_jget(params, "position")?
     if method == "textDocument/prepareRename" {
-      ls_respond(caps, id, ls_prepare_rename(caps, st.docs[idx],
+      ls_respond(caps, id, ls_prepare_rename(caps, st, st.docs[idx],
         ls_jint(pos, "line")?, ls_jint(pos, "character")?)?)?
     } else {
-      let r = ls_rename(caps, st.docs[idx],
+      let r = ls_rename(caps, st, st.docs[idx],
         ls_jint(pos, "line")?, ls_jint(pos, "character")?,
         ls_jstr(params, "newName")?)?
       if r.status == 2 {
@@ -1939,7 +2420,8 @@ fn ls_main(caps: Caps, argv: List<Str>) -> Result<Unit, Err>
     caps.sys.exit(2)
   }
   let reader = caps.in_root.open_reader("dev/stdin")?
-  mut st = LSt { docs: [], initialized: 0, shutdown: 0 }
+  mut st = LSt { docs: [], initialized: 0, shutdown: 0,
+    root: "" }
   mut running = true
   while running {
     // header, byte at a time, until a blank line
