@@ -125,6 +125,7 @@ MouStr mou_int_str(int64_t v);
 MouStr mou_str_slice(MouStr s, int64_t start, int64_t end); /* view, no copy (round 6) */
 MouStr mou_str_copy(MouStr s); /* explicit owned copy */
 int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start);
+int64_t mou_str_rfind(MouStr hay, MouStr needle, int64_t start);
 int64_t mou_str_byte_at(MouStr s, int64_t idx);
 MouStr mou_str_intern(MouStr s);
 MouResult mou_str_to_int(MouStr s);
@@ -194,6 +195,7 @@ MouErr mou_err_make(MouStr code, MouStr message);
 MouVal mou_option_or(MouOption o, MouVal fallback);
 MouVal mou_option_unwrap(MouOption o); /* panics E_OPTION_001 on none */
 int mou_result_is_ok(MouResult r);
+MouVal mou_result_or(MouResult r, MouVal fallback);
 /* generality round 2: the Err side is reachable for log-and-continue
    (Option, so the Ok case cannot be mistaken for a real error);
    option.is_some/is_none are the documented existence tests */
@@ -297,12 +299,15 @@ MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path);
 /* round 6 streaming handles (Reader/Writer/AtomicWriter/Lock are
    capability-shaped: kind names the handle, scope packs runtime
    state), atomic write (temp+fsync+rename) and flock. Opening
-   re-checks the declaring cap scope; next_line/read_chunk return
-   borrowed views valid until the next read on that reader. */
+   re-checks the declaring cap scope; next_line/read_chunk/read_some
+   return borrowed views valid until the next read on that reader.
+   read_chunk fills exactly max bytes (blocking); read_some returns
+   whatever one read() yields (buffered bytes first, no fill loop). */
 MouResult mou_cap_io_open_reader(MouCap cap);
 MouResult mou_cap_io_read_dir_open_reader(MouCap cap, MouStr path);
 MouResult mou_cap_reader_next_line(MouCap cap);
 MouResult mou_cap_reader_read_chunk(MouCap cap, int64_t max_bytes);
+MouResult mou_cap_reader_read_some(MouCap cap, int64_t max_bytes);
 MouResult mou_cap_reader_close(MouCap cap);
 MouResult mou_cap_reader_next_lines(MouCap cap, int64_t max_lines);
 MouResult mou_cap_io_open_writer(MouCap cap);
@@ -534,6 +539,8 @@ void mou_asm_json_float(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_json_bool(MouVal *out, MouVal *body, MouVal *key);
 void mou_asm_str_slice(MouVal *out, MouVal *s, MouVal *a, MouVal *b);
 void mou_asm_str_find(MouVal *out, MouVal *hay, MouVal *needle, MouVal *start);
+void mou_asm_str_rfind(MouVal *out, MouVal *hay, MouVal *needle,
+                       MouVal *start);
 void mou_asm_str_byte_at(MouVal *out, MouVal *s, MouVal *idx);
 void mou_asm_str_intern(MouVal *out, MouVal *s);
 void mou_asm_str_to_int(MouVal *out, MouVal *s);
@@ -545,6 +552,7 @@ void mou_asm_err_make(MouVal *out, MouVal *code, MouVal *message);
 void mou_asm_option_or(MouVal *out, MouVal *o, MouVal *fallback);
 void mou_asm_option_unwrap(MouVal *out, MouVal *o);
 void mou_asm_result_is_ok(MouVal *out, MouVal *r);
+void mou_asm_result_or(MouVal *out, MouVal *r, MouVal *fallback);
 void mou_asm_cap_io_read_dir(MouVal *out, MouVal *cap, MouVal *path);
 void mou_asm_cap_io_write_dir(MouVal *out, MouVal *cap, MouVal *path,
                               MouVal *text);
@@ -712,6 +720,8 @@ void mou_asm_cap_io_read_dir_open_reader(MouVal *out, MouVal *cap,
 void mou_asm_cap_reader_next_line(MouVal *out, MouVal *cap);
 void mou_asm_cap_reader_read_chunk(MouVal *out, MouVal *cap,
                                    MouVal *max_bytes);
+void mou_asm_cap_reader_read_some(MouVal *out, MouVal *cap,
+                                  MouVal *max_bytes);
 void mou_asm_cap_reader_close(MouVal *out, MouVal *cap);
 void mou_asm_cap_reader_next_lines(MouVal *out, MouVal *cap,
                                    MouVal *max_lines);

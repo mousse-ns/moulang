@@ -1230,6 +1230,27 @@ int64_t mou_str_find(MouStr hay, MouStr needle, int64_t start) {
   }
   return -1;
 }
+/* last index >= start where needle occurs, else -1; start clamps
+   to [0, len]; empty needle matches at len (the end position,
+   symmetric to find's clamp(start) at the other end); a needle
+   longer than the haystack never matches. Byte offsets, like find. */
+int64_t mou_str_rfind(MouStr hay, MouStr needle, int64_t start) {
+  if (start < 0) start = 0;
+  if (start > hay.len) start = hay.len;
+  if (needle.len == 0) return hay.len;
+  int64_t last = hay.len - needle.len;
+  if (last < start) return -1;
+  int64_t i = last;
+  while (i >= start) {
+    if ((i & 4095) == 0) mou_budget_checkpoint();
+    if (hay.data[i] == needle.data[0] &&
+        (needle.len == 1 ||
+         !memcmp(hay.data + i, needle.data, (size_t)needle.len)))
+      return i;
+    i--;
+  }
+  return -1;
+}
 int64_t mou_str_byte_at(MouStr s, int64_t idx) {
   if (idx < 0 || idx >= s.len) return -1;
   return (unsigned char)s.data[idx];
@@ -1959,6 +1980,13 @@ MouVal mou_option_unwrap(MouOption o) {
    map io/proc failures to its own diagnostics). Symmetric to
    option.or; the value itself is still taken with ? after the test. */
 int mou_result_is_ok(MouResult r) { return r.ok; }
+/* v1.15: tolerating default without propagating: Ok yields the
+   value, Err yields the fallback (always evaluated by the caller,
+   symmetric to option.or). is_ok/error stay the branch/inspect
+   entries; or is the value-with-default entry. */
+MouVal mou_result_or(MouResult r, MouVal fallback) {
+  return r.ok ? r.val : fallback;
+}
 /* generality round 2: log-and-continue. result.error yields the Err
    as an Option (None on Ok); option.is_some/is_none name the
    existence test that previously needed probing `!= none()`. */
@@ -2836,9 +2864,9 @@ MouResult mou_cap_io_read_dir_stat_mtime(MouCap cap, MouStr path) {
    Every handle operation charges its effect (@limit counts
    primitive operations, so next_line charges io.read per line).
 
-   Borrowed lines/chunks: next_line/read_chunk return a Str view
-   into the reader's reusable buffer. It is valid until the next
-   next_line/read_chunk/close on the same reader; slices of it
+   Borrowed lines/chunks: next_line/read_chunk/read_some return a
+   Str view into the reader's reusable buffer. It is valid until
+   the next read/close on the same reader; slices of it
    share that lifetime. Retain a line with str.copy/str.intern.
    This is the one deliberate lifetime exception to value
    semantics, and it is what makes per-line cost O(1) memory:
@@ -3011,7 +3039,8 @@ MouResult mou_cap_reader_next_line(MouCap cap) {
   if (h->closed) return mou_handle_closed_err(h, "next_line");
   if (h->read_mode == 2)
     return mou_err_result("E_IO_002",
-      "cannot mix next_lines with next_line/read_chunk on one reader");
+      "cannot mix next_lines with next_line/read_chunk/read_some "
+      "on one reader");
   h->read_mode = 1;
   mou_budget_checkpoint();
   size_t len = 0;
@@ -3052,7 +3081,8 @@ MouResult mou_cap_reader_read_chunk(MouCap cap, int64_t max_bytes) {
   if (h->closed) return mou_handle_closed_err(h, "read_chunk");
   if (h->read_mode == 2)
     return mou_err_result("E_IO_002",
-      "cannot mix next_lines with next_line/read_chunk on one reader");
+      "cannot mix next_lines with next_line/read_chunk/read_some "
+      "on one reader");
   h->read_mode = 1;
   if (max_bytes <= 0)
     return mou_err_result("E_IO_002",
@@ -3077,6 +3107,51 @@ MouResult mou_cap_reader_read_chunk(MouCap cap, int64_t max_bytes) {
     if (got < 0) return mou_io_err_path("read failed on", h->path);
     if (got == 0) { h->eof = 1; break; }
     len += (size_t)got;
+  }
+  if (len == 0) return mou_result_ok(mou_box_option(mou_none()));
+  MouStr s = {h->line, (int64_t)len};
+  return mou_result_ok(mou_box_option(mou_some(mou_box_str(s))));
+}
+/* read_some: at most one underlying read() -- whatever is
+   available now, never a fill loop (read_chunk fills exactly max
+   and blocks on a pipe until then, which forced the LSP header
+   reader to go byte by byte). Bytes already buffered by a prior
+   next_line are served first without a syscall. EOF (zero bytes)
+   is none(); the view borrows h->line like read_chunk. */
+MouResult mou_cap_reader_read_some(MouCap cap, int64_t max_bytes) {
+  const char *lim = effect_charge("io.read");
+  if (lim) return mou_err_result_expected("E_BUDGET", lim, limit_expected);
+  MouHandle *h = mou_handle_of(cap, "io.reader", MOU_H_READER);
+  if (!h) return cap_kind_err(cap, "io.reader");
+  if (h->closed) return mou_handle_closed_err(h, "read_some");
+  if (h->read_mode == 2)
+    return mou_err_result("E_IO_002",
+      "cannot mix next_lines with next_line/read_chunk/read_some "
+      "on one reader");
+  h->read_mode = 1;
+  if (max_bytes <= 0)
+    return mou_err_result("E_IO_002",
+                          "read_some size must be positive");
+  if (max_bytes > 64 * 1024 * 1024) max_bytes = 64 * 1024 * 1024;
+  mou_budget_checkpoint();
+  h->line = mou_scratch_grow(h->line, &h->line_cap,
+                             (size_t)max_bytes + 1);
+  size_t len = 0;
+  if (h->rpos < h->rlen) {
+    size_t take = h->rlen - h->rpos;
+    if (take > (size_t)max_bytes) take = (size_t)max_bytes;
+    memcpy(h->line, h->rbuf + h->rpos, take);
+    len = take;
+    h->rpos += take;
+  } else if (!h->eof) {
+    for (;;) {
+      ssize_t got = read(h->fd, h->line, (size_t)max_bytes);
+      if (got < 0 && errno == EINTR) continue;
+      if (got < 0) return mou_io_err_path("read failed on", h->path);
+      if (got == 0) { h->eof = 1; break; }
+      len = (size_t)got;
+      break;
+    }
   }
   if (len == 0) return mou_result_ok(mou_box_option(mou_none()));
   MouStr s = {h->line, (int64_t)len};
@@ -3121,7 +3196,8 @@ MouResult mou_cap_reader_next_lines(MouCap cap, int64_t max_lines) {
   if (h->closed) return mou_handle_closed_err(h, "next_lines");
   if (h->read_mode == 1)
     return mou_err_result("E_IO_002",
-      "cannot mix next_lines with next_line/read_chunk on one reader");
+      "cannot mix next_lines with next_line/read_chunk/read_some "
+      "on one reader");
   h->read_mode = 2;
   if (max_lines <= 0)
     return mou_err_result("E_IO_002",
@@ -9873,6 +9949,12 @@ void mou_asm_str_find(MouVal *out, MouVal *hay, MouVal *needle, MouVal *start) {
   int64_t st = start->i;
   *out = mou_box_int(mou_str_find(h, n, st));
 }
+void mou_asm_str_rfind(MouVal *out, MouVal *hay, MouVal *needle,
+                       MouVal *start) {
+  MouStr h = hay->s, n = needle->s;
+  int64_t st = start->i;
+  *out = mou_box_int(mou_str_rfind(h, n, st));
+}
 void mou_asm_str_byte_at(MouVal *out, MouVal *s, MouVal *idx) {
   MouStr x = s->s;
   int64_t i = idx->i;
@@ -9970,6 +10052,11 @@ void mou_asm_cap_sys_prog(MouVal *out, MouVal *cap) {
 void mou_asm_result_is_ok(MouVal *out, MouVal *r) {
   MouResult v = *(MouResult *)r->ptr;
   *out = mou_box_bool(mou_result_is_ok(v));
+}
+void mou_asm_result_or(MouVal *out, MouVal *r, MouVal *fallback) {
+  MouResult v = *(MouResult *)r->ptr;
+  MouVal fb = *fallback;
+  *out = mou_result_or(v, fb);
 }
 /* M8 asm adapters. list_of_slots gathers elements from 48-byte
    stack slots: element i lives at first - i*48 (slots grow down). */
@@ -10615,6 +10702,12 @@ void mou_asm_cap_reader_read_chunk(MouVal *out, MouVal *cap,
   MouCap c = cap->cap;
   int64_t n = max_bytes->i;
   *out = mou_box_result(mou_cap_reader_read_chunk(c, n));
+}
+void mou_asm_cap_reader_read_some(MouVal *out, MouVal *cap,
+                                  MouVal *max_bytes) {
+  MouCap c = cap->cap;
+  int64_t n = max_bytes->i;
+  *out = mou_box_result(mou_cap_reader_read_some(c, n));
 }
 void mou_asm_cap_reader_close(MouVal *out, MouVal *cap) {
   MouCap c = cap->cap;

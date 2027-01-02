@@ -1,0 +1,124 @@
+// v1.15 friction cleanup: result.or, str.rfind, Reader.read_some.
+// Run in a scratch cwd (run_m21.sh). When pipe.fifo exists in the
+// cwd, a writer holds it open after writing "hello": read_some
+// must return those bytes without waiting for more (the harness
+// timeout-guards the run; read_chunk would block, see
+// m21_pipe_chunk.mou).
+program m21_friction {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    out_dir: io.write_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn check(failures: Str, cond: Bool, name: Str) -> Str {
+  if cond { return failures }
+  return failures + name + ";"
+}
+fn may_fail(x: Int) -> Result<Int, Err> {
+  if x > 0 { return ok(x) }
+  return err(err.make("E_X_001", "no"))
+}
+fn may_list(x: Int) -> Result<List<Int>, Err> {
+  if x > 0 { return ok([x]) }
+  return err(err.make("E_X_001", "no"))
+}
+fn eager_fallback() -> Result<Int, Err> {
+  // fallback is always evaluated: the ? fires even on Ok
+  return ok(result.or(ok(1), may_fail(0 - 1)?))
+}
+fn err_code_opt(r: Result<Option<Str>, Err>) -> Str {
+  return option.or(result.error(r), err.make("", "")).code
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  mut f = ""
+  // result.or: Ok takes the value, Err takes the fallback
+  f = check(f, result.or(may_fail(7), 0) == 7, "result-or-ok")
+  f = check(f, result.or(may_fail(0 - 1), 42) == 42, "result-or-err")
+  f = check(f, result.or(ok("yes"), "no") == "yes", "result-or-str")
+  f = check(f, result.or(may_list(0 - 1), [1, 2]) == [1, 2],
+    "result-or-list")
+  f = check(f, !result.is_ok(eager_fallback()), "result-or-eager")
+  f = check(f, result.or(may_fail(3), may_fail(9)?) == 3,
+    "result-or-question")
+  // str.rfind: last occurrence at or after start, byte offsets
+  f = check(f, str.rfind("a/b/c/d", "/", 0) == 5, "rfind-last")
+  f = check(f, str.rfind("a/b/c/d", "/", 5) == 5, "rfind-start-hit")
+  f = check(f, str.rfind("a/b/c/d", "/", 6) == -1, "rfind-start-past")
+  f = check(f, str.rfind("a/b/c/d", "/", 3) == 5, "rfind-start-mid")
+  f = check(f, str.rfind("abc", "", 0) == 3, "rfind-empty-needle")
+  f = check(f, str.rfind("abc", "", 99) == 3, "rfind-empty-clamp")
+  f = check(f, str.rfind("abc", "abcd", 0) == -1, "rfind-long-needle")
+  f = check(f, str.rfind("abcabc", "b", 0 - 5) == 4,
+    "rfind-negative-start")
+  f = check(f, str.rfind("abc", "b", 99) == -1, "rfind-start-clamp")
+  f = check(f, str.rfind("abc", "z", 0) == -1, "rfind-no-hit")
+  f = check(f, str.rfind("aaa", "aa", 0) == 1, "rfind-overlap")
+  f = check(f, str.rfind("", "", 0) == 0, "rfind-empty-both")
+  f = check(f, str.rfind("", "x", 0) == -1, "rfind-empty-hay")
+  // multibyte: byte offsets, "价格价格" is 12 bytes, 格 at 3 and 9
+  f = check(f, str.rfind("价格价格", "格", 0) == 9, "rfind-utf8")
+  f = check(f, str.rfind("价格价格", "价格", 1) == 6, "rfind-utf8-2")
+  // read_some on a regular file: at most max, then drain to EOF
+  caps.out_dir.write_atomic("data.txt", "alpha\nbeta\ngamma")?
+  let r = caps.inp.open_reader("data.txt")?
+  f = check(f, option.or(r.read_some(4)?, "?") == "alph",
+    "read-some-max")
+  mut rest = ""
+  mut done = false
+  while !done {
+    let opt = r.read_some(3)?
+    if option.is_none(opt) {
+      done = true
+    } else {
+      rest = rest + option.or(opt, "")
+    }
+  }
+  f = check(f, rest == "a\nbeta\ngamma", "read-some-drain")
+  f = check(f, option.is_none(r.read_some(10)?), "read-some-eof")
+  f = check(f, err_code_opt(r.read_some(0)) == "E_IO_002",
+    "read-some-zero")
+  f = check(f, err_code_opt(r.read_some(0 - 5)) == "E_IO_002",
+    "read-some-negative")
+  r.close()?
+  // buffered bytes after next_line are served without a syscall:
+  // the whole small file is already in the reader buffer
+  caps.out_dir.write_atomic("lines.txt", "one\ntwo\nthree")?
+  let r2 = caps.inp.open_reader("lines.txt")?
+  f = check(f, option.or(r2.next_line()?, "?") == "one",
+    "read-some-line-first")
+  f = check(f, option.or(r2.read_some(4)?, "?") == "two\n",
+    "read-some-buffered")
+  f = check(f, option.or(r2.read_some(100)?, "?") == "three",
+    "read-some-buffered-rest")
+  f = check(f, option.is_none(r2.read_some(100)?),
+    "read-some-buffered-eof")
+  r2.close()?
+  // mode rule: next_lines does not mix with read_some either way
+  let r3 = caps.inp.open_reader("lines.txt")?
+  let chunk = r3.next_lines(1)?
+  f = check(f, chunk.len == 1 && chunk[0] == "one", "mix-lines-first")
+  f = check(f, err_code_opt(r3.read_some(4)) == "E_IO_002",
+    "mix-lines-then-some")
+  r3.close()?
+  let r4 = caps.inp.open_reader("lines.txt")?
+  f = check(f, option.or(r4.read_some(3)?, "?") == "one",
+    "mix-some-first")
+  f = check(f, !result.is_ok(r4.next_lines(1)), "mix-some-then-lines")
+  r4.close()?
+  // pipe (harness): writer wrote "hello" and keeps the pipe open;
+  // read_some returns what is there instead of filling max
+  if result.is_ok(caps.inp.stat("pipe.fifo")) {
+    let pr = caps.inp.open_reader("pipe.fifo")?
+    f = check(f, option.or(pr.read_some(64)?, "?") == "hello",
+      "read-some-pipe")
+    pr.close()?
+  }
+  caps.stdout.write("m21_friction failures=[" + f + "]\n")?
+  return ok(unit)
+}

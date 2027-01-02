@@ -1645,3 +1645,84 @@ prepareRename（跨文件时）重扫描重 parse 整个工作区，
 无缓存；hover/definition/completion 口径不变（import
 声明仍按磁盘文本）。下一步评估：摩擦项（Result.or、
 str.rfind、read_chunk 非阻塞形），或 major 增量化。
+
+## v1.15.0（2027-01-02 每日进化）：摩擦清仓
+
+决议：清掉记了多日的四处摩擦（出处：v1.9 节真用记录三处
+——Result 无 or、 无 str.rfind、模块函数误写 fix_hint 整段
+倒目录；加上同节 LSP 撞到的 read_chunk 精确填充）。四项
+语义先行钉死：① result.or(r, fallback)→T，Ok 取值、Err
+取 fallback，fallback 总是求值（与 option.or 对称），
+fallback 类型须与 Ok 一致，第一参非 Result 报 E_SEMA_002、
+参数个数不对 E_SEMA_003；is_ok/error/or 三入口分工
+（分支/取 Err/容错默认值），SPEC 原「一种操作一个入口」
+表述随之修正。② str.rfind(haystack, needle, start)→Int
+字节偏移，返回 >= start 的最后一次出现、无则 -1，start
+clamp [0, len]，空 needle 返回 len，needle 过长 -1。
+③ Reader.read_some(max)→Result<Option<Str>, Err> 不精确
+填充：至多一次底层 read()，管道有多少返回多少；内部已有
+缓冲字节时直接返回至多 max 的缓冲内容、不做 syscall；
+EOF none()，max<=0 报 E_IO_002，clamp 64MiB，借用寿命、
+与 next_lines 混用 E_IO_002、effect charge io.read 均同
+read_chunk；read_chunk 精确填充语义不变，SPEC 把原「至多
+max 字节」的含糊表述改准。④ 未知模块成员诊断收窄：模块
+名已知时 fix_hint 只列该模块成员（形如 "str: find/rfind/
+..."）、candidates 只从该模块成员挑，模块名未知保持现状；
+诊断 code/其它字段不变。权限模型不削弱，bootstrap 不动，
+因此 selfhost 源码自身不使用新 API。
+
+实现：runtime 新增 mou_result_or（镜像 mou_option_or）、
+mou_str_rfind（镜像 mou_str_find，预算检查点同为每 4096
+候选）、mou_cap_reader_read_some（缓冲优先、单次 read、
+EINTR 重试，复用 h->line 借用视图与 read_mode 规则，混用
+错误文案三处同步加 read_some），及三个 asm 包装
+mou_asm_result_or / mou_asm_str_rfind /
+mou_asm_cap_reader_read_some。sema：result 块扩 or 分支
+镜像 option.or 类型规则；str.find 分发并入 rfind；Reader
+方法表加 read_some（Int 参、io.read effect、返回
+Result<Option<Str>>）；新增 sm_module_members 成员表
+（与 lsp.mou completion 表逐项一致，脚本核对 16 模块集合
+相等），未知成员诊断改用该表生成 fix_hint 与 candidates，
+删原全目录字符串与跨模块成员池。codegen_c：result.or
+镜像 option.or 的装箱 fallback + unbox 特殊形，Reader
+helper_args 名单加 read_some；codegen_asm：模块调用本就
+泛型 mou_asm_<mod>_<m>，只 helper_args 名单加 read_some。
+lsp completion 成员表加 result.or、str.rfind，版本号
+1.15.0 同步 Makefile/lsp/run_lsp.py。SPEC_FOR_AI、AGENTS
+成员目录同步三新入口与 read_chunk 精确填充表述。
+
+证据：tests/m21_friction.mou 自检（result.or Ok/Err 两路、
+Str/List 型、fallback 总是求值以 ? 传播证明、与 ? 混用；
+rfind 多出现取最后、start 命中/越过/负数 clamp、空
+needle、needle 过长、无命中、重叠、空 haystack、中文多
+字节按字节偏移；read_some 普通文件至多 max 后排空、EOF
+none 重复、max<=0 E_IO_002、next_line 后缓冲续读、与
+next_lines 双向混用 E_IO_002、管道写端写 5 字节不关时
+立即返回）双后端跑，tests/run_m21.sh 另含 read_chunk 同
+管道场景阻塞的 timeout 对照（双后端）与诊断检查
+（str.get fix_hint 只含 str 成员且含 rfind、candidates
+只含 str 成员、str.fnd 候选含 find、result.orr 的
+fix_hint 恰为 "result: is_ok/error/or"、foo.bar 仍含全
+模块名目录、result.or arity E_SEMA_003 与非 Result
+E_SEMA_002），共 7 PASS；tests/err_result_or_type.mou
+负例（fallback 类型错 E_SEMA_002）进 Makefile check_err；
+LSP 新增 result 成员补全 1 项、str 成员表期望加 rfind，
+LSP 套件 122 PASS。make test 全绿（768 PASS、0 FAIL），
+make selfhost A==B 301/0 逐字节一致，改动的 .mou 经
+mouc fmt --check 干净。
+
+输项如实：LSP header 仍逐字节读——read_some 已备好，但
+selfhost 源码不能用它（bootstrap 种子编译不了新 API，
+既定政策不双写 C 版），等种子更新再迁；同理 result.or/
+str.rfind 暂不能用于 selfhost 自身。裸 err()/none() 无
+上下文时 or 的返回类型未知，C 后端生成代码会编译失败
+（option.or 既有同病，本轮测试撞到后确认非新引入；
+带类型标注/helper 返回绕开），推断补全未做。read_some
+缓冲优先意味着 next_line 后一次调用可能只返回缓冲残余
+而非 max，调用方须循环；单次 read 返回量依 OS 与管道
+状态，不保证填满（语义本身如此）。rfind 从末尾逐字节
+memcmp，无 find 的 memchr 式跳跃，大 haystack 加长
+needle 最坏 O(n·m)（预算检查点在）。未知模块名仍走
+E_SEMA_001 全模块名目录（现状，未动）。下一步评估：
+major 增量化，或 bootstrap 种子更新后把 LSP header 迁
+read_some 并在 selfhost 内用上 result.or/str.rfind。

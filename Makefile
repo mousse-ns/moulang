@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-VERSION ?= 1.14.0
+VERSION ?= 1.15.0
 DIST_NAME = moulang-$(VERSION)-linux-x86_64
 DIST_DIR = dist/$(DIST_NAME)
 
@@ -42,7 +42,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	         tests/m14_stream.mou tests/m14_atomic_lock.mou tests/m14_counter.mou tests/m14_lock_hold.mou \
 	         tests/m14_atomic_crash.mou tests/m14_stream_mem.mou scenarios/stream_log.mou \
 	         tests/m15_net_session.mou tests/m15_net_bytes.mou \
-         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou tests/m20_gc_generational.mou \
+         tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou tests/m20_gc_generational.mou tests/m21_friction.mou \
 	         examples/price_watch.mou; do \
 	  if ./mouc $$f > /dev/null 2>"$$TMP/err"; then echo "PASS ok  $$f"; \
 	  else echo "FAIL ok  $$f"; cat "$$TMP/err"; fail=1; fi; \
@@ -70,6 +70,7 @@ test: mouc mouc_asan bootstrap/mouc runtime/mou_rt.o
 	check_err tests/err_update_field.mou E_SEMA_006; \
 	check_err tests/err_update_dup.mou E_SEMA_008; \
 	check_err tests/err_update_type.mou E_SEMA_002; \
+	check_err tests/err_result_or_type.mou E_SEMA_002; \
 	check_err tests/err_effect.mou E_SEMA_004; \
 	check_err tests/err_immutable.mou E_SEMA_007; \
 	check_err tests/err_arity.mou E_SEMA_003; \
@@ -233,6 +234,7 @@ else echo "FAIL m12 proc"; cat "$$TMP/out" "$$TMP/err"; fail=1; fi; \
 	if sh tests/run_lsp.sh > "$$TMP/lsp.log" 2>&1; then cat "$$TMP/lsp.log"; else cat "$$TMP/lsp.log"; echo "FAIL lsp suite"; fail=1; fi; \
 	if sh tests/run_vendor.sh > "$$TMP/vendor.log" 2>&1; then cat "$$TMP/vendor.log"; else cat "$$TMP/vendor.log"; echo "FAIL vendor suite"; fail=1; fi; \
 	if sh tests/run_m19.sh > "$$TMP/m19.log" 2>&1; then cat "$$TMP/m19.log"; else cat "$$TMP/m19.log"; echo "FAIL m19 suite"; fail=1; fi; \
+	if sh tests/run_m21.sh > "$$TMP/m21.log" 2>&1; then cat "$$TMP/m21.log"; else cat "$$TMP/m21.log"; echo "FAIL m21 suite"; fail=1; fi; \
 	if sh tests/run_selfhost.sh > "$$TMP/selfhost.log" 2>&1; then cat "$$TMP/selfhost.log"; else cat "$$TMP/selfhost.log"; echo "FAIL selfhost parity subset"; fail=1; fi; \
 	if cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Iruntime build/m3_proc.c runtime/mou_rt.c -lm -o "$$TMP/m3_proc_asan" 2>"$$TMP/err" && \
 	   ASAN_OPTIONS=detect_leaks=0 "$$TMP/m3_proc_asan" > "$$TMP/out" 2>"$$TMP/err" && \

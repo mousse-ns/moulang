@@ -487,6 +487,18 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
         cur = cg_unbox_var(ctx, cur, "_or" + tid, ctx.ty_of[node])
         return cg_emit(cur, "; })")
       }
+      if mod == "result" && m == "or" {
+        let tr = cg_tmp(cs)
+        let tid = tr.id.str
+        mut cur = cg_emit(tr.cs, "({ MouVal _or" + tid +
+          " = mou_result_or(")
+        cur = cg_expr(ctx, cur, n.kids[1])
+        cur = cg_emit(cur, ", ")
+        cur = cg_box_expr(ctx, cur, n.kids[2])
+        cur = cg_emit(cur, "); ")
+        cur = cg_unbox_var(ctx, cur, "_or" + tid, ctx.ty_of[node])
+        return cg_emit(cur, "; })")
+      }
       mut fname = "mou_" + mod + "_" + m
       if mod == "list" && (m == "sum" || m == "min" || m == "max") {
         if ctx.types[ctx.ty_of[node]].kind == 2 {
@@ -598,7 +610,8 @@ fn cg_call_inner(ctx: Ctx, cs: CS, node: Int) -> CS {
     }
     if bkind == 11 && bname == "Reader" {
       helper = "mou_cap_reader_" + m
-      if m == "read_chunk" || m == "next_lines" { helper_args = 1 }
+      if m == "read_chunk" || m == "read_some" ||
+        m == "next_lines" { helper_args = 1 }
     }
     if bkind == 11 && (bname == "Writer" || bname == "AtomicWriter") {
       if m == "write" || m == "write_lines" {

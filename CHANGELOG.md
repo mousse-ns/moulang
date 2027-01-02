@@ -5,6 +5,34 @@ Moulang 的里程碑与版本记录。设计决议与验收细节见 DESIGN.md�
 全量复测数据；v1.2.0 对应第 6 轮流式复测与场景矩阵复测，
 均为 2026-12-20）。
 
+## v1.15.0 — 2027-01-02（摩擦清仓：result.or / str.rfind / read_some / 诊断收窄）
+
+每日进化第十三期，清掉 v1.9 前后记下的四处摩擦（DESIGN
+v1.9 节真用记录）。`result.or(r, fallback)`→T：Ok 取值、
+Err 取 fallback（总是求值，与 option.or 对称，fallback
+类型须与 Ok 一致），容错默认值不再先 is_ok 分支再 `?`。
+`str.rfind(haystack, needle, start)`→Int：>= start 的最后
+一次出现（字节偏移，start clamp [0, len]，空 needle 返回
+len，needle 过长 -1）。`Reader.read_some(max)`→
+Result<Option<Str>, Err>：不精确填充，至多一次底层
+read()，缓冲字节优先、管道有多少返回多少（read_chunk
+精确填充不变，SPEC 已把「至多 max」的含糊表述改准）；
+借用寿命、mode 规则、E_IO_002、64MiB clamp 同 read_chunk。
+未知模块成员诊断收窄：模块名已知时 fix_hint 只列该模块
+成员（如 `str: find/rfind/...`）、candidates 只从该模块
+挑；模块名未知保持现状。LSP completion 成员表同步新成员，
+bootstrap 不动（selfhost 源码因此仍不用新 API）。
+
+证据：tests/m21_friction.mou + run_m21.sh 新增 7 项（双
+后端自检、管道 read_some 不阻塞 vs read_chunk 阻塞对照、
+诊断收窄与 result.or arity/type）、err_result_or_type
+负例、LSP result 成员补全 1 项，LSP 套件 122 PASS；
+make test 全绿（768 PASS），make selfhost A==B 301/0。
+输项：LSP header 仍逐字节读（selfhost 不能用 read_some，
+bootstrap 种子未更新）；裸 err()/none() 无上下文时 or
+返回类型未知（option.or 既有同病）；rfind 逐字节反向
+扫描无 memrchr 优化。
+
 ## v1.14.0 — 2027-01-01（LSP 跨文件 references + rename）
 
 每日进化第十二期，执行 v1.12 留的 LSP 输项。`mouc lsp`

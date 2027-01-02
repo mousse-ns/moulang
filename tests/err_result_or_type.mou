@@ -1,0 +1,2 @@
+// result.or fallback must match the Ok type (E_SEMA_002)
+fn f() -> Int { return result.or(ok(1), "x") }

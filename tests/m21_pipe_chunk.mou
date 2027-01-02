@@ -1,0 +1,21 @@
+// Contrast for m21_friction's pipe case: read_chunk fills
+// exactly max bytes, so on a pipe whose writer wrote "hello"
+// and keeps it open, read_chunk(64) blocks. run_m21.sh runs
+// this under timeout and expects it to be killed.
+program m21_pipe_chunk {
+  budget { cpu_ms: 10000, mem_mb: 64, net_bytes: 0 }
+  caps {
+    inp: io.read_dir("."),
+    stdout: io.write("/dev/stdout")
+  }
+}
+
+fn main(caps: Caps) -> Result<Unit, Err> effects [io.read, io.write]
+  requires true
+{
+  let r = caps.inp.open_reader("pipe.fifo")?
+  let chunk = r.read_chunk(64)?
+  caps.stdout.write("chunk=" + option.or(chunk, "?") + "\n")?
+  r.close()?
+  return ok(unit)
+}

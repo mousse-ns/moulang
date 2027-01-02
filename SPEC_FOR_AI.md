@@ -396,6 +396,9 @@ total = total + 1  // 只有 mut 可赋值
   - `str.find(haystack, needle, start)`→`Int`：从字节偏移 `start` 起首次出现位置，
     无则 -1；空 needle 在 clamp 后的 start 处命中。`start` 是重复扫描（HTML 表格、lexer）
     的唯一入口，不用切片再找。
+  - `str.rfind(haystack, needle, start)`→`Int`（v1.15）：字节偏移 `start` 起**最后**
+    一次出现位置，无则 -1；`start` clamp 到 [0, len]，空 needle 返回 `len`（串尾位置），
+    needle 比 haystack 长返回 -1。取路径末段、扩展名、日志末次出现用它，不用反转串再找。
   - `str.slice(s, start, end)`→`Str`：字节区间 [start, end)，两端 clamp 到 [0, len]，
     start>end 得 `""`，永不 panic。切 UTF-8 多字节字符中间会得到非法 UTF-8 字节串，
     按字节处理时自负其责。第 6 轮起 slice/trim/char_slice 与 split 字段、re 捕获组
@@ -491,12 +494,15 @@ total = total + 1  // 只有 mut 可赋值
     存在性测试（第 2 轮文档化）：`option.is_some(opt)`/`option.is_none(opt)`→`Bool`
     （`opt != none()` 亦可，但优先用命名入口）。
   - `result.is_ok(r)`→`Bool`（M6）：不传播地检查 Result 是否 Ok，值仍靠 `?` 取
-    （先 `result.is_ok` 分支、再 `r?`）。编译器把 io/proc 失败映射成自己的诊断靠它；
-    与 `option.or` 对称，一种操作一个入口。
+    （先 `result.is_ok` 分支、再 `r?`）。编译器把 io/proc 失败映射成自己的诊断靠它。
+    三个入口分工：`is_ok` 分支检查、`error` 取 Err、`or` 给容错默认值（下条）。
   - `result.error(r)`→`Option<Err>`（第 2 轮）：Err 侧可达——Ok 时
     `none()`、Err 时 `some(err)`，批处理可 log-and-continue：
     `let e = result.error(r)` 后 `option.is_some(e)` 分支读
     `option.or(e, err.make("", "")).code/.message`，不必整批 `?` 中止。
+  - `result.or(r, fallback)`→`T`（v1.15）：Ok 取值、Err 取 fallback（fallback
+    总是求值，与 `option.or` 对称；fallback 类型须与 Ok 类型一致）。容错默认值形态
+    （配置读不到用默认、单项失败不拖垮整批）用它，不必先 `is_ok` 分支再 `?`。
   - `time.format(epoch, fmt)`→`Str` / `time.parse(s, fmt)`→
     `Result<Int, Err>`（第 2 轮）：UTC、公历，token 只有
     `%Y %m %d %H %M %S %%`（零填充）；parse 校验范围含闰年、
@@ -947,12 +953,20 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
   → `Result<Reader, Err>`（效应 `io.read`，开句柄时按声明 scope 复查，同 one-shot）。
   `Reader.next_line()`→`Result<Option<Str>, Err>`：去 `\n` 与前导 `\r`（CRLF），
   末行无换行也返回，空行返回 `some("")`，读完返回 `none()` 且可重复。
-  `Reader.read_chunk(max)`→`Result<Option<Str>, Err>`：至多 max 字节（max≤0 报
-  `E_IO_002`，clamp 64MiB），EOF 返回 `none()`；与 `next_line` 共享位置可混用。
+  `Reader.read_chunk(max)`→`Result<Option<Str>, Err>`：**精确填充**——阻塞读满
+  max 字节才返回（EOF 前不足 max 返回已有字节，EOF 且零字节返回 `none()`；
+  max≤0 报 `E_IO_002`，clamp 64MiB）；与 `next_line` 共享位置可混用。已知长度
+  的帧体（Content-Length）用它。
+  `Reader.read_some(max)`→`Result<Option<Str>, Err>`（v1.15）：**不精确填充**——
+  至多一次底层 `read()`，有多少返回多少（管道里已有字节立即返回，不等填满）；
+  reader 内已有缓冲字节（`next_line` 预读）时先返回至多 max 的缓冲内容、不做
+  syscall；EOF 返回 `none()`，max≤0 报 `E_IO_002`，clamp 64MiB，借用寿命与
+  mode 规则同 `read_chunk`。流式协议头、交互式管道用它。
   `Reader.next_lines(max)`→`Result<List<Str>, Err>`：至多 max 行（max≤0 报
   `E_IO_002`，clamp 8192），EOF 返回空表——长批处理入口，稳态 O(chunk)。
-  一个 reader 只用一种模式：`next_lines` 与 `next_line/read_chunk` 混用报 `E_IO_002`。
-  **借用寿命（唯一故意的值语义例外）**：`next_line/read_chunk` 返回的 Str 与
+  一个 reader 只用一种模式：`next_lines` 与 `next_line/read_chunk/read_some`
+  混用报 `E_IO_002`。
+  **借用寿命（唯一故意的值语义例外）**：`next_line/read_chunk/read_some` 返回的 Str 与
   `next_lines` 的表及其行都是指向 reader 复用缓冲的视图，有效期到同一 reader
   下一次读或 `close`；其 slice 同寿命。保留用 `str.copy`/`str.intern`；
   `bump_in_place/put_in_place` 新键自动拷贝 key。长行缓冲无界增长（mem 预算计峰值）。
@@ -1032,7 +1046,8 @@ file 为 `""`、line/col 为 0。运行时诊断的 `expected`（M10 定版）�
 ## 已知边界（v1.0）
 
 无 match/if-let（Option 取值靠 `option.or`、存在性靠 `option.is_some/is_none`，
-Result 检查靠 `result.is_ok` + `?`、Err 读取靠 `result.error`）；字段/索引不可赋值
+Result 检查靠 `result.is_ok` + `?`、Err 读取靠 `result.error`、容错默认值靠
+`result.or`）；字段/索引不可赋值
 （容器更新靠 push/put 返回新表头赋值回去，结构体里的 List 字段不能
 原地追加——AST 类结构用下标/表头线程化设计）；
 v1.0 仅 Linux x86-64（两后端均是；ARM64 C 后端未验证，

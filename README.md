@@ -56,15 +56,15 @@ make selfhost   # 完整自举验收：A 编 B，全部用例逐字节比对
 ```
 
 双后端：C 后端与 x86-64 汇编后端行为一致（parity 测试覆盖）。
-平台：仅 Linux x86-64（v1.14.0）；ARM64 C 后端未验证，不承诺可用。
+平台：仅 Linux x86-64（v1.15.0）；ARM64 C 后端未验证，不承诺可用。
 
 ## 安装 / 分发
 
 发布包（`make dist` 产出，或解开
-`moulang-1.14.0-linux-x86_64.tar.gz`）：
+`moulang-1.15.0-linux-x86_64.tar.gz`）：
 
 ```
-moulang-1.14.0-linux-x86_64/
+moulang-1.15.0-linux-x86_64/
   mouc                 # 预编译编译器（Linux x86-64）
   runtime/mou_rt.h     # 运行时头文件（C 后端生成代码 include 它）
   runtime/mou_rt.o     # 预编译运行时对象（两后端都链它）
@@ -80,6 +80,14 @@ cc，asm 后端只调用系统 `as`/`ld`。从源码构建见上节 `make`。
 
 ## 状态
 
+v1.15.0（2027-01-02）：摩擦清仓——清掉记了多日的四处摩擦：
+`result.or(r, fallback)` 容错默认值（与 option.or 对称）、
+`str.rfind` 末次出现（字节偏移）、`Reader.read_some(max)`
+不精确填充的流式读（至多一次 read()，管道有多少读多少；
+read_chunk 的精确填充语义不变并写明）、未知模块成员诊断
+只列该模块成员（不再整段倒标准库目录）。验收 m21 套件
+7 PASS、LSP 套件 122 PASS、make test 全绿（768 PASS）、
+make selfhost A==B 301/0。
 v1.14.0（2027-01-01）：LSP 跨文件 references + rename——
 initialize 给工作区根（rootUri/workspaceFolders/rootPath）
 时顶层 fn/struct/program 的 references 列全部 importer

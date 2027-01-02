@@ -149,7 +149,7 @@ def main():
           and caps.get("hoverProvider") is True
           and caps.get("definitionProvider") is True, str(r))
     check("initialize-serverinfo",
-          r["result"].get("serverInfo", {}).get("version") == "1.14.0",
+          r["result"].get("serverInfo", {}).get("version") == "1.15.0",
           str(r))
     check("completion-references-capabilities",
           caps.get("completionProvider", {}).get(
@@ -652,12 +652,23 @@ def main():
     items = comp_at(cpos(mod_src, "str."), uri_of(mod_path))
     check("completion-module-members-invalid-doc",
           sorted(labels(items)) == sorted(
-              ["find", "slice", "byte_at", "intern", "copy",
+              ["find", "rfind", "slice", "byte_at", "intern", "copy",
                "to_int", "split", "trim", "contains", "to_float",
                "join", "replace", "lower", "upper", "starts_with",
                "ends_with", "split_whitespace", "pad_left",
                "pad_right", "repeat", "format", "char_len",
                "char_slice"]), str(items))
+    res_path = os.path.join(tmp, "res.mou")
+    res_src = "fn members() -> Int {\n  return result.\n}\n"
+    open(res_path, "w").write(res_src)
+    c.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(res_path), "languageId": "moulang",
+        "version": 1, "text": res_src}})
+    c.diags_for(uri_of(res_path))
+    items = comp_at(cpos(res_src, "result."), uri_of(res_path))
+    check("completion-result-members",
+          sorted(labels(items)) == ["error", "is_ok", "or"],
+          str(items))
     # half an identifier at EOF (unclosed fn): degraded token
     # scan still offers top-level declaration names
     deg_path = os.path.join(tmp, "deg.mou")

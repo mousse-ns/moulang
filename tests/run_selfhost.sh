@@ -67,7 +67,8 @@ GEN_SUBSET="examples/hello.mou examples/price_watch_local.mou
   tests/m14_stream.mou tests/m14_atomic_lock.mou scenarios/stream_log.mou
   tests/m15_net_session.mou tests/m15_net_bytes.mou
   tests/m16_stdlib.mou tests/m16_walk.mou tests/m17_interp_update.mou
-  tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou"
+  tests/m18_gc_churn.mou tests/m19_borrowed_and_capb.mou
+  tests/m21_friction.mou"
 C_SUBSET="examples/hello.mou tests/m5_stdlib.mou
   tests/m5_mod/main.mou examples/fetch_report.mou tests/m6_sys.mou
   tests/m8_stdlib.mou tests/m11_stdlib.mou tests/m11_io.mou

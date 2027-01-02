@@ -39,7 +39,7 @@ struct LSt { docs: List<LDoc>, initialized: Int,
   shutdown: Int, root: Str }
 struct LSR { st: LSt, exit_code: Int }
 
-fn ls_version() -> Str { return "1.14.0" }
+fn ls_version() -> Str { return "1.15.0" }
 
 // ---------- small JSON helpers (missing key = null / "" / 0) ----------
 fn ls_jhas(j: Json, key: Str) -> Bool {
@@ -1132,7 +1132,7 @@ fn ls_module_members(mod: Str) -> List<Str> {
       "keys_by_value", "remove", "bump", "bump_in_place"]
   }
   if mod == "str" {
-    return ["find", "slice", "byte_at", "intern", "copy",
+    return ["find", "rfind", "slice", "byte_at", "intern", "copy",
       "to_int", "split", "trim", "contains", "to_float", "join",
       "replace", "lower", "upper", "starts_with", "ends_with",
       "split_whitespace", "pad_left", "pad_right", "repeat",
@@ -1147,7 +1147,7 @@ fn ls_module_members(mod: Str) -> List<Str> {
   if mod == "option" {
     return ["or", "is_some", "is_none", "unwrap"]
   }
-  if mod == "result" { return ["is_ok", "error"] }
+  if mod == "result" { return ["is_ok", "error", "or"] }
   if mod == "int" { return ["to_float", "abs", "min", "max"] }
   if mod == "float" {
     return ["to_int", "format_fixed", "format_signed", "abs",
